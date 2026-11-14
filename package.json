@@ -1,0 +1,26 @@
+{
+  "name": "ira",
+  "version": "0.1.0",
+  "description": "Autonomous Parallel Wave Orchestrator for local LLM agents",
+  "type": "module",
+  "bin": {
+    "ira": "./dist/bin/ira.js"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/bin/ira.js",
+    "start": "tsx bin/ira.ts",
+    "test:smoke": "tsx test/smoke.ts",
+    "test:m2": "tsx test/milestone2.test.ts",
+    "test:m3": "tsx test/milestone3.test.ts",
+    "test:m5": "npm run build && tsx test/milestone5.test.ts",
+    "test:e2e": "npm run build && tsx test/e2e.test.ts"
+  },
+  "dependencies": {
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
