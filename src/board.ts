@@ -1,0 +1,241 @@
+/**
+ * The task board: the single source of truth for what is planned, running, and finished.
+ * Pure data + rules (no I/O, no model); the loop persists it via toJSON()/fromJSON().
+ */
+
+export type TaskKind = 'work' | 'integrate' | 'review';
+export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
+
+export interface TaskResult {
+  status: 'done' | 'partial' | 'failed';
+  summary: string;
+  assumptions: string[];
+  followups: string[];
+}
+
+export interface Task {
+  id: string;
+  title: string;
+  kind: TaskKind;
+  instructions: string;
+  /** Observable acceptance criterion the verifier checks. */
+  doneWhen: string;
+  /** Optional shell command that must exit 0 (run sandboxed in the task worktree). */
+  check?: string;
+  /** Path prefixes this task will modify. Tasks with overlapping prefixes never run concurrently. */
+  touches: string[];
+  deps: string[];
+  status: TaskStatus;
+  attempts: number;
+  maxAttempts: number;
+  /** Verifier / check feedback from earlier attempts, fed back to the next attempt. */
+  feedback: string[];
+  result?: TaskResult;
+  commit?: string;
+  error?: string;
+  startedAt?: string;
+  endedAt?: string;
+}
+
+export interface NewTask {
+  title: string;
+  instructions: string;
+  doneWhen: string;
+  kind?: TaskKind;
+  check?: string;
+  touches?: string[];
+  deps?: string[];
+  maxAttempts?: number;
+}
+
+export interface AddResult {
+  added: Task[];
+  errors: string[];
+}
+
+const norm = (p: string) => p.replace(/^\.\//, '').replace(/\/+$/, '');
+
+/** Two path prefixes conflict if they are equal or one contains the other. */
+export function touchesOverlap(a: string[], b: string[]): boolean {
+  for (const x of a.map(norm)) {
+    for (const y of b.map(norm)) {
+      if (x === y || x === '' || y === '' || x.startsWith(y + '/') || y.startsWith(x + '/')) return true;
+    }
+  }
+  return false;
+}
+
+export class Board {
+  private tasks = new Map<string, Task>();
+  private seq = 0;
+
+  constructor(private defaultMaxAttempts = 2) {}
+
+  // ---------- persistence ----------
+  toJSON(): { seq: number; tasks: Task[] } {
+    return { seq: this.seq, tasks: [...this.tasks.values()] };
+  }
+
+  static fromJSON(data: { seq: number; tasks: Task[] }, defaultMaxAttempts = 2): Board {
+    const b = new Board(defaultMaxAttempts);
+    b.seq = data.seq;
+    for (const t of data.tasks) b.tasks.set(t.id, t);
+    return b;
+  }
+
+  /** After a crash: anything marked running was interrupted; make it pending again (attempt not consumed). */
+  recoverInterrupted(): Task[] {
+    const out: Task[] = [];
+    for (const t of this.tasks.values()) {
+      if (t.status === 'running') {
+        t.status = 'pending';
+        t.attempts = Math.max(0, t.attempts - 1);
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  // ---------- queries ----------
+  get(id: string): Task | undefined {
+    return this.tasks.get(id);
+  }
+  all(): Task[] {
+    return [...this.tasks.values()];
+  }
+  byStatus(s: TaskStatus): Task[] {
+    return this.all().filter((t) => t.status === s);
+  }
+  running(): Task[] {
+    return this.byStatus('running');
+  }
+  counts(): Record<TaskStatus, number> {
+    const c: Record<TaskStatus, number> = { pending: 0, running: 0, done: 0, failed: 0, cancelled: 0 };
+    for (const t of this.tasks.values()) c[t.status]++;
+    return c;
+  }
+  /** Pending tasks whose dependencies can never be satisfied (a dep failed or was cancelled). */
+  blocked(): Task[] {
+    return this.byStatus('pending').filter((t) => t.deps.some((d) => ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled')));
+  }
+  isIdle(): boolean {
+    return this.byStatus('running').length === 0 && this.runnable(1).length === 0;
+  }
+
+  /**
+   * Up to `max` tasks that can start now: pending, all deps done, and touches disjoint from every
+   * running task and from each other. Order is creation order, so earlier tasks win ties.
+   */
+  runnable(max: number): Task[] {
+    const picked: Task[] = [];
+    const busy: string[][] = this.running().map((t) => t.touches);
+    for (const t of this.tasks.values()) {
+      if (picked.length >= max) break;
+      if (t.status !== 'pending') continue;
+      if (!t.deps.every((d) => this.tasks.get(d)?.status === 'done')) continue;
+      if (t.touches.length > 0 && busy.some((b) => touchesOverlap(t.touches, b))) continue;
+      picked.push(t);
+      busy.push(t.touches);
+    }
+    return picked;
+  }
+
+  // ---------- mutations ----------
+  add(inputs: NewTask[]): AddResult {
+    const added: Task[] = [];
+    const errors: string[] = [];
+    for (const [i, n] of inputs.entries()) {
+      const label = `task[${i}] "${n.title ?? ''}"`;
+      if (!n.title?.trim() || !n.instructions?.trim() || !n.doneWhen?.trim()) {
+        errors.push(`${label}: title, instructions and doneWhen are required`);
+        continue;
+      }
+      const deps = n.deps ?? [];
+      const unknown = deps.filter((d) => !this.tasks.has(d));
+      if (unknown.length) {
+        errors.push(`${label}: unknown dependency id(s) ${unknown.join(', ')}`);
+        continue;
+      }
+      const t: Task = {
+        id: `t${++this.seq}`,
+        title: n.title.trim(),
+        kind: n.kind ?? 'work',
+        instructions: n.instructions.trim(),
+        doneWhen: n.doneWhen.trim(),
+        check: n.check?.trim() || undefined,
+        touches: (n.touches ?? []).map(norm),
+        deps,
+        status: 'pending',
+        attempts: 0,
+        maxAttempts: n.maxAttempts ?? this.defaultMaxAttempts,
+        feedback: [],
+      };
+      this.tasks.set(t.id, t);
+      added.push(t);
+    }
+    return { added, errors };
+  }
+
+  start(id: string, now = new Date()): Task {
+    const t = this.must(id);
+    if (t.status !== 'pending') throw new Error(`cannot start ${id}: status is ${t.status}`);
+    t.status = 'running';
+    t.attempts++;
+    t.startedAt = now.toISOString();
+    return t;
+  }
+
+  complete(id: string, result: TaskResult, commit?: string, now = new Date()): Task {
+    const t = this.must(id);
+    t.status = 'done';
+    t.result = result;
+    t.commit = commit;
+    t.error = undefined;
+    t.endedAt = now.toISOString();
+    return t;
+  }
+
+  /**
+   * An attempt failed (check/verifier rejected it, worker gave up, no finish_task...).
+   * Requeues with feedback while attempts remain; otherwise marks the task failed.
+   * `consumeAttempt: false` is for infrastructure failures (model server down) that aren't the task's fault.
+   */
+  fail(id: string, reason: string, opts: { feedback?: string[]; consumeAttempt?: boolean } = {}, now = new Date()): Task {
+    const t = this.must(id);
+    if (opts.consumeAttempt === false) t.attempts = Math.max(0, t.attempts - 1);
+    t.feedback.push(...(opts.feedback ?? [reason]));
+    t.error = reason;
+    if (t.attempts >= t.maxAttempts) {
+      t.status = 'failed';
+      t.endedAt = now.toISOString();
+    } else {
+      t.status = 'pending';
+    }
+    return t;
+  }
+
+  cancel(id: string): Task {
+    const t = this.must(id);
+    if (t.status === 'running') throw new Error(`cannot cancel running task ${id}; abort it first`);
+    if (t.status === 'pending') t.status = 'cancelled';
+    return t;
+  }
+
+  /** Planner edits: only pending tasks, only these fields. */
+  update(id: string, patch: Partial<Pick<Task, 'title' | 'instructions' | 'doneWhen' | 'check' | 'touches' | 'deps'>>): Task {
+    const t = this.must(id);
+    if (t.status !== 'pending') throw new Error(`cannot update ${id}: status is ${t.status}`);
+    if (patch.deps) {
+      const unknown = patch.deps.filter((d) => !this.tasks.has(d) || d === id);
+      if (unknown.length) throw new Error(`invalid dependency id(s) ${unknown.join(', ')}`);
+    }
+    Object.assign(t, patch, patch.touches ? { touches: patch.touches.map(norm) } : {});
+    return t;
+  }
+
+  private must(id: string): Task {
+    const t = this.tasks.get(id);
+    if (!t) throw new Error(`unknown task ${id}`);
+    return t;
+  }
+}

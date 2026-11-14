@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2023",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "rootDir": ".",
@@ -8,11 +8,10 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "declaration": true
+    "declaration": false,
+    "allowImportingTsExtensions": false,
+    "noEmitOnError": false
   },
-  "include": [
-    "src/**/*",
-    "bin/**/*",
-    "test/**/*"
-  ]
+  "include": ["src/**/*", "bin/**/*", "test/**/*"],
+  "exclude": ["legacy", "dist", "node_modules"]
 }

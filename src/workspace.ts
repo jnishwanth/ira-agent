@@ -1,0 +1,217 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { atomicWriteString } from './fsutil.js';
+
+const execFileAsync = promisify(execFile);
+
+const IDENT = ['-c', 'user.name=IRA', '-c', 'user.email=ira@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null'];
+const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_PAGER: 'cat' };
+
+export class GitError extends Error {
+  constructor(public args: string[], public stderr: string, public code?: number | string) {
+    super(`git ${args.join(' ')} failed${code !== undefined ? ` (${code})` : ''}: ${stderr.trim().split('\n').slice(-3).join(' | ')}`);
+    this.name = 'GitError';
+  }
+}
+
+export async function git(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): Promise<{ stdout: string; ok: boolean; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', [...IDENT, ...args], { cwd, env: GIT_ENV, maxBuffer: 256 * 1024 * 1024 });
+    return { stdout, stderr, ok: true };
+  } catch (e: any) {
+    if (opts.allowFail) return { stdout: e.stdout ?? '', stderr: e.stderr ?? String(e), ok: false };
+    throw new GitError(args, e.stderr ?? String(e), e.code);
+  }
+}
+
+/** Serializes async critical sections (merges into the run branch). */
+export class Mutex {
+  private tail: Promise<unknown> = Promise.resolve();
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
+const DEFAULT_GITIGNORE = `node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+*.log
+.env
+.env.*
+`;
+
+export interface WorkspaceInit {
+  runDir: string;
+  slug: string;
+  objective: string;
+  /** Existing repo to work on (adds a worktree on a new branch). Omit to build from scratch. */
+  repoPath?: string;
+}
+
+export interface IntegrateResult {
+  ok: boolean;
+  /** Rebase conflict: the task worktree is left clean (rebase aborted) so the worker can be resumed. */
+  conflict?: { files: string[] };
+  sha?: string;
+}
+
+export class Workspace {
+  readonly wsDir: string;
+  readonly wtRoot: string;
+  readonly attemptsDir: string;
+  private readonly mergeLock = new Mutex();
+
+  private constructor(
+    readonly runDir: string,
+    readonly slug: string,
+    /** The run branch that task branches rebase onto and merge into. */
+    readonly branch: string,
+    readonly repoPath?: string,
+    /** Commit the run started from (repo mode) — used for the final diff and review commands. */
+    readonly baseSha?: string,
+  ) {
+    this.wsDir = path.join(runDir, 'ws');
+    this.wtRoot = path.join(runDir, 'wt');
+    this.attemptsDir = path.join(runDir, '.ira', 'attempts');
+  }
+
+  /** Rehydrate for resume. */
+  static open(runDir: string, slug: string, branch: string, repoPath?: string, baseSha?: string): Workspace {
+    return new Workspace(runDir, slug, branch, repoPath, baseSha);
+  }
+
+  static async init(o: WorkspaceInit): Promise<{ ws: Workspace; warnings: string[] }> {
+    const warnings: string[] = [];
+    const wsDir = path.join(o.runDir, 'ws');
+    fs.mkdirSync(o.runDir, { recursive: true });
+
+    if (o.repoPath) {
+      const repo = fs.realpathSync(o.repoPath);
+      if (!(await git(repo, ['rev-parse', '--git-dir'], { allowFail: true })).ok) throw new Error(`${repo} is not a git repository`);
+      const dirty = (await git(repo, ['status', '--porcelain'])).stdout.trim();
+      if (dirty) warnings.push(`${repo} has uncommitted changes; they are NOT included in the run's workspace (it starts from HEAD).`);
+      const baseSha = (await git(repo, ['rev-parse', 'HEAD'])).stdout.trim();
+      const branch = await uniqueBranch(repo, `ira/${o.slug}`);
+      await git(repo, ['worktree', 'add', '-q', '-b', branch, wsDir, baseSha]);
+      return { ws: new Workspace(o.runDir, o.slug, branch, repo, baseSha), warnings };
+    }
+
+    fs.mkdirSync(wsDir, { recursive: true });
+    await git(wsDir, ['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(wsDir, '.gitignore'), DEFAULT_GITIGNORE);
+    fs.writeFileSync(path.join(wsDir, 'OBJECTIVE.md'), `# Objective\n\n${o.objective.trim()}\n`);
+    await git(wsDir, ['add', '-A']);
+    await git(wsDir, ['commit', '-q', '-m', 'ira: objective']);
+    const baseSha = (await git(wsDir, ['rev-parse', 'HEAD'])).stdout.trim();
+    return { ws: new Workspace(o.runDir, o.slug, 'main', undefined, baseSha), warnings };
+  }
+
+  taskDir(taskId: string): string {
+    return path.join(this.wtRoot, taskId);
+  }
+  taskBranch(taskId: string): string {
+    return `ira-wt/${this.slug}-${taskId}`;
+  }
+
+  async head(): Promise<string> {
+    return (await git(this.wsDir, ['rev-parse', 'HEAD'])).stdout.trim();
+  }
+
+  /** Fresh worktree for one task attempt, forked from the current run-branch head. */
+  async createTaskWorktree(taskId: string): Promise<string> {
+    const dir = this.taskDir(taskId);
+    await this.removeTaskWorktree(taskId); // stale leftovers from a crashed attempt
+    fs.mkdirSync(this.wtRoot, { recursive: true });
+    await git(this.wsDir, ['worktree', 'add', '-q', '-b', this.taskBranch(taskId), dir, this.branch]);
+    return dir;
+  }
+
+  async removeTaskWorktree(taskId: string): Promise<void> {
+    const dir = this.taskDir(taskId);
+    if (fs.existsSync(dir)) await git(this.wsDir, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    await git(this.wsDir, ['worktree', 'prune'], { allowFail: true });
+    await git(this.wsDir, ['branch', '-D', this.taskBranch(taskId)], { allowFail: true });
+  }
+
+  /** Files the task changed (tracked edits + new files) relative to its worktree's HEAD. */
+  async changedFiles(taskId: string): Promise<string[]> {
+    const dir = this.taskDir(taskId);
+    await git(dir, ['add', '-A']);
+    const out = (await git(dir, ['diff', '--cached', '--name-only'])).stdout;
+    return out.split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+
+  /** Staged diff of the task, truncated for verifier prompts. */
+  async diff(taskId: string, maxBytes = 60_000): Promise<{ text: string; truncated: boolean }> {
+    const dir = this.taskDir(taskId);
+    await git(dir, ['add', '-A']);
+    const full = (await git(dir, ['diff', '--cached', '--no-color', '--stat', '--patch'])).stdout;
+    return full.length > maxBytes ? { text: full.slice(0, maxBytes) + '\n…[diff truncated]', truncated: true } : { text: full, truncated: false };
+  }
+
+  /** Save the task's uncommitted work as a patch (failed attempts must never lose work). Returns the path, or undefined if empty. */
+  async savePatch(taskId: string, attempt: number): Promise<string | undefined> {
+    const dir = this.taskDir(taskId);
+    if (!fs.existsSync(dir)) return undefined;
+    await git(dir, ['add', '-A']);
+    const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color'])).stdout;
+    if (!patch.trim()) return undefined;
+    const file = path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
+    atomicWriteString(file, patch);
+    return file;
+  }
+
+  /** Commit everything in the task worktree. Returns the sha, or undefined if there was nothing to commit. */
+  async commitTask(taskId: string, message: string): Promise<string | undefined> {
+    const dir = this.taskDir(taskId);
+    await git(dir, ['add', '-A']);
+    const nothingStaged = (await git(dir, ['diff', '--cached', '--quiet'], { allowFail: true })).ok; // --quiet exits 1 when there ARE changes
+    if (nothingStaged) return undefined;
+    await git(dir, ['commit', '-q', '-m', message]);
+    return (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim();
+  }
+
+  /**
+   * Rebase the task branch onto the run branch and fast-forward the run branch to it.
+   * Serialized: only one integration at a time. On conflict the rebase is aborted and the files are reported.
+   */
+  integrate(taskId: string): Promise<IntegrateResult> {
+    return this.mergeLock.run(async () => {
+      const dir = this.taskDir(taskId);
+      const rebase = await git(dir, ['rebase', this.branch], { allowFail: true });
+      if (!rebase.ok) {
+        const files = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+        await git(dir, ['rebase', '--abort'], { allowFail: true });
+        return { ok: false, conflict: { files } };
+      }
+      await git(this.wsDir, ['merge', '--ff-only', '-q', this.taskBranch(taskId)]);
+      return { ok: true, sha: await this.head() };
+    });
+  }
+
+  /** Commit anything left uncommitted in the run workspace (e.g. files the daemon itself wrote). */
+  async commitWorkspace(message: string): Promise<string | undefined> {
+    await git(this.wsDir, ['add', '-A']);
+    if ((await git(this.wsDir, ['diff', '--cached', '--quiet'], { allowFail: true })).ok) return undefined;
+    await git(this.wsDir, ['commit', '-q', '-m', message]);
+    return this.head();
+  }
+
+  async log(max = 50): Promise<string> {
+    return (await git(this.wsDir, ['log', `--max-count=${max}`, '--format=%h %s'])).stdout;
+  }
+}
+
+async function uniqueBranch(repo: string, wanted: string): Promise<string> {
+  let name = wanted;
+  for (let i = 2; (await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${name}`], { allowFail: true })).ok; i++) name = `${wanted}-${i}`;
+  return name;
+}

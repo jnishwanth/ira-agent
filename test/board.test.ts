@@ -1,0 +1,143 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Board, touchesOverlap, type NewTask } from '../src/board.js';
+import { formatDuration, nextClockTime, parseDuration, slugify } from '../src/fsutil.js';
+
+const nt = (title: string, extra: Partial<NewTask> = {}): NewTask => ({
+  title,
+  instructions: `do ${title}`,
+  doneWhen: `${title} is done`,
+  ...extra,
+});
+const RESULT = { status: 'done' as const, summary: 's', assumptions: [], followups: [] };
+
+test('touchesOverlap: equal, nested and sibling prefixes', () => {
+  assert.equal(touchesOverlap(['src/a'], ['src/a']), true);
+  assert.equal(touchesOverlap(['src'], ['src/a/b.ts']), true);
+  assert.equal(touchesOverlap(['src/a/b.ts'], ['src']), true);
+  assert.equal(touchesOverlap(['src/a'], ['src/ab']), false, 'prefix match must be path-segment aware');
+  assert.equal(touchesOverlap(['docs/'], ['./docs']), true, 'normalizes ./ and trailing /');
+  assert.equal(touchesOverlap(['a'], ['b']), false);
+});
+
+test('add: assigns sequential ids, validates required fields and deps', () => {
+  const b = new Board();
+  const r = b.add([nt('one'), { title: 'bad', instructions: '', doneWhen: '' }, nt('three', { deps: ['t99'] })]);
+  assert.deepEqual(r.added.map((t) => t.id), ['t1']);
+  assert.equal(r.errors.length, 2);
+  assert.match(r.errors[0], /required/);
+  assert.match(r.errors[1], /unknown dependency/);
+  const r2 = b.add([nt('two', { deps: ['t1'] })]);
+  assert.equal(r2.added[0].id, 't2', 'ids keep increasing and never reuse a rejected slot');
+});
+
+test('runnable: respects deps and limit, in creation order', () => {
+  const b = new Board();
+  b.add([nt('a'), nt('b', { deps: ['t1'] }), nt('c'), nt('d')]);
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4'], 't2 waits for t1');
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t1', 't3']);
+  b.start('t1');
+  b.complete('t1', RESULT);
+  assert.ok(b.runnable(10).map((t) => t.id).includes('t2'), 't2 unblocked once t1 is done');
+});
+
+test('runnable: overlapping touches never run together; empty touches are unconstrained', () => {
+  const b = new Board();
+  b.add([nt('a', { touches: ['src/auth'] }), nt('b', { touches: ['src/auth/login.ts'] }), nt('c', { touches: ['docs'] }), nt('d')]);
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4'], 't2 conflicts with t1 inside one batch');
+  b.start('t1');
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t3', 't4'], 't2 still blocked by the RUNNING t1');
+  b.complete('t1', RESULT);
+  assert.ok(b.runnable(10).map((t) => t.id).includes('t2'));
+});
+
+test('fail: requeues with feedback until maxAttempts, then fails permanently', () => {
+  const b = new Board();
+  b.add([nt('a', { maxAttempts: 2 })]);
+  b.start('t1');
+  let t = b.fail('t1', 'tests failed', { feedback: ['npm test: 2 failing'] });
+  assert.equal(t.status, 'pending');
+  assert.equal(t.attempts, 1);
+  assert.deepEqual(t.feedback, ['npm test: 2 failing']);
+  b.start('t1');
+  t = b.fail('t1', 'still failing');
+  assert.equal(t.status, 'failed');
+  assert.ok(t.endedAt);
+  assert.equal(b.runnable(5).length, 0);
+});
+
+test('fail with consumeAttempt:false does not burn an attempt (server outage)', () => {
+  const b = new Board();
+  b.add([nt('a', { maxAttempts: 1 })]);
+  b.start('t1');
+  const t = b.fail('t1', 'model server down', { consumeAttempt: false });
+  assert.equal(t.status, 'pending', 'would be failed if the attempt had been consumed');
+  assert.equal(t.attempts, 0);
+});
+
+test('failed/cancelled dependencies make dependents blocked, not runnable', () => {
+  const b = new Board();
+  b.add([nt('a', { maxAttempts: 1 }), nt('b', { deps: ['t1'] }), nt('c', { deps: ['t2'] })]);
+  b.start('t1');
+  b.fail('t1', 'nope');
+  assert.deepEqual(b.blocked().map((t) => t.id), ['t2']);
+  assert.equal(b.runnable(5).length, 0);
+  assert.equal(b.isIdle(), true, 'nothing can run: planner must act');
+});
+
+test('cancel/update only touch pending tasks; running cannot be cancelled', () => {
+  const b = new Board();
+  b.add([nt('a'), nt('b')]);
+  b.start('t1');
+  assert.throws(() => b.cancel('t1'), /abort it first/);
+  assert.throws(() => b.update('t1', { title: 'x' }), /status is running/);
+  assert.equal(b.cancel('t2').status, 'cancelled');
+  assert.throws(() => b.update('t2', { deps: ['t2'] }), /status is cancelled/);
+  b.add([nt('c')]);
+  assert.throws(() => b.update('t3', { deps: ['t3'] }), /invalid dependency/);
+  assert.equal(b.update('t3', { touches: ['./x/'] }).touches[0], 'x');
+});
+
+test('JSON round trip + recoverInterrupted returns running tasks to pending without burning attempts', () => {
+  const b = new Board();
+  b.add([nt('a'), nt('b')]);
+  b.start('t1');
+  const copy = Board.fromJSON(JSON.parse(JSON.stringify(b.toJSON())));
+  assert.equal(copy.get('t1')?.status, 'running');
+  const recovered = copy.recoverInterrupted();
+  assert.deepEqual(recovered.map((t) => t.id), ['t1']);
+  assert.equal(copy.get('t1')?.status, 'pending');
+  assert.equal(copy.get('t1')?.attempts, 0);
+  assert.equal(copy.add([nt('c')]).added[0].id, 't3', 'sequence survives the round trip');
+});
+
+test('counts and isIdle', () => {
+  const b = new Board();
+  assert.equal(b.isIdle(), true);
+  b.add([nt('a')]);
+  assert.equal(b.isIdle(), false);
+  b.start('t1');
+  assert.equal(b.isIdle(), false, 'running work means not idle');
+  b.complete('t1', RESULT, 'abc123');
+  assert.deepEqual(b.counts(), { pending: 0, running: 0, done: 1, failed: 0, cancelled: 0 });
+  assert.equal(b.isIdle(), true);
+});
+
+test('fsutil: parseDuration / formatDuration / slugify / nextClockTime', () => {
+  assert.equal(parseDuration('30s'), 30_000);
+  assert.equal(parseDuration('1.5h'), 5_400_000);
+  assert.equal(parseDuration('45m'), 2_700_000);
+  assert.equal(parseDuration('250'), 250);
+  assert.equal(parseDuration('soon'), undefined);
+  assert.equal(formatDuration(3_725_000), '1h02m');
+  assert.equal(formatDuration(65_000), '1m05s');
+  assert.equal(slugify('Compare A vs. B!! (fast)'), 'compare-a-vs-b-fast');
+  assert.equal(slugify('???'), 'run');
+
+  const now = new Date(2026, 10, 15, 23, 0, 0);
+  const t = nextClockTime('07:30', now)!;
+  assert.equal(t.getDate(), 16, 'rolls to tomorrow when the time has passed');
+  assert.equal(t.getHours(), 7);
+  assert.equal(nextClockTime('23:30', now)!.getDate(), 15, 'same day when still ahead');
+  assert.equal(nextClockTime('25:00', now), undefined);
+});

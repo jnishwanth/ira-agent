@@ -1,0 +1,166 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { Mutex, Workspace, git } from '../src/workspace.js';
+
+let tmp: string;
+before(() => {
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ws-test-')));
+});
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const sh = (cwd: string, cmd: string) => execFileSync('/bin/sh', ['-c', cmd], { cwd, encoding: 'utf8' }).trim();
+const write = (dir: string, rel: string, content: string) => {
+  fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+  fs.writeFileSync(path.join(dir, rel), content);
+};
+
+function fixtureRepo(name: string): string {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(dir, { recursive: true });
+  sh(dir, 'git init -q -b main && git config user.email t@t && git config user.name t');
+  write(dir, 'a.txt', 'line1\nline2\nline3\n');
+  write(dir, 'b.txt', 'bee\n');
+  sh(dir, 'git add -A && git commit -q -m init');
+  return dir;
+}
+
+test('init (fresh): new repo on main with OBJECTIVE.md and .gitignore committed', async () => {
+  const runDir = path.join(tmp, 'run-fresh');
+  const { ws, warnings } = await Workspace.init({ runDir, slug: 'demo', objective: 'Build a thing' });
+  assert.deepEqual(warnings, []);
+  assert.equal(ws.branch, 'main');
+  assert.match(fs.readFileSync(path.join(ws.wsDir, 'OBJECTIVE.md'), 'utf8'), /Build a thing/);
+  assert.match(await ws.log(), /ira: objective/);
+  assert.equal(sh(ws.wsDir, 'git status --porcelain'), '', 'clean tree');
+});
+
+test('init (repo mode): worktree on ira/<slug>, warns about uncommitted changes, never touches the original checkout', async () => {
+  const repo = fixtureRepo('repo1');
+  write(repo, 'dirty.txt', 'uncommitted');
+  const { ws, warnings } = await Workspace.init({ runDir: path.join(tmp, 'run-repo1'), slug: 'feat', objective: 'x', repoPath: repo });
+  assert.equal(ws.branch, 'ira/feat');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /uncommitted/);
+  assert.ok(!fs.existsSync(path.join(ws.wsDir, 'dirty.txt')), 'uncommitted file is not in the workspace');
+  assert.equal(sh(repo, 'git rev-parse --abbrev-ref HEAD'), 'main', 'original checkout stays on main');
+  assert.equal(ws.baseSha, sh(repo, 'git rev-parse HEAD'));
+});
+
+test('init (repo mode): branch name collisions get a numeric suffix; non-repo is rejected', async () => {
+  const repo = fixtureRepo('repo2');
+  const a = await Workspace.init({ runDir: path.join(tmp, 'run-r2a'), slug: 'same', objective: 'x', repoPath: repo });
+  const b = await Workspace.init({ runDir: path.join(tmp, 'run-r2b'), slug: 'same', objective: 'x', repoPath: repo });
+  assert.equal(a.ws.branch, 'ira/same');
+  assert.equal(b.ws.branch, 'ira/same-2');
+  const notRepo = path.join(tmp, 'plain');
+  fs.mkdirSync(notRepo);
+  await assert.rejects(Workspace.init({ runDir: path.join(tmp, 'run-bad'), slug: 'x', objective: 'x', repoPath: notRepo }), /not a git repository/);
+});
+
+test('task lifecycle: worktree -> change -> commit -> integrate (ff) -> cleanup', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-life'), slug: 'life', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  assert.ok(fs.existsSync(path.join(dir, 'OBJECTIVE.md')), 'forked from run branch head');
+  write(dir, 'src/new.ts', 'export const x = 1;\n');
+  assert.deepEqual(await ws.changedFiles('t1'), ['src/new.ts']);
+  const sha = await ws.commitTask('t1', 'ira(t1): add x');
+  assert.match(sha ?? '', /^[0-9a-f]{40}$/);
+  const res = await ws.integrate('t1');
+  assert.equal(res.ok, true);
+  assert.equal(fs.readFileSync(path.join(ws.wsDir, 'src/new.ts'), 'utf8'), 'export const x = 1;\n', 'run workspace updated');
+  assert.match(await ws.log(), /ira\(t1\): add x/);
+  await ws.removeTaskWorktree('t1');
+  assert.ok(!fs.existsSync(dir));
+  assert.equal(sh(ws.wsDir, 'git branch --list "ira-wt/*"'), '', 'task branch deleted');
+});
+
+test('commitTask returns undefined when nothing changed', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-empty'), slug: 'empty', objective: 'x' });
+  await ws.createTaskWorktree('t1');
+  assert.equal(await ws.commitTask('t1', 'noop'), undefined);
+});
+
+test('two concurrent tasks on different files: second integrates via rebase, history stays linear', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-par'), slug: 'par', objective: 'x' });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2'); // both fork from the same head
+  write(d1, 'one.txt', '1\n');
+  write(d2, 'two.txt', '2\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  await ws.commitTask('t2', 'ira(t2)');
+  const [r1, r2] = await Promise.all([ws.integrate('t1'), ws.integrate('t2')]);
+  assert.equal(r1.ok && r2.ok, true);
+  assert.ok(fs.existsSync(path.join(ws.wsDir, 'one.txt')) && fs.existsSync(path.join(ws.wsDir, 'two.txt')));
+  assert.equal(sh(ws.wsDir, 'git rev-list --merges --count HEAD'), '0', 'no merge commits');
+});
+
+test('conflicting tasks: integrate reports files, aborts the rebase, leaves the task worktree usable', async () => {
+  const repo = fixtureRepo('repo3');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-conf'), slug: 'conf', objective: 'x', repoPath: repo });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d1, 'a.txt', 'line1\nCHANGED-BY-T1\nline3\n');
+  write(d2, 'a.txt', 'line1\nCHANGED-BY-T2\nline3\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  await ws.commitTask('t2', 'ira(t2)');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  const r2 = await ws.integrate('t2');
+  assert.equal(r2.ok, false);
+  assert.deepEqual(r2.conflict?.files, ['a.txt']);
+  assert.equal(sh(d2, 'git status --porcelain'), '', 'rebase aborted: worktree clean, not mid-rebase');
+  assert.ok(!fs.existsSync(path.join(d2, '.git', 'rebase-merge')));
+  // the worker can now rebase manually / be resumed; run branch is unaffected
+  assert.match(fs.readFileSync(path.join(ws.wsDir, 'a.txt'), 'utf8'), /CHANGED-BY-T1/);
+});
+
+test('savePatch keeps a failed attempt\'s work (including new files) and returns undefined when empty', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-patch'), slug: 'patch', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  assert.equal(await ws.savePatch('t1', 1), undefined);
+  write(dir, 'wip.py', 'print("half done")\n');
+  const file = await ws.savePatch('t1', 1);
+  assert.ok(file && file.endsWith('t1-a1.patch'));
+  assert.match(fs.readFileSync(file!, 'utf8'), /half done/);
+  await ws.removeTaskWorktree('t1');
+  // the patch applies cleanly to a fresh worktree
+  const fresh = await ws.createTaskWorktree('t1');
+  await git(fresh, ['apply', file!]);
+  assert.ok(fs.existsSync(path.join(fresh, 'wip.py')));
+});
+
+test('diff is truncated for verifier prompts', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'big.txt', 'x'.repeat(5000) + '\n');
+  const d = await ws.diff('t1', 1000);
+  assert.equal(d.truncated, true);
+  assert.match(d.text, /diff truncated/);
+});
+
+test('createTaskWorktree recovers from a stale worktree left by a crashed attempt', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-stale'), slug: 'stale', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'junk.txt', 'leftover');
+  const again = await ws.createTaskWorktree('t1'); // same id again
+  assert.equal(again, dir);
+  assert.ok(!fs.existsSync(path.join(again, 'junk.txt')), 'fresh from run head, not the stale state');
+});
+
+test('Mutex serializes critical sections and survives a failing one', async () => {
+  const m = new Mutex();
+  const order: string[] = [];
+  const job = (name: string, ms: number, fail = false) =>
+    m.run(async () => {
+      order.push(`${name}:start`);
+      await new Promise((r) => setTimeout(r, ms));
+      order.push(`${name}:end`);
+      if (fail) throw new Error('boom');
+    });
+  const results = await Promise.allSettled([job('a', 30), job('b', 5, true), job('c', 1)]);
+  assert.deepEqual(order, ['a:start', 'a:end', 'b:start', 'b:end', 'c:start', 'c:end']);
+  assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+});
