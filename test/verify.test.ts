@@ -93,3 +93,31 @@ test('finish_task tool: records a normalised result once, terminates, ignores a 
   assert.equal(sink.result!.status, 'done', 'first result wins');
   assert.match(r2.content[0].text, /already recorded/);
 });
+
+test('verdict tool: first verdict wins, issues are normalised, and a "fail" without an issue is not a silent rejection', async () => {
+  const { makeVerdictTool } = await import('../src/agent/tools.js');
+  const mk = () => {
+    const sink: { verdict?: any; calls: number } = { calls: 0 };
+    return { sink, tool: makeVerdictTool(sink) as any };
+  };
+  const a = mk();
+  const r = await a.tool.execute('1', { pass: false, issues: ['  missing tests  '], evidence: ' looked ' });
+  assert.equal(r.terminate, true);
+  assert.deepEqual(a.sink.verdict, { pass: false, issues: ['missing tests'], concerns: [], evidence: 'looked' });
+  await a.tool.execute('2', { pass: true, issues: [], evidence: 'changed my mind' });
+  assert.equal(a.sink.verdict.pass, false, 'first verdict wins');
+
+  const b = mk();
+  await b.tool.execute('1', { pass: false, issues: [], concerns: ['vague unease'], evidence: 'e' });
+  assert.equal(b.sink.verdict.pass, true, 'a rejection must name a concrete issue');
+  assert.match(b.sink.verdict.concerns.join(' '), /vague unease[\s\S]*gave no concrete issue/);
+});
+
+test('wrapUpTexts names the right result tool for each role', async () => {
+  const { wrapUpTexts, NUDGE_TEXT, FINALIZE_TEXT } = await import('../src/agent/run-agent.js');
+  assert.match(wrapUpTexts('verdict').finalize, /Call verdict NOW/);
+  assert.match(wrapUpTexts('verdict').nudge, /Call it now with your judgment/);
+  assert.match(wrapUpTexts('verdict').steer, /call verdict now/);
+  assert.equal(wrapUpTexts('finish_task').nudge, NUDGE_TEXT);
+  assert.equal(wrapUpTexts('finish_task').finalize, FINALIZE_TEXT);
+});

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { Board, type Task, type TaskResult } from '../../src/board.js';
 import { DEFAULT_CONFIG, deepMerge, type IraConfig } from '../../src/config.js';
 import { Journal } from '../../src/journal.js';
-import { Orchestrator, persistBoard, type LoopDeps, type PlannerHandle, type SessionFactory, type WorkerHandle } from '../../src/loop.js';
+import { Orchestrator, persistBoard, type FinalVerifierHandle, type LoopDeps, type PlannerHandle, type RedTeamHandle, type SessionFactory, type VerifierHandle, type WorkerHandle } from '../../src/loop.js';
+import type { DodReport, Finding, Verdict } from '../../src/agent/tools.js';
 import { RunStore, createRun } from '../../src/run.js';
 import { Workspace } from '../../src/workspace.js';
 import { FakeAgent } from './fake-agent.js';
@@ -20,7 +21,22 @@ export interface PlannerCtx {
 export type PlannerScript = (call: number, ctx: PlannerCtx) => Promise<{ declare?: string } | void> | { declare?: string } | void;
 export type WorkerScript = (task: Task, cwd: string, ctx: { attempt: number; prompt: string; agent: FakeAgent }) => Promise<WorkerOutcome> | WorkerOutcome;
 
+export type VerifierOutcome = Partial<Verdict> | 'server-error' | 'no-verdict';
+export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string }) => Promise<VerifierOutcome> | VerifierOutcome;
+
+export type FinalVerifierScript = (ctx: { call: number; prompt: string; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
+export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string }) => Promise<Finding[] | 'no-report'> | Finding[] | 'no-report';
+
+/** A final-verifier script that passes every criterion. */
+export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.dod.map((d) => ({ id: d.id, status: 'pass' as const, evidence: `verified ${d.id}` })) });
+
 export interface HarnessOptions {
+  /** Enables final verification of the done-criteria; omit to leave it disabled. */
+  finalVerifier?: FinalVerifierScript;
+  /** Enables the red-team pass; omit to leave it disabled. */
+  redTeam?: RedTeamScript;
+  /** Enables the verifier; called once per verification. Omit to leave the verifier disabled. */
+  verifier?: VerifierScript;
   workers?: number;
   /** Milliseconds from now until the deadline (negative = already passed). Default 1h. */
   deadlineMs?: number;
@@ -45,6 +61,9 @@ export interface Harness {
   plannerCalls: number;
   plannerPrompts: string[];
   workerPrompts: Map<string, string[]>;
+  verifierPrompts: string[];
+  finalPrompts: string[];
+  redPrompts: string[];
   maxConcurrent: number;
   events(): any[];
   cleanup(): void;
@@ -54,7 +73,7 @@ export const TEST_PLAN = { dod: [{ id: 'd1', text: 'The thing exists', status: '
 
 export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-loop-test-')));
-  const cfg: IraConfig = deepMerge(structuredClone(DEFAULT_CONFIG), { budgets: { finalizeGraceMs: 100 }, ...(o.cfg ?? {}) });
+  const cfg: IraConfig = deepMerge(structuredClone(DEFAULT_CONFIG), { budgets: { finalizeGraceMs: 100 }, verifier: { enabled: !!o.verifier }, finalVerify: { enabled: !!o.finalVerifier }, redTeam: { enabled: !!o.redTeam }, ...(o.cfg ?? {}) });
   const deadline = new Date(Date.now() + (o.deadlineMs ?? 3_600_000));
   const meta0 = createRun({ home: tmp, objective: 'Test objective', deadline, workers: o.workers ?? 1, check: o.check, repoPath: o.repoPath });
   const { ws } = await Workspace.init({ runDir: meta0.runDir, slug: meta0.slug, objective: meta0.objective, repoPath: o.repoPath });
@@ -64,7 +83,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   o.seed?.(board, store);
   const journal = new Journal(store.paths);
 
-  const h = { plannerCalls: 0, plannerPrompts: [] as string[], workerPrompts: new Map<string, string[]>(), maxConcurrent: 0 };
+  const h = { plannerCalls: 0, plannerPrompts: [] as string[], workerPrompts: new Map<string, string[]>(), verifierPrompts: [] as string[], finalPrompts: [] as string[], redPrompts: [] as string[], maxConcurrent: 0 };
   let live = 0;
 
   const factory: SessionFactory = {
@@ -91,6 +110,48 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         }
       });
       return { agent, guard, result: () => result, sessionFile: () => `fake-${task.id}.jsonl`, dispose() {} };
+    },
+    async finalVerifier({ cwd, prompt }): Promise<FinalVerifierHandle> {
+      h.finalPrompts.push(prompt);
+      const call = h.finalPrompts.length;
+      let report: DodReport | undefined;
+      const agent = new FakeAgent(async (text, ag) => {
+        if (text !== prompt) return;
+        const out = await o.finalVerifier!({ call, prompt, cwd, store, board });
+        ag.tool();
+        ag.turn(40);
+        if (out !== 'no-report') report = out;
+      });
+      return { agent, guard: { finalizing: false }, report: () => report, dispose() {} };
+    },
+    async redTeam({ cwd, prompt }): Promise<RedTeamHandle> {
+      h.redPrompts.push(prompt);
+      const call = h.redPrompts.length;
+      let findings: Finding[] | undefined;
+      const agent = new FakeAgent(async (text, ag) => {
+        if (text !== prompt) return;
+        const out = await o.redTeam!({ call, prompt, cwd });
+        ag.tool();
+        ag.turn(40);
+        if (out !== 'no-report') findings = out;
+      });
+      return { agent, guard: { finalizing: false }, findings: () => findings, dispose() {} };
+    },
+    async verifier({ task, cwd, prompt }): Promise<VerifierHandle> {
+      h.verifierPrompts.push(prompt);
+      const call = h.verifierPrompts.length;
+      let verdict: Verdict | undefined;
+      const agent = new FakeAgent(async (text, ag) => {
+        if (text !== prompt) return;
+        const out = await o.verifier!(task, { call, prompt, cwd });
+        ag.tool();
+        if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
+        else {
+          ag.turn(20);
+          if (out !== 'no-verdict') verdict = { pass: true, issues: [], concerns: [], evidence: 'ok', ...out };
+        }
+      });
+      return { agent, guard: { finalizing: false }, verdict: () => verdict, dispose() {} };
     },
     async planner({ prompt }): Promise<PlannerHandle> {
       h.plannerPrompts.push(prompt);
@@ -135,6 +196,9 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     get plannerCalls() { return h.plannerCalls; },
     get plannerPrompts() { return h.plannerPrompts; },
     get workerPrompts() { return h.workerPrompts; },
+    get verifierPrompts() { return h.verifierPrompts; },
+    get finalPrompts() { return h.finalPrompts; },
+    get redPrompts() { return h.redPrompts; },
     get maxConcurrent() { return h.maxConcurrent; },
     events: () => {
       try {

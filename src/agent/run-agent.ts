@@ -52,6 +52,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Asked only after an error, to tell "server down" from a task-level failure. */
   serverUp?: () => Promise<boolean>;
+  /** Name of the tool that ends the session with a result. Default `finish_task`. */
+  resultTool?: string;
   /** For roles without a result tool (the planner): a normal end of the run counts as finished, no nudge. */
   completeOnIdle?: boolean;
   /** How often wall-clock budgets are checked while the agent is quiet (e.g. inside a long tool). */
@@ -61,10 +63,23 @@ export interface RunOptions {
 
 export const STEER_TEXT =
   'You are close to your budget for this task. Stop exploring now: finish the essential work, make sure your files are saved, then call finish_task. Report anything unfinished as followups.';
-export const FINALIZE_TEXT =
-  'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.';
-export const NUDGE_TEXT =
-  'You stopped without calling finish_task. Do not do more work unless the task is clearly unfinished; call finish_task now with the real status, a short summary, and any assumptions you made.';
+
+/** Wrap-up prompts that name the session's result tool (finish_task for workers, verdict for the verifier). */
+export function wrapUpTexts(resultTool: string) {
+  return {
+    steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.`,
+    finalize:
+      resultTool === 'finish_task'
+        ? 'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.'
+        : `Your budget is exhausted. Do not call any tool except ${resultTool}. Call ${resultTool} NOW with your best judgment so far.`,
+    nudge:
+      resultTool === 'finish_task'
+        ? 'You stopped without calling finish_task. Do not do more work unless the task is clearly unfinished; call finish_task now with the real status, a short summary, and any assumptions you made.'
+        : `You stopped without calling ${resultTool}. Call it now with your judgment.`,
+  };
+}
+export const FINALIZE_TEXT = wrapUpTexts('finish_task').finalize;
+export const NUDGE_TEXT = wrapUpTexts('finish_task').nudge;
 
 const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: boolean; value?: T }> => {
   let t: NodeJS.Timeout | undefined;
@@ -79,6 +94,7 @@ const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: b
 
 export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRunResult> {
   const b = o.budgets;
+  const texts = wrapUpTexts(o.resultTool ?? 'finish_task');
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
@@ -97,7 +113,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       void agent.abort().catch(() => {});
     } else if (f >= b.steerAt && !steered) {
       steered = true;
-      void agent.steer(STEER_TEXT).catch(() => {});
+      void agent.steer(texts.steer).catch(() => {});
     }
   };
 
@@ -147,7 +163,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (pending) {
         const reason = pending;
         o.guard.finalizing = true;
-        const fin = await withTimeout(prompt(FINALIZE_TEXT), b.finalizeGraceMs);
+        const fin = await withTimeout(prompt(texts.finalize), b.finalizeGraceMs);
         if (fin.timedOut) await agent.abort().catch(() => {});
         return o.isDone() ? result('finished', { finalized: true }) : result(reason);
       }
@@ -159,7 +175,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
 
       if (!nudged) {
         nudged = true;
-        await prompt(NUDGE_TEXT);
+        await prompt(texts.nudge);
         continue;
       }
       return result('no-finish');

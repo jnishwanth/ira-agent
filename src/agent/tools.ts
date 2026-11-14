@@ -1,7 +1,7 @@
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { StringEnum } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
-import type { Board, NewTask, TaskKind, TaskResult } from '../board.js';
+import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js';
 import { atomicWriteString } from '../fsutil.js';
 import type { RunStore } from '../run.js';
 
@@ -89,6 +89,44 @@ export function renderPlanFile(store: RunStore): string {
   ].join('\n');
 }
 
+/** A task as the model writes it: `deps` are existing ids, `after` are 0-based indexes of earlier tasks in the same batch. */
+export interface BatchTask {
+  title: string;
+  instructions: string;
+  doneWhen: string;
+  kind?: string;
+  check?: string;
+  touches?: string[];
+  deps?: string[];
+  after?: number[];
+}
+
+/** Add tasks one by one so later ones can depend (via `after`) on ones created in the same call. */
+export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array<{ id: string } | undefined>; errors: string[] } {
+  const created: Array<{ id: string } | undefined> = [];
+  const errors: string[] = [];
+  for (const [i, t] of tasks.entries()) {
+    const fromAfter: string[] = [];
+    let bad = false;
+    for (const idx of t.after ?? []) {
+      const dep = created[idx];
+      if (idx >= i || !dep) {
+        errors.push(`tasks[${i}] "${t.title}": "after" index ${idx} does not refer to an earlier, successfully created task`);
+        bad = true;
+      } else fromAfter.push(dep.id);
+    }
+    if (bad) {
+      created.push(undefined);
+      continue;
+    }
+    const n: NewTask = { title: t.title, instructions: t.instructions, doneWhen: t.doneWhen, kind: t.kind as TaskKind | undefined, check: t.check, touches: t.touches, deps: [...(t.deps ?? []), ...fromAfter] };
+    const r = board.add([n]);
+    errors.push(...r.errors);
+    created.push(r.added[0]);
+  }
+  return { created, errors };
+}
+
 const LIVE_CAP = 20;
 
 export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
@@ -122,7 +160,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   const addTasks = defineTool({
     name: 'add_tasks',
     label: 'Add tasks',
-    description: 'Add tasks to the board. Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after).',
+    description: 'Add tasks to the board. Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after). A task whose title matches a pending, running or done task is rejected as a duplicate.',
     parameters: Type.Object({
       tasks: Type.Array(
         Type.Object({
@@ -140,24 +178,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
     }),
     async execute(_id, p) {
       if (live() + p.tasks.length > LIVE_CAP) return text(`Refused: ${live()} tasks are already pending/running (cap ${LIVE_CAP}). Wait for some to finish.`);
-      const created: Array<{ id: string } | undefined> = [];
-      const errors: string[] = [];
-      for (const [i, t] of p.tasks.entries()) {
-        const fromAfter: string[] = [];
-        for (const idx of t.after ?? []) {
-          const dep = created[idx];
-          if (idx >= i || !dep) errors.push(`tasks[${i}] "${t.title}": "after" index ${idx} does not refer to an earlier, successfully created task`);
-          else fromAfter.push(dep.id);
-        }
-        if (errors.length && errors.at(-1)?.startsWith(`tasks[${i}]`)) {
-          created.push(undefined);
-          continue;
-        }
-        const n: NewTask = { title: t.title, instructions: t.instructions, doneWhen: t.doneWhen, kind: t.kind as TaskKind | undefined, check: t.check, touches: t.touches, deps: [...(t.deps ?? []), ...fromAfter] };
-        const r = board.add([n]);
-        errors.push(...r.errors);
-        created.push(r.added[0]);
-      }
+      const { created, errors } = addTaskBatch(board, p.tasks as BatchTask[]);
       ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
       if (ok.length) ctx.actions.count++;
@@ -225,4 +246,208 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   });
 
   return [setPlan, addTasks, updateTask, cancelTask, declare] as unknown as ToolDefinition[];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verifier: verdict
+// ---------------------------------------------------------------------------------------------
+
+export interface Verdict {
+  pass: boolean;
+  issues: string[];
+  concerns: string[];
+  evidence: string;
+}
+export interface VerdictSink {
+  verdict?: Verdict;
+  calls: number;
+}
+
+export function makeVerdictTool(sink: VerdictSink): ToolDefinition {
+  return defineTool({
+    name: 'verdict',
+    label: 'Verdict',
+    description: 'Give your final judgment of the worker\'s task. Call exactly once. Ends your session.',
+    parameters: Type.Object({
+      pass: Type.Boolean({ description: 'true if the done-criterion is met and nothing material is broken; false only for a concrete, material defect.' }),
+      issues: Type.Array(Type.String(), { description: 'Blocking problems, each specific and actionable (what is wrong, where). Empty if pass.' }),
+      concerns: Type.Optional(Type.Array(Type.String(), { description: 'Non-blocking observations.' })),
+      evidence: Type.String({ description: 'One or two sentences on what you checked.' }),
+    }),
+    async execute(_id, p) {
+      sink.calls++;
+      if (sink.verdict) return text('A verdict was already recorded.', { terminate: true });
+      const issues = normalizeList(p.issues);
+      sink.verdict = { pass: p.pass, issues, concerns: normalizeList(p.concerns), evidence: p.evidence.trim() };
+      // A "fail" with no stated issue is not actionable: treat it as a pass with a concern, never as a silent rejection.
+      if (!sink.verdict.pass && issues.length === 0) sink.verdict = { ...sink.verdict, pass: true, concerns: [...sink.verdict.concerns, 'Verifier answered fail but gave no concrete issue; treated as pass.'] };
+      return text('Recorded.', { terminate: true });
+    },
+  }) as unknown as ToolDefinition;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Final verifier: report_dod. Red team: report_findings.
+// ---------------------------------------------------------------------------------------------
+
+export interface DodReport {
+  items: Array<{ id: string; status: 'pass' | 'fail'; evidence: string }>;
+}
+export interface DodSink {
+  report?: DodReport;
+  calls: number;
+}
+
+export function makeDodTool(sink: DodSink): ToolDefinition {
+  return defineTool({
+    name: 'report_dod',
+    label: 'Report done-criteria',
+    description: 'Report, for EVERY definition-of-done criterion, whether it is satisfied. Call exactly once. Ends your session.',
+    parameters: Type.Object({
+      items: Type.Array(
+        Type.Object({
+          id: Type.String({ description: 'The criterion id, e.g. d1.' }),
+          status: StringEnum(['pass', 'fail'] as const, { description: 'pass only with concrete evidence you observed yourself.' }),
+          evidence: Type.String({ description: 'What you ran or read, and what you saw. For a fail, say precisely what is wrong.' }),
+        }),
+        { minItems: 1 },
+      ),
+    }),
+    async execute(_id, p) {
+      sink.calls++;
+      if (sink.report) return text('A report was already recorded.', { terminate: true });
+      sink.report = { items: p.items.map((i) => ({ id: i.id.trim(), status: i.status as 'pass' | 'fail', evidence: i.evidence.trim() })) };
+      return text('Recorded.', { terminate: true });
+    },
+  }) as unknown as ToolDefinition;
+}
+
+export interface Finding {
+  title: string;
+  severity: 'high' | 'medium' | 'low';
+  evidence: string;
+  fix: string;
+}
+export interface FindingsSink {
+  findings?: Finding[];
+  calls: number;
+}
+
+export function makeFindingsTool(sink: FindingsSink): ToolDefinition {
+  return defineTool({
+    name: 'report_findings',
+    label: 'Report findings',
+    description: 'Report the real, reproducible problems you found (an empty list if none). Call exactly once. Ends your session.',
+    parameters: Type.Object({
+      findings: Type.Array(
+        Type.Object({
+          title: Type.String(),
+          severity: StringEnum(['high', 'medium', 'low'] as const, { description: 'high = the deliverable is wrong/broken for its stated purpose; medium = a real defect or missing requirement; low = minor.' }),
+          evidence: Type.String({ description: 'How you reproduced it: the command and its output, or file and line.' }),
+          fix: Type.String({ description: 'What should change.' }),
+        }),
+        { maxItems: 8 },
+      ),
+    }),
+    async execute(_id, p) {
+      sink.calls++;
+      if (sink.findings) return text('Findings were already recorded.', { terminate: true });
+      sink.findings = p.findings.map((f) => ({ title: f.title.trim(), severity: f.severity as Finding['severity'], evidence: f.evidence.trim(), fix: f.fix.trim() }));
+      return text('Recorded.', { terminate: true });
+    },
+  }) as unknown as ToolDefinition;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pre-flight: ask_user, propose_plan
+// ---------------------------------------------------------------------------------------------
+
+export interface Question {
+  question: string;
+  default?: string;
+}
+export interface ProposedPlan {
+  definitionOfDone: string[];
+  deliverables: string[];
+  approach: string;
+  check?: string;
+  assumptions?: string[];
+  tasks: BatchTask[];
+}
+export type PlanReview = { action: 'approve'; plan: ProposedPlan } | { action: 'revise'; feedback: string } | { action: 'quit' };
+
+/** Everything the pre-flight needs from a human. A terminal implementation lives in preflight.ts. */
+export interface PreflightIO {
+  ask(questions: Question[]): Promise<string[]>;
+  review(plan: ProposedPlan): Promise<PlanReview>;
+  note(message: string): void;
+}
+export interface PreflightState {
+  plan?: ProposedPlan;
+  quit?: boolean;
+  questionsAsked: number;
+}
+
+export function makePreflightTools(io: PreflightIO, state: PreflightState): ToolDefinition[] {
+  const ask = defineTool({
+    name: 'ask_user',
+    label: 'Ask the user',
+    description: 'Ask the user up to 5 clarifying questions BEFORE the unattended run starts. Only ask what would materially change the result and cannot be reasonably guessed; give a default for each so the user can just press Enter. Returns their answers.',
+    parameters: Type.Object({
+      questions: Type.Array(Type.Object({ question: Type.String(), default: Type.Optional(Type.String({ description: 'What you will assume if they have no preference.' })) }), { minItems: 1, maxItems: 5 }),
+    }),
+    async execute(_id, p) {
+      if (state.questionsAsked >= 5) return text('No more questions: you have already asked 5. Decide and call propose_plan.');
+      const qs = p.questions.slice(0, 5 - state.questionsAsked) as Question[];
+      state.questionsAsked += qs.length;
+      const answers = await io.ask(qs);
+      return text(qs.map((q, i) => `Q: ${q.question}
+A: ${answers[i]?.trim() || (q.default ? `(no preference) use the default: ${q.default}` : '(no preference) use your best judgment')}`).join('\n\n'));
+    },
+  });
+
+  const propose = defineTool({
+    name: 'propose_plan',
+    label: 'Propose plan',
+    description: 'Present the plan to the user for approval. They may approve, ask for changes (you will get their feedback; revise and call again) or cancel.',
+    parameters: Type.Object({
+      definitionOfDone: Type.Array(Type.String(), { minItems: 1, maxItems: 8, description: 'Concrete, independently checkable criteria.' }),
+      deliverables: Type.Array(Type.String()),
+      approach: Type.String({ description: 'The plan in a few sentences.' }),
+      check: Type.Optional(Type.String({ description: 'Shell command that must pass for the finished work (e.g. "npm test").' })),
+      assumptions: Type.Optional(Type.Array(Type.String(), { description: 'Assumptions this plan rests on, so the user can correct them now.' })),
+      tasks: Type.Array(
+        Type.Object({
+          title: Type.String(),
+          instructions: Type.String(),
+          doneWhen: Type.String(),
+          kind: Type.Optional(StringEnum(['work', 'review'] as const)),
+          check: Type.Optional(Type.String()),
+          touches: Type.Optional(Type.Array(Type.String())),
+          deps: Type.Optional(Type.Array(Type.String())),
+          after: Type.Optional(Type.Array(Type.Integer())),
+        }),
+        { minItems: 1, maxItems: 8, description: 'The first tasks. Tasks that use another task\'s output must list it in "after" (0-based index).' },
+      ),
+    }),
+    async execute(_id, p) {
+      const plan: ProposedPlan = { ...(p as unknown as ProposedPlan), definitionOfDone: normalizeList(p.definitionOfDone), deliverables: normalizeList(p.deliverables), assumptions: normalizeList(p.assumptions) };
+      // Validate before bothering the human.
+      const probe = new Board();
+      const { errors } = addTaskBatch(probe, plan.tasks);
+      if (errors.length) return text(`The plan has errors; fix them and call propose_plan again:\n${errors.map((e) => `- ${e}`).join('\n')}`);
+      const r = await io.review(plan);
+      if (r.action === 'approve') {
+        state.plan = r.plan;
+        return text('The user approved the plan.', { terminate: true });
+      }
+      if (r.action === 'quit') {
+        state.quit = true;
+        return text('The user cancelled.', { terminate: true });
+      }
+      return text(`The user asked for changes:\n${r.feedback}\n\nRevise the plan accordingly and call propose_plan again.`);
+    },
+  });
+
+  return [ask, propose] as unknown as ToolDefinition[];
 }

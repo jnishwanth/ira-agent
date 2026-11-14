@@ -33,7 +33,7 @@ export interface RunMeta {
   approach?: string;
   deliverables: string[];
   dod: DodItem[];
-  redTeam: { findings: string[]; taskIds: string[] };
+  redTeam: { ran?: boolean; findings: string[]; taskIds: string[] };
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

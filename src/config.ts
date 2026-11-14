@@ -4,7 +4,7 @@ import path from 'node:path';
 import { readJson } from './fsutil.js';
 
 export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
-export type Role = 'preflight' | 'planner' | 'worker' | 'verifier' | 'redteam';
+export type Role = 'preflight' | 'planner' | 'worker' | 'verifier' | 'finalverify' | 'redteam';
 
 export interface RoleThinking {
   level: ThinkingLevel;
@@ -29,6 +29,12 @@ export interface IraConfig {
     /** Grace after the abort-and-finalize prompt before the session is disposed. */
     finalizeGraceMs: number;
   };
+  /** Independent review of each `done` work task before it is committed. */
+  verifier: { enabled: boolean; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
+  /** After the planner declares completion: check every done-criterion against the final branch. */
+  finalVerify: { enabled: boolean; maxFixRounds: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
+  /** One adversarial pass over the finished deliverable; material findings become fix tasks. */
+  redTeam: { enabled: boolean; maxFixTasks: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   failurePolicy: { replanAfter: number; wrapUpAfter: number };
   wrapUp: { reserveMinMs: number; reserveFraction: number };
   server: { pauseMaxMs: number; pollMs: number };
@@ -48,6 +54,7 @@ export const DEFAULT_CONFIG: IraConfig = {
     planner: { level: 'high', budget: 8192 },
     worker: { level: 'medium', budget: 4096 },
     verifier: { level: 'low', budget: 2048 },
+    finalverify: { level: 'medium', budget: 4096 },
     redteam: { level: 'high', budget: 8192 },
   },
   budgets: {
@@ -57,6 +64,9 @@ export const DEFAULT_CONFIG: IraConfig = {
     steerAt: 0.75,
     finalizeGraceMs: 3 * 60_000,
   },
+  verifier: { enabled: true, budgets: { outputTokens: 6000, toolCalls: 12, wallClockMs: 8 * 60_000 } },
+  finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
+  redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
   wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05 },
   server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },

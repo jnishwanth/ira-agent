@@ -141,3 +141,31 @@ test('fsutil: parseDuration / formatDuration / slugify / nextClockTime', () => {
   assert.equal(nextClockTime('23:30', now)!.getDate(), 15, 'same day when still ahead');
   assert.equal(nextClockTime('25:00', now), undefined);
 });
+
+test('add: a task with the same title as a pending/running/done task is rejected as a duplicate; failed/cancelled may be re-planned', () => {
+  const b = new Board();
+  assert.equal(b.add([nt('Research the API')]).added.length, 1);
+  // the identical call repeated verbatim (a model quirk observed live)
+  const again = b.add([nt('Research the API'), nt('  research   THE api ')]);
+  assert.equal(again.added.length, 0);
+  assert.match(again.errors[0], /duplicate of t1 \(pending, same title\)/);
+  assert.equal(b.all().length, 1);
+
+  b.start('t1');
+  assert.match(b.add([nt('Research the API')]).errors[0], /duplicate of t1 \(running/);
+  b.complete('t1', RESULT);
+  assert.match(b.add([nt('Research the API')]).errors[0], /duplicate of t1 \(done/);
+
+  b.add([nt('Flaky job', { maxAttempts: 1 })]);
+  b.start('t2');
+  b.fail('t2', 'nope');
+  assert.equal(b.get('t2')!.status, 'failed');
+  assert.equal(b.add([nt('Flaky job')]).added.length, 1, 'a failed task can be re-planned under the same title');
+
+  b.add([nt('Obsolete')]);
+  b.cancel('t4');
+  assert.equal(b.add([nt('Obsolete')]).added.length, 1, 'so can a cancelled one');
+  // duplicates inside a single batch are caught too
+  const batch = new Board().add([nt('Same'), nt('Same')]);
+  assert.deepEqual([batch.added.length, batch.errors.length], [1, 1]);
+});

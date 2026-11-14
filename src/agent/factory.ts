@@ -2,12 +2,16 @@ import type { Board } from '../board.js';
 import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
 import { makeGuard } from './guard.js';
-import { PLANNER_SYSTEM, WORKER_SYSTEM } from './prompts.js';
+import type { PreflightFactory } from '../preflight.js';
+import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, WORKER_SYSTEM } from './prompts.js';
 import { createRoleSession, type AgentEnv } from './session.js';
-import { makeFinishTool, makePlannerTools, type FinishSink, type PlannerCtx } from './tools.js';
+import { makeDodTool, makeFinishTool, makeFindingsTool, makePlannerTools, makeVerdictTool, type DodSink, type FindingsSink, type FinishSink, type PlannerCtx, type VerdictSink } from './tools.js';
 
 export const WORKER_TOOLS = ['read', 'grep', 'find', 'ls', 'edit', 'write', 'bash', 'web_search', 'web_fetch'];
 export const PLANNER_TOOLS = ['read', 'grep', 'find', 'ls'];
+export const VERIFIER_TOOLS = ['read', 'grep', 'find', 'ls'];
+/** Final verification and red team may RUN things (in a disposable checkout) but not edit files. */
+export const INSPECTOR_TOOLS = ['read', 'grep', 'find', 'ls', 'bash', 'web_search', 'web_fetch'];
 
 /** The real SessionFactory: pi SDK sessions with the guard extension and IRA's result tools. */
 export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunStore; persist: () => void }): SessionFactory {
@@ -35,6 +39,54 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
       };
     },
 
+    async verifier({ task, cwd }) {
+      const sink: VerdictSink = { calls: 0 };
+      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['verdict'] });
+      const session = await createRoleSession(env, {
+        role: 'verifier',
+        cwd,
+        systemPrompt: VERIFIER_SYSTEM,
+        tools: VERIFIER_TOOLS,
+        customTools: [makeVerdictTool(sink)],
+        extensions: [guard.extension],
+        web: false,
+        name: `${task.id}-a${task.attempts}-verify`,
+      });
+      return { agent: session, guard: guard.state, verdict: () => sink.verdict, dispose: () => session.dispose() };
+    },
+
+    async finalVerifier({ cwd }) {
+      const sink: DodSink = { calls: 0 };
+      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['report_dod'] });
+      const session = await createRoleSession(env, {
+        role: 'finalverify',
+        cwd,
+        systemPrompt: FINAL_VERIFIER_SYSTEM,
+        tools: INSPECTOR_TOOLS,
+        customTools: [makeDodTool(sink)],
+        extensions: [guard.extension],
+        web: true,
+        name: `final-verify-${Date.now()}`,
+      });
+      return { agent: session, guard: guard.state, report: () => sink.report, dispose: () => session.dispose() };
+    },
+
+    async redTeam({ cwd }) {
+      const sink: FindingsSink = { calls: 0 };
+      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['report_findings'] });
+      const session = await createRoleSession(env, {
+        role: 'redteam',
+        cwd,
+        systemPrompt: REDTEAM_SYSTEM,
+        tools: INSPECTOR_TOOLS,
+        customTools: [makeFindingsTool(sink)],
+        extensions: [guard.extension],
+        web: true,
+        name: `red-team-${Date.now()}`,
+      });
+      return { agent: session, guard: guard.state, findings: () => sink.findings, dispose: () => session.dispose() };
+    },
+
     async planner({ cwd }) {
       const ctx: PlannerCtx = { board: run.board, store: run.store, persist: run.persist, declared: {}, actions: { count: 0 } };
       const guard = makeGuard({ root: cwd, denyBash });
@@ -50,5 +102,23 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
       });
       return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, dispose: () => session.dispose() };
     },
+  };
+}
+
+/** Pre-flight session (runs in the user's terminal process, before the daemon exists). Read-only tools + ask_user/propose_plan. */
+export function piPreflightFactory(env: AgentEnv): PreflightFactory {
+  return async ({ cwd, tools }) => {
+    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash });
+    const session = await createRoleSession(env, {
+      role: 'preflight',
+      cwd,
+      systemPrompt: PREFLIGHT_SYSTEM,
+      tools: PLANNER_TOOLS,
+      customTools: tools,
+      extensions: [guard.extension],
+      web: false,
+      name: 'preflight',
+    });
+    return { agent: session, guard: guard.state, dispose: () => session.dispose() };
   };
 }

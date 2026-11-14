@@ -459,3 +459,147 @@ test('planner prompt carries a deterministic workspace snapshot (files + recent 
     h.cleanup();
   }
 });
+
+// ------------------------------------------------------------------------ verifier
+const oneTaskPlanner = (extra: Record<string, unknown> = {}) => (n: number, { board, store }: any) => {
+  if (n === 1) {
+    store.update({ dod: TEST_PLAN.dod });
+    board.add([task('build it', { doneWhen: 'out.txt contains the word ready', ...extra })]);
+    return;
+  }
+  return { declare: 'ok' };
+};
+const writer = (content = 'ready') => (_t: any, cwd: string) => {
+  write(cwd, 'out.txt', content);
+  return done('wrote out.txt');
+};
+
+test('verifier: pass => task accepted; the prompt carries the done-criterion, the worker report and the diff', async () => {
+  const h = await makeHarness({ workers: 1, planner: oneTaskPlanner(), worker: writer('ready to ship'), verifier: () => ({ pass: true, concerns: ['naming is odd'] }) });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.verifierPrompts.length, 1);
+    const p = h.verifierPrompts[0];
+    assert.match(p, /Done when: out\.txt contains the word ready/);
+    assert.match(p, /wrote out\.txt/);
+    assert.match(p, /\+ready to ship/, 'the diff is included');
+    const ev = h.events().find((e) => e.type === 'verify');
+    assert.deepEqual([ev.pass, ev.concerns], [true, ['naming is odd']]);
+    assert.equal(h.board.get('t1')!.result!.status, 'done');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verifier: rejection on attempt 1 feeds the issues back; attempt 2 passes', async () => {
+  let wcalls = 0;
+  const h = await makeHarness({
+    workers: 1,
+    planner: oneTaskPlanner(),
+    worker: (_t, cwd) => {
+      wcalls++;
+      write(cwd, 'out.txt', wcalls === 1 ? 'draft' : 'ready');
+      return done();
+    },
+    verifier: (_t, { call }) => (call === 1 ? { pass: false, issues: ['out.txt does not contain the word ready'] } : { pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h), ['t1:retry', 't1:done']);
+    assert.match(h.workerPrompts.get('t1')![1], /Reviewer: out\.txt does not contain the word ready/);
+    assert.ok(fs.existsSync(path.join(h.ws.attemptsDir, 't1-a1.patch')), 'the rejected attempt is saved as a patch');
+    assert.equal(fs.readFileSync(path.join(h.ws.wsDir, 'out.txt'), 'utf8'), 'ready');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verifier: rejection on the LAST attempt keeps check-passing work as partial with the issue recorded (no work lost)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    planner: (n, ctx) => {
+      if (n === 1) return oneTaskPlanner()(n, ctx);
+      return { declare: 'accepted with caveats' };
+    },
+    worker: writer('draft'),
+    verifier: () => ({ pass: false, issues: ['does not say ready'] }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const t = h.board.get('t1')!;
+    assert.equal(t.status, 'done');
+    assert.equal(t.result!.status, 'partial');
+    assert.deepEqual(t.result!.followups, ['Unresolved reviewer issue: does not say ready']);
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'out.txt')), 'the work was merged, not discarded');
+    assert.match(h.plannerPrompts[1], /Unresolved reviewer issue: does not say ready/, 'the planner hears about it');
+    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Unresolved reviewer issue: does not say ready/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verifier: no verdict (flaky reviewer) fails open; review-kind tasks and partial results are not verified', async () => {
+  const noVerdict = await makeHarness({ workers: 1, planner: oneTaskPlanner(), worker: writer(), verifier: () => 'no-verdict' });
+  try {
+    assert.equal(await noVerdict.orch.run(), 'completed');
+    assert.equal(noVerdict.board.get('t1')!.status, 'done', 'a missing verdict must not block good work');
+  } finally {
+    noVerdict.cleanup();
+  }
+
+  const skipped = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('inspect', { kind: 'review' }), task('half', { touches: ['half.txt'] })]);
+        return;
+      }
+      return { declare: 'ok' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'half') {
+        write(cwd, 'half.txt', 'x');
+        return { status: 'partial', summary: 'got partway', assumptions: [], followups: ['finish it'] };
+      }
+      return done('nothing to change');
+    },
+    verifier: () => ({ pass: true }),
+  });
+  try {
+    assert.equal(await skipped.orch.run(), 'completed');
+    assert.equal(skipped.verifierPrompts.length, 0, 'neither a review task nor a partial result is sent to the verifier');
+  } finally {
+    skipped.cleanup();
+  }
+});
+
+test('verifier: server outage during verification requeues the task without burning its attempt', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: oneTaskPlanner(),
+    worker: writer(),
+    verifier: (_t, { call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return { pass: true };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h), ['t1:requeued', 't1:done']);
+    assert.equal(h.board.get('t1')!.attempts, 1);
+  } finally {
+    h.cleanup();
+  }
+});

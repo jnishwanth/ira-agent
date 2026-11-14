@@ -6,6 +6,10 @@ import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
 import { renderMorning } from './journal.js';
+import { persistBoard } from './loop.js';
+import { applyPlan, runPreflight, terminalIO } from './preflight.js';
+import { createAgentEnv } from './agent/session.js';
+import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
 import { isServerUp } from './server.js';
@@ -62,6 +66,7 @@ interface StartOptions {
   workers?: string;
   check?: string;
   foreground?: boolean;
+  /** commander sets this to false for --no-preflight */
   preflight?: boolean;
 }
 
@@ -85,8 +90,41 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const store = RunStore.open(meta.runDir);
   const { ws, warnings } = await Workspace.init({ runDir: meta.runDir, slug: meta.slug, objective: meta.objective, repoPath });
   store.update({ branch: ws.branch, baseSha: ws.baseSha });
-  writeSeatbeltProfile(store.paths.seatbelt, { runDir: meta.runDir, repoGitDir: repoPath ? gitCommonDir(repoPath) : undefined, extraWritable: cfg.sandbox.extraWritable, extraDenyRead: cfg.sandbox.extraDenyRead });
   for (const w of warnings) console.error(`warning: ${w}`);
+
+  // Pre-flight: the user is still here, so this is the moment to ask questions and agree on the plan.
+  if (o.preflight !== false && process.stdin.isTTY && process.stdout.isTTY) {
+    const io = terminalIO();
+    try {
+      console.log('\nPre-flight: a few minutes now save a failed night. (Use --no-preflight to skip.)');
+      const res = await runPreflight({
+        objective: meta.objective,
+        cwd: ws.wsDir,
+        io,
+        factory: piPreflightFactory(await createAgentEnv(cfg, store.paths)),
+        serverUp: () => isServerUp(model.serverUrl),
+        notes: repoPath ? [`The work happens on branch ${ws.branch}, a worktree of ${repoPath}; the user's checkout is never touched.`] : ['This is a fresh, empty git workspace.'],
+      });
+      if (res.status === 'quit') {
+        await ws.destroy();
+        console.log('Cancelled. Nothing was started and nothing was left behind.');
+        return 0;
+      }
+      if (res.status === 'approved') {
+        const board = new Board(cfg.maxAttempts);
+        const applied = applyPlan(store, board, res.plan!);
+        persistBoard(store, board);
+        for (const e of applied.errors) console.error(`warning: plan task skipped: ${e}`);
+        console.log(`\nPlan approved: ${applied.added.length} task(s) queued, ${store.meta.dod.length} done-criteria.`);
+      } else {
+        console.error(`Pre-flight did not produce a plan (${res.error}). Continuing: the planner will plan on its own.`);
+      }
+    } finally {
+      io.close();
+    }
+  }
+
+  writeSeatbeltProfile(store.paths.seatbelt, { runDir: meta.runDir, repoGitDir: repoPath ? gitCommonDir(repoPath) : undefined, extraWritable: cfg.sandbox.extraWritable, extraDenyRead: cfg.sandbox.extraDenyRead });
 
   const entry = process.argv[1];
   const { command, args } = sandboxed(process.execPath, [...process.execArgv, entry, '__daemon', meta.runDir], store.paths.seatbelt);
@@ -115,6 +153,7 @@ export async function runCli(argv: string[]): Promise<void> {
     .option('--max-time <duration>', 'run for at most this long (default 8h)')
     .option('--workers <n>', 'parallel workers (default 2; Splash decodes serially, so more rarely helps)')
     .option('--check <cmd>', 'shell command that must pass before work is accepted (e.g. "npm test")')
+    .option('--no-preflight', 'skip the interactive questions and plan approval; the planner plans on its own')
     .option('--foreground', 'run attached to this terminal instead of in the background')
     .action(async (objective: string | undefined, o: StartOptions) => {
       if (!objective) return program.help({ error: true });

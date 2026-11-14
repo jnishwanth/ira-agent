@@ -12,7 +12,8 @@ import type { RunStore } from './run.js';
 import { gateTask, runCheck } from './verify.js';
 import { Workspace } from './workspace.js';
 import { runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
-import { buildPlannerPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
+import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
+import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 
 export interface WorkerHandle {
@@ -31,7 +32,28 @@ export interface PlannerHandle {
   actions(): number;
   dispose(): void;
 }
+export interface VerifierHandle {
+  agent: AgentLike;
+  guard: { finalizing: boolean };
+  verdict(): Verdict | undefined;
+  dispose(): void;
+}
+export interface FinalVerifierHandle {
+  agent: AgentLike;
+  guard: { finalizing: boolean };
+  report(): DodReport | undefined;
+  dispose(): void;
+}
+export interface RedTeamHandle {
+  agent: AgentLike;
+  guard: { finalizing: boolean };
+  findings(): Finding[] | undefined;
+  dispose(): void;
+}
 export interface SessionFactory {
+  finalVerifier(input: { cwd: string; prompt: string }): Promise<FinalVerifierHandle>;
+  redTeam(input: { cwd: string; prompt: string }): Promise<RedTeamHandle>;
+  verifier(input: { task: Task; cwd: string; prompt: string }): Promise<VerifierHandle>;
   worker(input: { task: Task; cwd: string; prompt: string }): Promise<WorkerHandle>;
   planner(input: { prompt: string; cwd: string }): Promise<PlannerHandle>;
 }
@@ -53,8 +75,6 @@ export interface LoopDeps {
   waitServer?: (signal: AbortSignal) => Promise<boolean>;
   check?: typeof runCheck;
   tickMs?: number;
-  /** Hook for the final-verification / red-team phases (M4). Runs after the planner declares completion. */
-  finalize?: () => Promise<void>;
 }
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
@@ -75,6 +95,9 @@ export class Orchestrator {
   private declared?: string;
   private stopping?: string;
   private serverDown = false;
+  private verifyRounds = 0;
+  /** A final verification was attempted (even if it produced no report): wrap-up must not repeat it. */
+  private finalVerifyAttempted = false;
   private readonly hardStop = new AbortController();
 
   constructor(private d: LoopDeps) {}
@@ -103,10 +126,10 @@ export class Orchestrator {
     store.update({ status: 'running', phase: 'work', pid: process.pid });
     this.event('run_start', { recovered: recovered.map((t) => t.id), deadline: store.meta.deadline, workers: store.meta.workers });
     try {
-      await this.workPhase();
-      if (this.declared && !this.stopping && this.d.finalize) {
-        store.update({ phase: 'final-verify' });
-        await this.d.finalize();
+      for (;;) {
+        await this.workPhase();
+        if (!this.declared || this.stopping) break;
+        if ((await this.finishChecks()) === 'done') break;
       }
     } catch (err: any) {
       this.event('run_error', { error: String(err?.stack ?? err) });
@@ -120,8 +143,7 @@ export class Orchestrator {
   private async workPhase(): Promise<void> {
     const { store, board, cfg } = this.d;
     const tick = this.d.tickMs ?? 1000;
-    const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    const reserve = wrapUpReserveMs(cfg, total);
+    const reserve = this.reserveMs();
 
     for (;;) {
       this.checkStopConditions(reserve);
@@ -188,6 +210,149 @@ export class Orchestrator {
     store.update({ status: ok ? 'running' : 'paused' });
     this.event(ok ? 'server_up' : 'server_gave_up');
     return ok;
+  }
+
+  private reserveMs(): number {
+    const { store, cfg } = this.d;
+    return wrapUpReserveMs(cfg, Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt));
+  }
+
+  /** Enough time left to act on a failed verification or a red-team finding (fix + re-verify)? */
+  private timeForFixes(): boolean {
+    return this.d.store.msUntilDeadline() > this.reserveMs() + 10 * 60_000;
+  }
+
+  private reopen(note: string) {
+    this.declared = undefined;
+    this.plannerDirty = true;
+    this.emptyPlans = 0;
+    this.plannerNotes.push(note);
+    this.d.store.update({ phase: 'work' });
+  }
+
+  // ----------------------------------------------------------------- final verification, red team
+  /** After the planner declares completion: verify every done-criterion, then red-team once. */
+  private async finishChecks(): Promise<'done' | 'reopened'> {
+    const { store, cfg } = this.d;
+    if (cfg.finalVerify.enabled) {
+      store.update({ phase: 'final-verify' });
+      const r = await this.finalVerify(this.declared, { signal: this.hardStop.signal });
+      if (!r.ok && this.verifyRounds < cfg.finalVerify.maxFixRounds && this.timeForFixes()) {
+        this.verifyRounds++;
+        this.reopen(`FINAL VERIFICATION FAILED (round ${this.verifyRounds}). Fix these, then declare completion again:\n${r.problems.map((p) => `  - ${p}`).join('\n')}`);
+        return 'reopened';
+      }
+    }
+    if (cfg.redTeam.enabled && !store.meta.redTeam.ran && this.timeForFixes()) {
+      store.update({ phase: 'red-team' });
+      const added = await this.redTeam();
+      if (added > 0) {
+        this.reopen(`The red team found material problems; ${added} fix task(s) were queued (${store.meta.redTeam.taskIds.join(', ')}). When they are done, declare completion again.`);
+        return 'reopened';
+      }
+    }
+    return 'done';
+  }
+
+  /** Verify every done-criterion against a disposable checkout of the run branch. Fail-open on infrastructure trouble. */
+  private async finalVerify(evidence: string | undefined, o: { signal: AbortSignal; wallClockMs?: number }): Promise<{ ok: boolean; problems: string[] }> {
+    const { ws, store, board, cfg, factory } = this.d;
+    this.finalVerifyAttempted = true;
+    const problems: string[] = [];
+    let handle: FinalVerifierHandle | undefined;
+    let created = false;
+    try {
+      const cwd = await ws.createTaskWorktree('final');
+      created = true;
+      let check: { cmd: string; ok: boolean; output: string } | undefined;
+      if (store.meta.check) {
+        const r = await (this.d.check ?? runCheck)(store.meta.check, cwd);
+        check = { cmd: store.meta.check, ok: r.ok, output: r.output };
+        if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
+      }
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check);
+      handle = await factory.finalVerifier({ cwd, prompt });
+      const b = cfg.finalVerify.budgets;
+      const run = await runAgent(handle.agent, {
+        prompt,
+        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: o.wallClockMs ?? b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
+        isDone: () => !!handle!.report(),
+        resultTool: 'report_dod',
+        guard: handle.guard,
+        signal: o.signal,
+        serverUp: this.d.serverUp,
+        tickMs: this.d.tickMs,
+      });
+      store.addTokens(run.usage.input, run.usage.output);
+      const report = handle.report();
+      this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), checkOk: check?.ok, tokens: run.usage.output });
+      if (report) {
+        store.update((m) => {
+          for (const it of report.items) {
+            const d = m.dod.find((x) => x.id === it.id);
+            if (d) {
+              d.status = it.status;
+              d.evidence = it.evidence;
+            }
+          }
+        });
+        for (const it of report.items) if (it.status === 'fail') problems.push(`${it.id}: ${it.evidence}`);
+      }
+    } catch (err: any) {
+      this.event('final_verify_error', { error: String(err?.message ?? err) });
+    } finally {
+      handle?.dispose();
+      if (created) await ws.removeTaskWorktree('final').catch(() => {});
+    }
+    return { ok: problems.length === 0, problems };
+  }
+
+  /** One adversarial pass. Material findings (up to maxFixTasks) become fix tasks. Returns how many were queued. */
+  private async redTeam(): Promise<number> {
+    const { ws, store, board, cfg, factory } = this.d;
+    store.update((m) => void (m.redTeam.ran = true)); // set first: a crash must not trigger a second pass
+    let handle: RedTeamHandle | undefined;
+    let created = false;
+    try {
+      const cwd = await ws.createTaskWorktree('redteam');
+      created = true;
+      const prompt = buildRedTeamPrompt(this.d.promptCtx(), board);
+      handle = await factory.redTeam({ cwd, prompt });
+      const b = cfg.redTeam.budgets;
+      const run = await runAgent(handle.agent, {
+        prompt,
+        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
+        isDone: () => !!handle!.findings(),
+        resultTool: 'report_findings',
+        guard: handle.guard,
+        signal: this.hardStop.signal,
+        serverUp: this.d.serverUp,
+        tickMs: this.d.tickMs,
+      });
+      store.addTokens(run.usage.input, run.usage.output);
+      const findings = handle.findings() ?? [];
+      this.event('red_team', { reason: run.reason, findings: findings.map((f) => `${f.severity}:${f.title}`), tokens: run.usage.output });
+      const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
+      const added = board.add(
+        material.map((f) => ({
+          title: `Fix: ${f.title}`.slice(0, 90),
+          instructions: `A red-team review of the finished work found this problem:\n\n${f.title}\n\nEvidence:\n${f.evidence}\n\nSuggested fix: ${f.fix}\n\nReproduce it first, fix the root cause, and make sure existing behaviour and checks still pass.`,
+          doneWhen: `The problem no longer reproduces: ${f.title}`,
+        })),
+      ).added;
+      store.update((m) => {
+        m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
+        m.redTeam.taskIds = added.map((t) => t.id);
+      });
+      this.persist();
+      return added.length;
+    } catch (err: any) {
+      this.event('red_team_error', { error: String(err?.message ?? err) });
+      return 0;
+    } finally {
+      handle?.dispose();
+      if (created) await ws.removeTaskWorktree('redteam').catch(() => {});
+    }
   }
 
   // --------------------------------------------------------------------------------- planner
@@ -318,7 +483,28 @@ export class Orchestrator {
       finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`] };
     }
 
-    const res = finalResult!;
+    let res = finalResult!;
+
+    // Independent review of "done" work. Fail-open on verifier trouble; on the LAST attempt a rejection
+    // keeps the (check-passing) work as partial with the issues recorded, so nothing is lost.
+    if (this.d.cfg.verifier.enabled && task.kind === 'work' && res.status === 'done' && !noResult) {
+      const v = await this.verify(task, cwd, res, gate.warnings);
+      if (v.outcome === 'server') {
+        await ws.savePatch(task.id, task.attempts);
+        await ws.removeTaskWorktree(task.id);
+        board.requeue(task.id);
+        this.serverDown = true;
+        this.persist();
+        return end('requeued', { error: 'model server down during verification' });
+      }
+      if (v.outcome === 'fail') {
+        if (task.attempts < task.maxAttempts) {
+          return this.failTask(task, `verifier rejected the work: ${v.issues[0]}`, v.issues.map((i) => `Reviewer: ${i}`), end);
+        }
+        res = { ...res, status: 'partial', followups: [...res.followups, ...v.issues.map((i) => `Unresolved reviewer issue: ${i}`)] };
+      }
+    }
+
     const trailers = res.assumptions.map((a) => `Assumption: ${a.replace(/\s+/g, ' ')}`).join('\n');
     const sha = await ws.commitTask(task.id, `ira(${task.id}): ${task.title}${trailers ? `\n\n${trailers}` : ''}`);
     let merged: string | undefined;
@@ -346,6 +532,38 @@ export class Orchestrator {
     end('done', { commit: merged?.slice(0, 8), status: res.status, changed: changed.length, finalized: run.finalized });
   }
 
+  private async verify(task: Task, cwd: string, res: TaskResult, warnings: string[]): Promise<{ outcome: 'pass' | 'fail' | 'skipped' | 'server'; issues: string[] }> {
+    const { ws, store, cfg } = this.d;
+    let handle: VerifierHandle | undefined;
+    try {
+      const diff = await ws.diff(task.id);
+      const prompt = buildVerifierPrompt(this.d.promptCtx(), task, res, diff, warnings);
+      handle = await this.d.factory.verifier({ task, cwd, prompt });
+      const vb = cfg.verifier.budgets;
+      const run = await runAgent(handle.agent, {
+        prompt,
+        budgets: { outputTokens: vb.outputTokens, toolCalls: vb.toolCalls, wallClockMs: vb.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
+        isDone: () => !!handle!.verdict(),
+        resultTool: 'verdict',
+        guard: handle.guard,
+        signal: this.hardStop.signal,
+        serverUp: this.d.serverUp,
+        tickMs: this.d.tickMs,
+      });
+      store.addTokens(run.usage.input, run.usage.output);
+      const v = handle.verdict();
+      this.event('verify', { id: task.id, reason: run.reason, pass: v?.pass, issues: v?.issues, concerns: v?.concerns, tokens: run.usage.output });
+      if (run.reason === 'server' || run.reason === 'stopped') return { outcome: 'server', issues: [] };
+      if (!v) return { outcome: 'skipped', issues: [] }; // fail-open: a flaky reviewer must not block good work
+      return { outcome: v.pass ? 'pass' : 'fail', issues: v.issues };
+    } catch (err: any) {
+      this.event('verify_error', { id: task.id, error: String(err?.message ?? err) });
+      return { outcome: 'skipped', issues: [] };
+    } finally {
+      handle?.dispose();
+    }
+  }
+
   private async failTask(task: Task, reason: string, feedback: string[], end: (o: string, e?: Record<string, unknown>) => void, free = false): Promise<void> {
     const { board, ws, store, journal } = this.d;
     const patch = await ws.savePatch(task.id, task.attempts);
@@ -367,6 +585,14 @@ export class Orchestrator {
     store.update({ phase: 'wrap-up' });
     this.hardStop.abort();
     await Promise.allSettled([...this.running.values(), ...(this.planner ? [this.planner] : [])]);
+    // The reserve exists for this: a run that ended without verifying (deadline, stall) still gets its done-criteria
+    // checked so the report states what is true. Skipped on user stop, crash, or when time is nearly gone.
+    const left = store.msUntilDeadline();
+    if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 4 * 60_000) {
+      store.update({ phase: 'final-verify' });
+      await this.finalVerify(undefined, { signal: AbortSignal.timeout(Math.min(8 * 60_000, left - 2 * 60_000)), wallClockMs: Math.min(8 * 60_000, left - 2 * 60_000) });
+    }
+    store.update({ phase: 'wrap-up' });
     try {
       await ws.commitWorkspace('ira: wrap-up');
     } catch (e: any) {

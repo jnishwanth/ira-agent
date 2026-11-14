@@ -150,6 +150,14 @@ export class Board {
         errors.push(`${label}: title, instructions and doneWhen are required`);
         continue;
       }
+      // Models sometimes re-issue an identical add_tasks call. A task with the same title as one that is
+      // pending, running or done is a duplicate; failed/cancelled ones may legitimately be re-planned.
+      const key = n.title.trim().toLowerCase().replace(/\s+/g, ' ');
+      const dup = [...this.tasks.values()].find((t) => ['pending', 'running', 'done'].includes(t.status) && t.title.trim().toLowerCase().replace(/\s+/g, ' ') === key);
+      if (dup) {
+        errors.push(`${label}: duplicate of ${dup.id} (${dup.status}, same title); not added. Use update_task to change it, or give a new task a different title.`);
+        continue;
+      }
       const deps = n.deps ?? [];
       const unknown = deps.filter((d) => !this.tasks.has(d));
       if (unknown.length) {

@@ -205,6 +205,16 @@ export class Workspace {
     return this.head();
   }
 
+  /** Remove everything a cancelled run created: the worktree + branch (repo mode) and the run directory. */
+  async destroy(): Promise<void> {
+    if (this.repoPath) {
+      await git(this.repoPath, ['worktree', 'remove', '--force', this.wsDir], { allowFail: true });
+      await git(this.repoPath, ['worktree', 'prune'], { allowFail: true });
+      await git(this.repoPath, ['branch', '-D', this.branch], { allowFail: true });
+    }
+    fs.rmSync(this.runDir, { recursive: true, force: true });
+  }
+
   /** Compact, deterministic picture of the run branch for the planner: tracked files and recent commits. */
   async snapshot(maxFiles = 80, maxCommits = 10): Promise<string> {
     const files = (await git(this.wsDir, ['ls-files'])).stdout.split('\n').filter(Boolean);
