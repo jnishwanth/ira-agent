@@ -1,0 +1,88 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
+
+export interface GuardState {
+  /** Set by the watchdog when the budget is spent: only `finish_task` may run. */
+  finalizing: boolean;
+  blocked: Array<{ tool: string; detail: string; reason: string }>;
+}
+
+export interface GuardOptions {
+  /** The only tree write/edit may touch (besides temp dirs): the task worktree. */
+  root: string;
+  /** Regex sources (case-insensitive) matched against bash commands. */
+  denyBash: string[];
+  /** Tools that stay allowed while finalizing. */
+  finalizeTools?: string[];
+}
+
+const real = (p: string): string => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+const TEMP_ROOTS = ['/tmp', '/private/tmp', '/private/var/folders'];
+
+/** Resolve a (possibly relative, possibly not-yet-existing) path against root, following symlinks of the nearest existing parent. */
+export function resolveForWrite(root: string, p: string): string {
+  const abs = path.resolve(root, p.replace(/^~(?=$|\/)/, os.homedir()));
+  let probe = abs;
+  const tail: string[] = [];
+  while (!fs.existsSync(probe) && path.dirname(probe) !== probe) {
+    tail.unshift(path.basename(probe));
+    probe = path.dirname(probe);
+  }
+  return path.join(real(probe), ...tail);
+}
+
+export function isInside(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; state: GuardState } {
+  const state: GuardState = { finalizing: false, blocked: [] };
+  const root = real(opts.root);
+  const deny = opts.denyBash.map((s) => new RegExp(s, 'i'));
+  const finalizeTools = new Set(opts.finalizeTools ?? ['finish_task']);
+
+  const block = (tool: string, detail: string, reason: string) => {
+    state.blocked.push({ tool, detail: detail.slice(0, 200), reason });
+    return { block: true as const, reason };
+  };
+
+  const extension: ExtensionFactory = (pi) => {
+    pi.on('tool_call', (event) => {
+      const tool = event.toolName;
+      const input = (event.input ?? {}) as Record<string, unknown>;
+
+      if (state.finalizing && !finalizeTools.has(tool)) {
+        return block(tool, tool, 'Your budget is exhausted. Do not call any other tool: call finish_task now with what you have.');
+      }
+
+      if (tool === 'bash') {
+        const cmd = String(input.command ?? '');
+        const hit = deny.find((r) => r.test(cmd));
+        if (hit) {
+          return block(tool, cmd, 'Blocked by IRA safety policy (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in finish_task.');
+        }
+      }
+
+      if (tool === 'write' || tool === 'edit') {
+        const target = resolveForWrite(root, String(input.path ?? ''));
+        const ok = isInside(root, target) || TEMP_ROOTS.some((t) => isInside(t, target));
+        if (!ok) {
+          return block(tool, String(input.path), `Writes are limited to your task workspace (${root}). ${target} is outside it.`);
+        }
+      }
+      return undefined;
+    });
+  };
+
+  return { extension, state };
+}

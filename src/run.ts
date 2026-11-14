@@ -1,0 +1,203 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicWriteJson, isPidDead, readJson, runTimestamp, slugify } from './fsutil.js';
+
+export type RunStatus = 'running' | 'paused' | 'completed' | 'stopped' | 'failed';
+export type Phase = 'preflight' | 'work' | 'final-verify' | 'red-team' | 'wrap-up' | 'done';
+
+export interface DodItem {
+  id: string;
+  text: string;
+  status: 'unknown' | 'pass' | 'fail';
+  evidence?: string;
+}
+
+export interface RunMeta {
+  id: string;
+  slug: string;
+  objective: string;
+  runDir: string;
+  repoPath?: string;
+  branch: string;
+  baseSha?: string;
+  status: RunStatus;
+  phase: Phase;
+  startedAt: string;
+  endedAt?: string;
+  /** Absolute ISO deadline (`--until` / `--max-time`). */
+  deadline: string;
+  pid?: number;
+  workers: number;
+  /** Run-level check command (e.g. `npm test`). */
+  check?: string;
+  approach?: string;
+  deliverables: string[];
+  dod: DodItem[];
+  redTeam: { findings: string[]; taskIds: string[] };
+  tokens: { input: number; output: number };
+  consecutiveFailures: number;
+  stopReason?: string;
+}
+
+export interface RunPaths {
+  runDir: string;
+  state: string; // .ira dir
+  meta: string;
+  plan: string;
+  board: string;
+  journal: string;
+  assumptions: string;
+  events: string;
+  sessions: string;
+  attempts: string;
+  seatbelt: string;
+  agentDir: string;
+  daemonLog: string;
+  ws: string;
+  wt: string;
+  morning: string;
+  stopFlag: string;
+}
+
+export function runPaths(runDir: string): RunPaths {
+  const state = path.join(runDir, '.ira');
+  return {
+    runDir,
+    state,
+    meta: path.join(state, 'run.json'),
+    plan: path.join(state, 'plan.md'),
+    board: path.join(state, 'board.json'),
+    journal: path.join(state, 'journal.md'),
+    assumptions: path.join(state, 'assumptions.md'),
+    events: path.join(state, 'events.jsonl'),
+    sessions: path.join(state, 'sessions'),
+    attempts: path.join(state, 'attempts'),
+    seatbelt: path.join(state, 'seatbelt.sb'),
+    agentDir: path.join(state, 'agent'),
+    daemonLog: path.join(state, 'daemon.log'),
+    ws: path.join(runDir, 'ws'),
+    wt: path.join(runDir, 'wt'),
+    morning: path.join(runDir, 'MORNING.md'),
+    stopFlag: path.join(state, 'STOP'),
+  };
+}
+
+export interface NewRun {
+  home: string;
+  objective: string;
+  deadline: Date;
+  workers: number;
+  repoPath?: string;
+  check?: string;
+  now?: Date;
+}
+
+/** Create the run directory + run.json. The workspace (git) is initialised separately. */
+export function createRun(n: NewRun): RunMeta {
+  const now = n.now ?? new Date();
+  const slug = slugify(n.objective);
+  let id = `${runTimestamp(now)}-${slug}`;
+  for (let i = 2; fs.existsSync(path.join(n.home, 'runs', id)); i++) id = `${runTimestamp(now)}-${slug}-${i}`;
+  const runDir = path.join(n.home, 'runs', id);
+  const p = runPaths(runDir);
+  for (const d of [p.state, p.sessions, p.attempts]) fs.mkdirSync(d, { recursive: true });
+  const meta: RunMeta = {
+    id,
+    slug,
+    objective: n.objective.trim(),
+    runDir,
+    repoPath: n.repoPath,
+    branch: '',
+    status: 'running',
+    phase: 'preflight',
+    startedAt: now.toISOString(),
+    deadline: n.deadline.toISOString(),
+    workers: n.workers,
+    check: n.check,
+    deliverables: [],
+    dod: [],
+    redTeam: { findings: [], taskIds: [] },
+    tokens: { input: 0, output: 0 },
+    consecutiveFailures: 0,
+  };
+  atomicWriteJson(p.meta, meta);
+  return meta;
+}
+
+export class RunStore {
+  readonly paths: RunPaths;
+  private _meta: RunMeta;
+
+  private constructor(meta: RunMeta) {
+    this._meta = meta;
+    this.paths = runPaths(meta.runDir);
+  }
+
+  static open(runDir: string): RunStore {
+    const meta = readJson<RunMeta>(runPaths(runDir).meta);
+    if (!meta) throw new Error(`Not an IRA run directory (no .ira/run.json): ${runDir}`);
+    return new RunStore(meta);
+  }
+
+  static from(meta: RunMeta): RunStore {
+    return new RunStore(meta);
+  }
+
+  get meta(): Readonly<RunMeta> {
+    return this._meta;
+  }
+
+  update(patch: Partial<RunMeta> | ((m: RunMeta) => void)): RunMeta {
+    if (typeof patch === 'function') patch(this._meta);
+    else Object.assign(this._meta, patch);
+    atomicWriteJson(this.paths.meta, this._meta);
+    return this._meta;
+  }
+
+  addTokens(input: number, output: number): void {
+    this.update((m) => {
+      m.tokens.input += input;
+      m.tokens.output += output;
+    });
+  }
+
+  msUntilDeadline(now = Date.now()): number {
+    return Date.parse(this._meta.deadline) - now;
+  }
+
+  /** `ira stop` drops this flag; the daemon polls it. */
+  stopRequested(): boolean {
+    return fs.existsSync(this.paths.stopFlag);
+  }
+}
+
+export interface RunSummary {
+  meta: RunMeta;
+  alive: boolean;
+}
+
+/** All runs, newest first. A run marked running whose daemon is dead is reported as not alive. */
+export function listRuns(home: string): RunSummary[] {
+  const root = path.join(home, 'runs');
+  if (!fs.existsSync(root)) return [];
+  return fs
+    .readdirSync(root)
+    .map((d) => readJson<RunMeta>(runPaths(path.join(root, d)).meta))
+    .filter((m): m is RunMeta => !!m)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    .map((meta) => ({ meta, alive: meta.status === 'running' && !!meta.pid && !isPidDead(meta.pid) }));
+}
+
+/** Resolve a user-supplied run reference: absolute path, exact id, unique id fragment, or latest if omitted. */
+export function resolveRun(home: string, ref?: string): RunMeta {
+  if (ref && fs.existsSync(path.join(ref, '.ira', 'run.json'))) return RunStore.open(path.resolve(ref)).meta;
+  const runs = listRuns(home);
+  if (runs.length === 0) throw new Error(`No runs found in ${path.join(home, 'runs')}`);
+  if (!ref) return runs[0].meta;
+  const exact = runs.find((r) => r.meta.id === ref);
+  if (exact) return exact.meta;
+  const hits = runs.filter((r) => r.meta.id.includes(ref));
+  if (hits.length === 1) return hits[0].meta;
+  if (hits.length === 0) throw new Error(`No run matches "${ref}"`);
+  throw new Error(`"${ref}" is ambiguous: ${hits.slice(0, 5).map((r) => r.meta.id).join(', ')}`);
+}

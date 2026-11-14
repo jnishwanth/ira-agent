@@ -1,0 +1,61 @@
+import fs from 'node:fs';
+import { Board } from './board.js';
+import { iraHome, loadConfig } from './config.js';
+import { readJson } from './fsutil.js';
+import { Journal } from './journal.js';
+import { Orchestrator, persistBoard } from './loop.js';
+import { RunStore } from './run.js';
+import { isServerUp } from './server.js';
+import { sleepManager } from './sleep.js';
+import { Workspace } from './workspace.js';
+import { piSessionFactory } from './agent/factory.js';
+import { loadProjectInstructions } from './agent/prompts.js';
+import { createAgentEnv } from './agent/session.js';
+
+/** The unattended process: runs one run to completion. Returns the process exit code. */
+export async function runDaemon(runDir: string): Promise<number> {
+  const store = RunStore.open(runDir);
+  const journal = new Journal(store.paths);
+  const cfg = loadConfig(iraHome());
+  const board = (() => {
+    const saved = readJson<ReturnType<Board['toJSON']>>(store.paths.board);
+    return saved ? Board.fromJSON(saved, cfg.maxAttempts) : new Board(cfg.maxAttempts);
+  })();
+  const persist = () => persistBoard(store, board);
+
+  const sleepOn = sleepManager.start(true);
+  journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version });
+
+  // First signal: graceful stop (running tasks finish, MORNING.md written). Second: stop now.
+  let signals = 0;
+  const onSignal = () => {
+    fs.writeFileSync(store.paths.stopFlag, ++signals > 1 ? 'now' : '');
+    journal.event('signal', { count: signals });
+  };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+
+  try {
+    const env = await createAgentEnv(cfg, store.paths);
+    const ws = Workspace.open(runDir, store.meta.slug, store.meta.branch, store.meta.repoPath, store.meta.baseSha);
+    const projectInstructions = loadProjectInstructions(ws.wsDir);
+    const orch = new Orchestrator({
+      store,
+      board,
+      ws,
+      journal,
+      cfg,
+      factory: piSessionFactory(env, { board, store, persist }),
+      promptCtx: () => ({ meta: store.meta, projectInstructions }),
+      serverUp: () => isServerUp(env.model.serverUrl),
+    });
+    const end = await orch.run();
+    return end === 'failed' ? 1 : 0;
+  } catch (err: any) {
+    journal.event('daemon_error', { error: String(err?.stack ?? err) });
+    store.update({ status: 'failed', phase: 'done', endedAt: new Date().toISOString(), stopReason: `daemon error: ${err?.message ?? err}` });
+    return 1;
+  } finally {
+    sleepManager.stop();
+  }
+}

@@ -1,0 +1,160 @@
+import { appendLine, formatDuration } from './fsutil.js';
+import type { Task } from './board.js';
+import type { RunMeta, RunPaths } from './run.js';
+
+/** Append-only logs: events.jsonl (machine), journal.md (human timeline), assumptions.md (flagged guesses). */
+export class Journal {
+  constructor(private paths: RunPaths) {}
+
+  event(type: string, data: Record<string, unknown> = {}): void {
+    appendLine(this.paths.events, JSON.stringify({ ts: new Date().toISOString(), type, ...data }));
+  }
+
+  entry(markdown: string, now = new Date()): void {
+    const hhmm = now.toTimeString().slice(0, 5);
+    appendLine(this.paths.journal, `## ${hhmm} ${markdown.trim()}\n`);
+  }
+
+  assumptions(task: Pick<Task, 'id' | 'title'>, items: string[]): void {
+    for (const a of items) appendLine(this.paths.assumptions, `- [${task.id}] ${task.title}: ${a}`);
+  }
+}
+
+/** One deterministic journal line block for a finished task attempt. */
+export function journalEntryForTask(t: Task, outcome: 'done' | 'retry' | 'failed', note?: string): string {
+  const head = `${t.id} ${t.title} — ${outcome === 'done' ? 'DONE' : outcome === 'retry' ? `RETRY (attempt ${t.attempts}/${t.maxAttempts})` : 'FAILED'}`;
+  const lines = [head];
+  if (t.result?.summary) lines.push(t.result.summary.trim());
+  if (note) lines.push(note.trim());
+  if (t.commit) lines.push(`commit ${t.commit.slice(0, 8)}`);
+  return lines.join('\n');
+}
+
+// ----------------------------------------------------------------------------------------------
+// MORNING.md
+// ----------------------------------------------------------------------------------------------
+
+export interface MorningInput {
+  meta: RunMeta;
+  tasks: Task[];
+  /** `git log --format='%h %s'` of the run branch since the base, newest first. */
+  commits: string[];
+  now?: Date;
+}
+
+const ICON = { pass: '✅', fail: '❌', unknown: '❔' } as const;
+
+function outcomeLine(meta: RunMeta): string {
+  const total = meta.dod.length;
+  const pass = meta.dod.filter((d) => d.status === 'pass').length;
+  const reason = meta.stopReason ? ` — ${meta.stopReason}` : '';
+  if (meta.status === 'failed') return `❌ **Run failed**${reason}`;
+  if (meta.status === 'stopped') return `⏹ **Stopped early**${reason} (${pass}/${total} done-criteria met)`;
+  if (meta.status === 'running' || meta.status === 'paused') return `⏳ **Still ${meta.status}** (${pass}/${total} done-criteria met so far)`;
+  if (total === 0) return '⚠️ **Finished, but no definition of done was recorded**';
+  const fail = meta.dod.filter((d) => d.status === 'fail').length;
+  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)`;
+  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.`;
+  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
+}
+
+export function renderMorning(input: MorningInput): string {
+  const { meta, tasks, commits } = input;
+  const now = input.now ?? new Date();
+  const end = meta.endedAt ? new Date(meta.endedAt) : now;
+  const elapsedMs = end.getTime() - new Date(meta.startedAt).getTime();
+  const out: string[] = [];
+  const h = (s: string) => out.push(`\n## ${s}\n`);
+
+  out.push(`# Morning report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
+  out.push('');
+  out.push(outcomeLine(meta));
+  out.push('');
+  out.push(`- Run: \`${meta.id}\` · ${formatDuration(elapsedMs)} · phase \`${meta.phase}\``);
+  out.push(`- Branch: \`${meta.branch}\`${meta.repoPath ? ` in \`${meta.repoPath}\`` : ''}`);
+  out.push(`- Workspace: \`${meta.runDir}/ws\``);
+
+  // 1. Flagged assumptions come first: these are decisions the agent made for you.
+  const assumed = tasks.flatMap((t) => (t.result?.assumptions ?? []).map((a) => ({ id: t.id, title: t.title, text: a })));
+  const seen = new Set<string>();
+  const uniq = assumed.filter((a) => {
+    const k = a.text.trim().toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  h(`⚠️ Assumptions I made for you (${uniq.length})`);
+  if (uniq.length === 0) out.push('None flagged.');
+  else {
+    out.push('These were guesses made instead of waiting for you. Overturn any that are wrong:\n');
+    for (const a of uniq) out.push(`- ${a.text.trim()}  _(${a.id}: ${a.title})_`);
+  }
+
+  // 2. Definition of done
+  h('Definition of done');
+  if (meta.dod.length === 0) out.push('_No criteria recorded._');
+  for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - evidence: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+
+  // 3. Deliverables and how to review
+  h('What was produced');
+  if (meta.deliverables.length) for (const d of meta.deliverables) out.push(`- \`${d}\``);
+  else out.push('_No deliverables declared._');
+  out.push('');
+  out.push(`${commits.length} commit${commits.length === 1 ? '' : 's'} on \`${meta.branch}\`:`);
+  out.push('');
+  out.push('```');
+  out.push(...(commits.length ? commits.slice(0, 40) : ['(none)']));
+  if (commits.length > 40) out.push(`… and ${commits.length - 40} more`);
+  out.push('```');
+
+  h('Review it');
+  out.push('```sh');
+  if (meta.repoPath && meta.baseSha) {
+    const base = meta.baseSha.slice(0, 10);
+    out.push(`git -C ${meta.repoPath} log --oneline ${base}..${meta.branch}`);
+    out.push(`git -C ${meta.repoPath} diff --stat ${base}..${meta.branch}`);
+    out.push(`git -C ${meta.repoPath} merge --ff-only ${meta.branch}      # adopt it (nothing was pushed)`);
+    out.push(`git -C ${meta.repoPath} worktree remove ${meta.runDir}/ws   # clean up afterwards`);
+  } else {
+    out.push(`cd ${meta.runDir}/ws && git log --oneline && ls`);
+  }
+  out.push('```');
+
+  // 4. Problems
+  const failed = tasks.filter((t) => t.status === 'failed');
+  const blockedOrCancelled = tasks.filter((t) => t.status === 'cancelled');
+  h(`Failed tasks (${failed.length})`);
+  if (failed.length === 0) out.push('None.');
+  for (const t of failed) {
+    out.push(`- **${t.id} ${t.title}**: ${t.error ?? 'failed'}`);
+    const last = t.feedback.at(-1);
+    if (last && last !== t.error) out.push(`  - last feedback: ${last.replace(/\n/g, ' ').slice(0, 300)}`);
+    out.push(`  - partial work (if any): \`.ira/attempts/${t.id}-a*.patch\``);
+  }
+  if (blockedOrCancelled.length) out.push(`\nCancelled: ${blockedOrCancelled.map((t) => `${t.id} ${t.title}`).join('; ')}`);
+
+  if (meta.redTeam.findings.length) {
+    h('Red-team findings');
+    for (const f of meta.redTeam.findings) out.push(`- ${f.trim()}`);
+    if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}`);
+  }
+
+  // 5. Follow-ups not turned into tasks
+  const followups = [...new Set(tasks.flatMap((t) => t.result?.followups ?? []).map((f) => f.trim()).filter(Boolean))];
+  if (followups.length) {
+    h('Open follow-ups');
+    for (const f of followups.slice(0, 20)) out.push(`- ${f}`);
+  }
+
+  // 6. Stats
+  const counts = { done: 0, failed: 0, pending: 0, cancelled: 0, running: 0 };
+  for (const t of tasks) counts[t.status]++;
+  const attempts = tasks.reduce((a, t) => a + t.attempts, 0);
+  const tokPerSec = elapsedMs > 0 ? meta.tokens.output / (elapsedMs / 1000) : 0;
+  h('Stats');
+  out.push(`- Tasks: ${counts.done} done, ${counts.failed} failed, ${counts.cancelled} cancelled, ${counts.pending + counts.running} unfinished (${attempts} attempts)`);
+  out.push(`- Tokens: ${meta.tokens.input.toLocaleString('en-US')} in / ${meta.tokens.output.toLocaleString('en-US')} out (${tokPerSec.toFixed(1)} output tok/s averaged over the run)`);
+  out.push(`- Started ${meta.startedAt}${meta.endedAt ? `, ended ${meta.endedAt}` : ''}`);
+  out.push('');
+  return out.join('\n');
+}

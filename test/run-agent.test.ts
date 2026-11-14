@@ -1,0 +1,222 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, type RunBudgets } from '../src/agent/run-agent.js';
+import { isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
+import { DEFAULT_CONFIG } from '../src/config.js';
+import { waitForServer } from '../src/server.js';
+import { FakeAgent, sleep } from './helpers/fake-agent.js';
+
+const budgets = (o: Partial<RunBudgets> = {}): RunBudgets => ({ outputTokens: 250, toolCalls: 100, wallClockMs: 60_000, steerAt: 0.75, finalizeGraceMs: 150, ...o });
+const setup = () => ({ sink: { calls: 0 }, guard: { finalizing: false } });
+
+test('finishes normally: usage counted, no steer, no nudge', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (_t, ag) => {
+    ag.tool();
+    ag.turn(40);
+    ag.tool();
+    ag.turn(30);
+    sink.calls++;
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'finished');
+  assert.deepEqual(r.usage, { input: 20, output: 70, toolCalls: 2, turns: 2 });
+  assert.equal(r.steered, false);
+  assert.equal(r.finalized, false);
+  assert.deepEqual(a.prompts, ['go']);
+});
+
+test('stops without finish_task: one nudge, then success if the nudge works', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (t, ag) => {
+    ag.turn(10);
+    if (t === NUDGE_TEXT) sink.calls++;
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'finished');
+  assert.deepEqual(a.prompts, ['go', NUDGE_TEXT]);
+});
+
+test('stops without finish_task even after the nudge: no-finish (nudged exactly once)', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (_t, ag) => ag.turn(10));
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'no-finish');
+  assert.equal(a.prompts.length, 2);
+});
+
+test('token budget: steer once at 75%, abort at 100%, finalize prompt runs with guard.finalizing, result accepted', async () => {
+  const { sink, guard } = setup();
+  const finalizingSeen: boolean[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      finalizingSeen.push(guard.finalizing);
+      ag.turn(20);
+      sink.calls++;
+      return;
+    }
+    for (let i = 0; i < 20 && !ag.aborted; i++) {
+      ag.turn(100);
+      await sleep(3);
+    }
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'finished');
+  assert.equal(r.finalized, true, 'result came only after the finalize prompt');
+  assert.equal(r.steered, true);
+  assert.deepEqual(a.steers, [STEER_TEXT], 'steered exactly once');
+  assert.ok(a.aborts >= 1);
+  assert.deepEqual(finalizingSeen, [true]);
+  assert.ok(r.usage.output >= 250);
+});
+
+test('budget exhausted and the model ignores the finalize prompt: reason budget after the grace period', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return ag.idle(5000); // hangs
+    for (let i = 0; i < 20 && !ag.aborted; i++) {
+      ag.turn(100);
+      await sleep(3);
+    }
+  });
+  const t0 = Date.now();
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ finalizeGraceMs: 80 }), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'budget');
+  assert.ok(Date.now() - t0 < 2000, 'did not wait for the hung finalize prompt');
+});
+
+test('tool-call budget triggers the same steer/abort path', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return;
+    for (let i = 0; i < 10 && !ag.aborted; i++) {
+      ag.tool();
+      await sleep(3);
+    }
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ toolCalls: 4, outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'budget');
+  assert.equal(r.steered, true);
+  assert.equal(r.usage.toolCalls, 4, 'aborted as soon as the 4th call started');
+});
+
+test('wall clock: steers at 75% while the agent is quiet inside a long tool, then aborts', async () => {
+  const { sink, guard } = setup();
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return;
+    await ag.idle(3000); // one long "tool call": no events at all
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ wallClockMs: 200 }), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.equal(r.reason, 'wallclock');
+  assert.equal(a.steers.length, 1);
+});
+
+test('provider error: classified as server-down vs task error by asking the server', async () => {
+  const mk = () => new FakeAgent(async (_t, ag) => ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' }));
+  const { sink, guard } = setup();
+  const down = await runAgent(mk(), { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, serverUp: async () => false, tickMs: 5 });
+  assert.equal(down.reason, 'server');
+  assert.equal(down.error, 'fetch failed');
+  const up = await runAgent(mk(), { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard: { finalizing: false }, serverUp: async () => true, tickMs: 5 });
+  assert.equal(up.reason, 'error');
+});
+
+test('a later successful turn clears an earlier transient error; thrown prompt errors are captured, not propagated', async () => {
+  const { sink, guard } = setup();
+  const recovered = new FakeAgent(async (t, ag) => {
+    ag.turn(5, { stopReason: 'error', errorMessage: 'blip' });
+    ag.turn(5);
+    if (t === NUDGE_TEXT) sink.calls++;
+  });
+  const r1 = await runAgent(recovered, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, serverUp: async () => false, tickMs: 5 });
+  assert.equal(r1.reason, 'finished', 'not misclassified as a server outage');
+
+  const thrower = new FakeAgent(async () => {
+    throw new Error('socket hang up');
+  });
+  const r2 = await runAgent(thrower, { prompt: 'go', budgets: budgets(), isDone: () => false, guard: { finalizing: false }, serverUp: async () => false, tickMs: 5 });
+  assert.equal(r2.reason, 'server');
+  assert.equal(r2.error, 'socket hang up');
+});
+
+test('external stop signal aborts immediately', async () => {
+  const { sink, guard } = setup();
+  const ac = new AbortController();
+  const a = new FakeAgent(async (_t, ag) => ag.idle(5000));
+  setTimeout(() => ac.abort(), 20);
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, signal: ac.signal, tickMs: 5 });
+  assert.equal(r.reason, 'stopped');
+  assert.equal(a.prompts.length, 1, 'no nudge/finalize after a hard stop');
+});
+
+test('waitForServer: returns true when it comes back, false after maxMs or abort', async () => {
+  let n = 0;
+  const ok = await waitForServer('x', { maxMs: 1000, pollMs: 10, check: async () => ++n >= 3, sleep: async () => {} });
+  assert.equal(ok, true);
+  assert.equal(n, 3);
+  const waits: number[] = [];
+  const never = await waitForServer('x', { maxMs: 50, pollMs: 10, check: async () => false, sleep: async () => {}, onWait: (w) => waits.push(w) });
+  assert.equal(never, false);
+  assert.ok(waits.length >= 5);
+  const ac = new AbortController();
+  ac.abort();
+  assert.equal(await waitForServer('x', { maxMs: 1e9, pollMs: 10, check: async () => false, sleep: async () => {}, signal: ac.signal }), false);
+});
+
+// ------------------------------------------------------------------------ guard
+function guardHarness(root: string) {
+  const g = makeGuard({ root, denyBash: DEFAULT_CONFIG.guard.denyBash });
+  let handler: (e: any) => any = () => undefined;
+  g.extension({ on: (_ev: string, h: any) => (handler = h) } as any);
+  return { ...g, call: (toolName: string, input: Record<string, unknown>) => handler({ toolName, input }) };
+}
+
+test('guard: bash deny-list blocks with a reason and records it; ordinary commands pass', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-'));
+  const g = guardHarness(root);
+  assert.equal(g.call('bash', { command: 'npm test' }), undefined);
+  const r = g.call('bash', { command: 'git push origin main' });
+  assert.equal(r.block, true);
+  assert.match(r.reason, /safety policy/);
+  assert.equal(g.state.blocked.length, 1);
+  assert.equal(g.call('read', { path: '/anything' }), undefined, 'reads are the sandbox\'s job, not the guard\'s');
+});
+
+test('guard: write/edit confined to the task root (+temp); traversal, absolute and symlink escapes blocked', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')));
+  const g = guardHarness(root);
+  assert.equal(g.call('write', { path: 'src/new.ts' }), undefined);
+  assert.equal(g.call('edit', { path: path.join(root, 'a.txt') }), undefined);
+  assert.equal(g.call('write', { path: '/tmp/scratch.txt' }), undefined);
+  assert.equal(g.call('write', { path: '../escape.txt' }), undefined, 'sibling inside the temp area is still temp (OS sandbox covers the rest)');
+
+  const home = path.join(os.homedir(), 'ira-guard-nonexistent-dir');
+  const hostile = (p: string) => g.call('write', { path: p });
+  assert.equal(hostile(path.join(home, 'x.txt')).block, true);
+  assert.equal(hostile('/etc/hosts').block, true);
+  assert.equal(hostile('~/.zshrc').block, true, '~ expands to the real home');
+
+  fs.symlinkSync(os.homedir(), path.join(root, 'escape'));
+  assert.equal(hostile('escape/pwned.txt').block, true, 'symlink out of the root is resolved before checking');
+});
+
+test('guard: while finalizing only finish_task is allowed', () => {
+  const g = guardHarness(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')));
+  assert.equal(g.call('read', { path: 'x' }), undefined);
+  g.state.finalizing = true;
+  assert.equal(g.call('read', { path: 'x' }).block, true);
+  assert.match(g.call('bash', { command: 'ls' }).reason, /finish_task/);
+  assert.equal(g.call('finish_task', {}), undefined);
+});
+
+test('isInside / resolveForWrite basics', () => {
+  assert.equal(isInside('/a/b', '/a/b'), true);
+  assert.equal(isInside('/a/b', '/a/b/c'), true);
+  assert.equal(isInside('/a/b', '/a/bc'), false);
+  assert.equal(isInside('/a/b', '/a'), false);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')));
+  assert.equal(resolveForWrite(root, 'new/deep/file.txt'), path.join(root, 'new/deep/file.txt'), 'non-existent tails are kept');
+});

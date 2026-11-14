@@ -214,6 +214,15 @@ export class Board {
     return t;
   }
 
+  /** Put a running task back in the queue without blaming it (hard stop, server outage, shutdown). */
+  requeue(id: string): Task {
+    const t = this.must(id);
+    if (t.status !== 'running') throw new Error(`cannot requeue ${id}: status is ${t.status}`);
+    t.status = 'pending';
+    t.attempts = Math.max(0, t.attempts - 1);
+    return t;
+  }
+
   cancel(id: string): Task {
     const t = this.must(id);
     if (t.status === 'running') throw new Error(`cannot cancel running task ${id}; abort it first`);

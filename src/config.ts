@@ -1,0 +1,153 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { readJson } from './fsutil.js';
+
+export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+export type Role = 'preflight' | 'planner' | 'worker' | 'verifier' | 'redteam';
+
+export interface RoleThinking {
+  level: ThinkingLevel;
+  /** Max reasoning tokens per request (`thinking_token_budget`). */
+  budget: number;
+}
+
+export interface IraConfig {
+  /** Parallel agent loops. Splash decodes serially (measured M1), so >2-3 only lengthens queues. */
+  workers: number;
+  maxAttempts: number;
+  /** pi provider/model; unset => pi's own default from ~/.pi/agent/settings.json. */
+  model: { provider?: string; id?: string };
+  thinking: Record<Role, RoleThinking>;
+  /** Per-task limits. Tokens/tool calls are primary; wall clock is a backstop (K sessions share one decode queue). */
+  budgets: {
+    taskOutputTokens: number;
+    taskToolCalls: number;
+    taskWallClockMs: number;
+    /** Fraction of any budget at which the worker is told to wrap up. */
+    steerAt: number;
+    /** Grace after the abort-and-finalize prompt before the session is disposed. */
+    finalizeGraceMs: number;
+  };
+  failurePolicy: { replanAfter: number; wrapUpAfter: number };
+  wrapUp: { reserveMinMs: number; reserveFraction: number };
+  server: { pauseMaxMs: number; pollMs: number };
+  /** Path of the pi web extension providing web_search/web_fetch. */
+  webExtension: string;
+  /** Regex sources (case-insensitive) matched against bash commands; a match blocks the call. */
+  guard: { denyBash: string[] };
+  sandbox: { extraWritable: string[]; extraDenyRead: string[] };
+}
+
+export const DEFAULT_CONFIG: IraConfig = {
+  workers: 2,
+  maxAttempts: 2,
+  model: {},
+  thinking: {
+    preflight: { level: 'medium', budget: 4096 },
+    planner: { level: 'high', budget: 8192 },
+    worker: { level: 'medium', budget: 4096 },
+    verifier: { level: 'low', budget: 2048 },
+    redteam: { level: 'high', budget: 8192 },
+  },
+  budgets: {
+    taskOutputTokens: 25_000, // ≈ 14 min of exclusive decode at ~30 tok/s
+    taskToolCalls: 40,
+    taskWallClockMs: 45 * 60_000,
+    steerAt: 0.75,
+    finalizeGraceMs: 3 * 60_000,
+  },
+  failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
+  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05 },
+  server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },
+  webExtension: path.join(os.homedir(), '.pi/agent/extensions/web/index.ts'),
+  guard: {
+    denyBash: [
+      '\\bgit\\s+push\\b',
+      '(^|[;&|(\\s])gh\\s',
+      '\\bnpm\\s+publish\\b',
+      '\\b(sudo|launchctl|crontab|osascript)\\b',
+      '(^|[;&|(\\s])security\\s',
+      '\\bgit\\s+remote\\s+(add|set-url)\\b',
+      '\\b(curl|wget)\\b[^\\n]*\\|\\s*(sudo\\s+)?(ba|z)?sh\\b',
+      '\\brm\\s+-[a-z]*r[a-z]*f?[a-z]*\\s+(/|~|\\$HOME)(\\s|/|$)',
+    ],
+  },
+  sandbox: { extraWritable: [], extraDenyRead: [] },
+};
+
+export function iraHome(): string {
+  return process.env.IRA_HOME || path.join(os.homedir(), '.ira');
+}
+
+type Plain = Record<string, unknown>;
+const isPlain = (v: unknown): v is Plain => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Deep-merge `over` onto `base`; arrays and scalars in `over` replace. Unknown keys are kept. */
+export function deepMerge<T>(base: T, over: unknown): T {
+  if (!isPlain(base) || !isPlain(over)) return (over === undefined ? base : (over as T));
+  const out: Plain = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = k in out ? deepMerge(out[k], v) : v;
+  return out as T;
+}
+
+export function validateConfig(c: IraConfig): string[] {
+  const errs: string[] = [];
+  if (!Number.isInteger(c.workers) || c.workers < 1 || c.workers > 8) errs.push('workers must be an integer 1-8');
+  if (!Number.isInteger(c.maxAttempts) || c.maxAttempts < 1) errs.push('maxAttempts must be >= 1');
+  if (c.budgets.steerAt <= 0 || c.budgets.steerAt >= 1) errs.push('budgets.steerAt must be in (0,1)');
+  if (c.budgets.taskOutputTokens < 1000) errs.push('budgets.taskOutputTokens is too small to be useful (<1000)');
+  if (c.failurePolicy.wrapUpAfter <= c.failurePolicy.replanAfter) errs.push('failurePolicy.wrapUpAfter must exceed replanAfter');
+  for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
+  for (const p of c.guard.denyBash) {
+    try { new RegExp(p, 'i'); } catch { errs.push(`guard.denyBash has an invalid regex: ${p}`); }
+  }
+  return errs;
+}
+
+/** Defaults <- `<home>/config.json`. Throws with all problems listed if the result is invalid. */
+export function loadConfig(home = iraHome(), overrides: unknown = {}): IraConfig {
+  const file = readJson<unknown>(path.join(home, 'config.json'));
+  const cfg = deepMerge(deepMerge(structuredClone(DEFAULT_CONFIG), file), overrides);
+  const errs = validateConfig(cfg);
+  if (errs.length) throw new Error(`Invalid IRA config:\n  - ${errs.join('\n  - ')}`);
+  return cfg;
+}
+
+// ---------- model resolution from pi's own configuration ----------
+
+export interface ResolvedModel {
+  provider: string;
+  id: string;
+  /** Server root without `/v1`, for `/ready` health checks. */
+  serverUrl: string;
+}
+
+/** The provider/model IRA should use, defaulting to whatever pi itself is configured for. */
+export function resolveModel(cfg: IraConfig, piAgentDir = path.join(os.homedir(), '.pi/agent')): ResolvedModel {
+  const settings = readJson<{ defaultProvider?: string; defaultModel?: string }>(path.join(piAgentDir, 'settings.json')) ?? {};
+  const provider = cfg.model.provider ?? settings.defaultProvider;
+  const id = cfg.model.id ?? settings.defaultModel;
+  if (!provider || !id) throw new Error('No model configured: set model.provider/model.id in ~/.ira/config.json or a default model in pi');
+  const models = readJson<{ providers?: Record<string, { baseUrl?: string }> }>(path.join(piAgentDir, 'models.json'));
+  const baseUrl = models?.providers?.[provider]?.baseUrl;
+  if (!baseUrl) throw new Error(`Provider "${provider}" has no baseUrl in ${path.join(piAgentDir, 'models.json')}`);
+  return { provider, id, serverUrl: baseUrl.replace(/\/v1\/?$/, '').replace(/\/$/, '') };
+}
+
+/**
+ * Write a run-local pi agent dir (models.json + empty auth.json) for one provider, enabling the
+ * `thinking_token_budget` request field on its models. Selecting the model by exact id from this
+ * dir avoids pi's `provider/id:thinking` pattern parsing (the cause of v0's false "fatal" warning).
+ */
+export function writeRunAgentDir(dir: string, provider: string, piAgentDir = path.join(os.homedir(), '.pi/agent')): string {
+  const global = readJson<{ providers?: Record<string, any> }>(path.join(piAgentDir, 'models.json'));
+  const src = global?.providers?.[provider];
+  if (!src) throw new Error(`Provider "${provider}" not found in ${path.join(piAgentDir, 'models.json')}`);
+  const prov = structuredClone(src);
+  for (const m of prov.models ?? []) m.compat = { ...(m.compat ?? {}), thinkingTokenBudgetField: 'thinking_token_budget' };
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'models.json'), JSON.stringify({ providers: { [provider]: prov } }, null, 2));
+  fs.writeFileSync(path.join(dir, 'auth.json'), '{}');
+  return dir;
+}

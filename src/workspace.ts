@@ -205,6 +205,21 @@ export class Workspace {
     return this.head();
   }
 
+  /** Compact, deterministic picture of the run branch for the planner: tracked files and recent commits. */
+  async snapshot(maxFiles = 80, maxCommits = 10): Promise<string> {
+    const files = (await git(this.wsDir, ['ls-files'])).stdout.split('\n').filter(Boolean);
+    const commits = (await git(this.wsDir, ['log', `--max-count=${maxCommits}`, '--format=%h %s'])).stdout.trim();
+    const shown = files.slice(0, maxFiles).map((f) => `- ${f}`).join('\n');
+    return `Files on the branch (${files.length}):\n${shown || '(none)'}${files.length > maxFiles ? `\n… and ${files.length - maxFiles} more` : ''}\n\nRecent commits:\n${commits || '(none)'}`;
+  }
+
+  /** `<sha> <subject>` lines for commits IRA added on top of where the run started, newest first. */
+  async commitsSinceBase(max = 200): Promise<string[]> {
+    const range = this.baseSha ? [`${this.baseSha}..HEAD`] : [];
+    const out = (await git(this.wsDir, ['log', `--max-count=${max}`, '--format=%h %s', ...range])).stdout;
+    return out.split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+
   async log(max = 50): Promise<string> {
     return (await git(this.wsDir, ['log', `--max-count=${max}`, '--format=%h %s'])).stdout;
   }

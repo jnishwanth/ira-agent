@@ -1,0 +1,172 @@
+/**
+ * Run one agent session to completion under token / tool-call / wall-clock budgets.
+ *
+ * Replaces v0's kill-and-salvage: instead of SIGKILLing a subprocess and re-spawning with pasted
+ * evidence, we steer at 75% of any budget, and at 100% abort, forbid every tool except finish_task
+ * (via the guard, so the tool list and therefore Splash's prefix cache stay untouched) and ask for a result.
+ */
+
+export interface AgentLike {
+  prompt(text: string): Promise<void>;
+  steer(text: string): Promise<unknown>;
+  abort(): Promise<void>;
+  subscribe(listener: (event: any) => void): () => void;
+  dispose(): void;
+}
+
+export interface RunBudgets {
+  outputTokens: number;
+  toolCalls: number;
+  wallClockMs: number;
+  /** Fraction of any budget at which the agent is told to wrap up. */
+  steerAt: number;
+  /** How long the post-abort "call finish_task now" prompt may take. */
+  finalizeGraceMs: number;
+}
+
+export type EndReason =
+  | 'finished' // finish_task was called
+  | 'no-finish' // the agent stopped without finish_task, even after a nudge
+  | 'budget' // budget exhausted and the finalize prompt produced no result
+  | 'wallclock'
+  | 'stopped' // external hard stop
+  | 'server' // model server down: not the task's fault
+  | 'error'; // provider/runtime error with the server up
+
+export interface AgentRunResult {
+  reason: EndReason;
+  usage: { input: number; output: number; toolCalls: number; turns: number };
+  steered: boolean;
+  /** True if finish_task came only after the budget-exhausted finalize prompt. */
+  finalized: boolean;
+  error?: string;
+}
+
+export interface RunOptions {
+  prompt: string;
+  budgets: RunBudgets;
+  /** True once finish_task has been recorded. */
+  isDone: () => boolean;
+  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. */
+  guard: { finalizing: boolean };
+  signal?: AbortSignal;
+  /** Asked only after an error, to tell "server down" from a task-level failure. */
+  serverUp?: () => Promise<boolean>;
+  /** For roles without a result tool (the planner): a normal end of the run counts as finished, no nudge. */
+  completeOnIdle?: boolean;
+  /** How often wall-clock budgets are checked while the agent is quiet (e.g. inside a long tool). */
+  tickMs?: number;
+  onEvent?: (event: any) => void;
+}
+
+export const STEER_TEXT =
+  'You are close to your budget for this task. Stop exploring now: finish the essential work, make sure your files are saved, then call finish_task. Report anything unfinished as followups.';
+export const FINALIZE_TEXT =
+  'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.';
+export const NUDGE_TEXT =
+  'You stopped without calling finish_task. Do not do more work unless the task is clearly unfinished; call finish_task now with the real status, a short summary, and any assumptions you made.';
+
+const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: boolean; value?: T }> => {
+  let t: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ timedOut: boolean }>((r) => (t = setTimeout(() => r({ timedOut: true }), ms)));
+  try {
+    const v = await Promise.race([p.then((value) => ({ timedOut: false, value })), timeout]);
+    return v as { timedOut: boolean; value?: T };
+  } finally {
+    if (t) clearTimeout(t);
+  }
+};
+
+export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRunResult> {
+  const b = o.budgets;
+  const started = Date.now();
+  const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
+  let steered = false;
+  let pending: 'budget' | 'wallclock' | undefined; // finalize requested by check()
+  let hardStopped = false;
+  let lastError: string | undefined;
+
+  const fraction = () =>
+    Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
+
+  const check = () => {
+    if (o.guard.finalizing || pending || hardStopped || o.isDone()) return;
+    const f = fraction();
+    if (f >= 1) {
+      pending = (Date.now() - started) / b.wallClockMs >= 1 ? 'wallclock' : 'budget';
+      void agent.abort().catch(() => {});
+    } else if (f >= b.steerAt && !steered) {
+      steered = true;
+      void agent.steer(STEER_TEXT).catch(() => {});
+    }
+  };
+
+  const unsub = agent.subscribe((e) => {
+    o.onEvent?.(e);
+    if (e.type === 'message_end' && e.message?.role === 'assistant') {
+      const m = e.message;
+      usage.turns++;
+      usage.input += m.usage?.input ?? 0;
+      usage.output += m.usage?.output ?? 0;
+      if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
+      else if (m.stopReason !== 'aborted') lastError = undefined;
+    } else if (e.type === 'tool_execution_start') {
+      usage.toolCalls++;
+    } else if (e.type === 'auto_retry_end' && e.success === false) {
+      lastError = e.finalError ?? lastError ?? 'request failed after retries';
+    }
+    check();
+  });
+  const tick = setInterval(check, o.tickMs ?? 2000);
+  const onAbort = () => {
+    hardStopped = true;
+    void agent.abort().catch(() => {});
+  };
+  o.signal?.addEventListener('abort', onAbort);
+  if (o.signal?.aborted) onAbort();
+
+  // One prompt, tolerating rejection (abort and provider failures surface as lastError, not as exceptions).
+  const prompt = async (text: string) => {
+    try {
+      await agent.prompt(text);
+    } catch (err: any) {
+      lastError = err?.message ?? String(err);
+    }
+  };
+  const result = (reason: EndReason, extra: Partial<AgentRunResult> = {}): AgentRunResult => ({ reason, usage, steered, finalized: false, ...extra });
+
+  try {
+    await prompt(o.prompt);
+    if (o.completeOnIdle && !pending && !hardStopped && !lastError) return result('finished');
+
+    let nudged = false;
+    for (;;) {
+      if (o.isDone()) return result('finished');
+      if (hardStopped) return result('stopped');
+
+      if (pending) {
+        const reason = pending;
+        o.guard.finalizing = true;
+        const fin = await withTimeout(prompt(FINALIZE_TEXT), b.finalizeGraceMs);
+        if (fin.timedOut) await agent.abort().catch(() => {});
+        return o.isDone() ? result('finished', { finalized: true }) : result(reason);
+      }
+
+      if (lastError) {
+        const up = o.serverUp ? await o.serverUp() : true;
+        return result(up ? 'error' : 'server', { error: lastError });
+      }
+
+      if (!nudged) {
+        nudged = true;
+        await prompt(NUDGE_TEXT);
+        continue;
+      }
+      return result('no-finish');
+    }
+  } finally {
+    clearInterval(tick);
+    o.signal?.removeEventListener('abort', onAbort);
+    unsub();
+  }
+}
