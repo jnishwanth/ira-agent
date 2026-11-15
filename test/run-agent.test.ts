@@ -278,3 +278,90 @@ test('soft stop: an agent that ignores the steer is aborted after the grace peri
   const r2 = await runAgent(b, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => false, guard: g2, tickMs: 5, softStop: soft2.signal, softGraceMs: 40 });
   assert.equal(r2.reason, 'wrapup');
 });
+
+// ------------------------------------------------- never abort a save (live run: 3 output files lost this way)
+test('a message that writes a file and crosses the budget: the write executes before the abort', async () => {
+  const { sink, guard } = setup();
+  const log: string[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      sink.calls++;
+      return;
+    }
+    ag.turn(100);
+    ag.turnEnd();
+    ag.callTool('write', 200); // 300 of 250: over budget, but the write is about to run
+    await sleep(40); // ticks fire meanwhile
+    log.push(ag.aborted ? 'aborted before the write ran' : 'write executed');
+    ag.turnEnd();
+    await ag.idle(500);
+    log.push(ag.aborted ? 'aborted after' : 'never aborted');
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.deepEqual(log, ['write executed', 'aborted after']);
+  assert.equal(r.reason, 'finished');
+  assert.equal(r.finalized, true);
+});
+
+test('non-saving tools get no such grace: a fetch that crosses the budget is aborted at once', async () => {
+  const { guard } = setup();
+  let abortedDuringTool = false;
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return;
+    ag.callTool('web_fetch', 300);
+    await sleep(40);
+    abortedDuringTool = ag.aborted;
+  });
+  await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => false, guard, tickMs: 5 });
+  assert.equal(abortedDuringTool, true);
+});
+
+test('wrap-up grace runs out while a write is being generated: it is allowed to finish, then finalized', async () => {
+  const { sink, guard } = setup();
+  const soft = new AbortController();
+  const log: string[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      sink.calls++;
+      return;
+    }
+    await sleep(15);
+    ag.startToolCall('write'); // starts streaming a long report
+    await sleep(150); // well past the 40 ms grace
+    log.push(ag.aborted ? 'aborted mid-write' : 'write generated');
+    ag.callTool('write', 50);
+    ag.turnEnd();
+    await ag.idle(500);
+  });
+  setTimeout(() => soft.abort(), 5);
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
+  assert.deepEqual(log, ['write generated']);
+  assert.equal(r.reason, 'finished');
+  assert.equal(r.finalized, true);
+});
+
+test('the save grace is bounded, and the hard stop never waits for a save', async () => {
+  const { guard } = setup();
+  const soft = new AbortController();
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return;
+    ag.startToolCall('edit');
+    await ag.idle(3000); // a write that never completes
+  });
+  setTimeout(() => soft.abort(), 5);
+  const t0 = Date.now();
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => false, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 10, saveGraceMs: 100 });
+  assert.equal(r.reason, 'wrapup');
+  assert.ok(Date.now() - t0 < 1500, 'cut off after saveGraceMs');
+
+  const hard = new AbortController();
+  const b = new FakeAgent(async (_t, ag) => {
+    ag.startToolCall('write');
+    await ag.idle(3000);
+  });
+  setTimeout(() => hard.abort(), 20);
+  const t1 = Date.now();
+  const r2 = await runAgent(b, { prompt: 'go', budgets: budgets(), isDone: () => false, guard: { finalizing: false }, tickMs: 5, signal: hard.signal });
+  assert.equal(r2.reason, 'stopped');
+  assert.ok(Date.now() - t1 < 500);
+});

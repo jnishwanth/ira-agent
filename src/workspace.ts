@@ -157,6 +157,24 @@ export class Workspace {
     return full.length > maxBytes ? { text: full.slice(0, maxBytes) + '\n…[diff truncated]', truncated: true } : { text: full, truncated: false };
   }
 
+  patchPath(taskId: string, attempt: number): string {
+    return path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
+  }
+
+  /**
+   * Apply a saved attempt patch to the task's worktree (uncommitted, like the worker's own edits). Falls back to a
+   * three-way apply when the run branch moved; on failure the worktree is left clean. Returns whether it applied.
+   */
+  async applyPatch(taskId: string, file: string): Promise<boolean> {
+    const dir = this.taskDir(taskId);
+    for (const args of [['apply', '--whitespace=nowarn', file], ['apply', '--3way', '--whitespace=nowarn', file]]) {
+      if ((await git(dir, args, { allowFail: true })).ok) return true;
+      await git(dir, ['reset', '-q', '--hard'], { allowFail: true });
+      await git(dir, ['clean', '-fdq'], { allowFail: true });
+    }
+    return false;
+  }
+
   /** Save the task's uncommitted work as a patch (failed attempts must never lose work). Returns the path, or undefined if empty. */
   async savePatch(taskId: string, attempt: number): Promise<string | undefined> {
     const dir = this.taskDir(taskId);
@@ -164,7 +182,7 @@ export class Workspace {
     await git(dir, ['add', '-A']);
     const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color'])).stdout;
     if (!patch.trim()) return undefined;
-    const file = path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
+    const file = this.patchPath(taskId, attempt);
     atomicWriteString(file, patch);
     return file;
   }

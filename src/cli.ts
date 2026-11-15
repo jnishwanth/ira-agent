@@ -81,7 +81,8 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   }
   if (o.until && o.maxTime) throw new Error('Use either --until or --max-time, not both');
   const now = new Date();
-  const deadline = o.until ? nextClockTime(o.until, now) : new Date(now.getTime() + (parseDuration(o.maxTime ?? '8h') ?? NaN));
+  const maxTimeMs = o.until ? undefined : (parseDuration(o.maxTime ?? '8h') ?? NaN);
+  let deadline = o.until ? nextClockTime(o.until, now) : new Date(now.getTime() + maxTimeMs!);
   if (!deadline || Number.isNaN(deadline.getTime())) throw new Error('Could not parse --until (HH:MM) / --max-time (e.g. 8h, 45m)');
   const workers = o.workers ? Number(o.workers) : cfg.workers;
   if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error('--workers must be an integer 1-8');
@@ -125,6 +126,12 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
     }
   }
 
+  // --max-time is work time: the clock starts now, not while the user was answering pre-flight questions.
+  if (maxTimeMs !== undefined) {
+    deadline = new Date(Date.now() + maxTimeMs);
+    store.update({ deadline: deadline.toISOString() });
+  }
+
   writeSeatbeltProfile(store.paths.seatbelt, { runDir: meta.runDir, repoGitDir: repoPath ? gitCommonDir(repoPath) : undefined, extraWritable: cfg.sandbox.extraWritable, extraDenyRead: cfg.sandbox.extraDenyRead });
 
   const entry = process.argv[1];
@@ -132,7 +139,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const logFd = o.foreground ? undefined : fs.openSync(store.paths.daemonLog, 'a');
   const child = spawn(command, args, { cwd: meta.runDir, detached: !o.foreground, stdio: o.foreground ? 'inherit' : ['ignore', logFd!, logFd!], env: process.env });
   store.update({ pid: child.pid });
-  console.log(`Run ${meta.id}\n  branch ${ws.branch} · workers ${workers} · until ${deadline.toLocaleString()} (${formatDuration(deadline.getTime() - now.getTime())})`);
+  console.log(`Run ${meta.id}\n  branch ${ws.branch} · workers ${workers} · until ${deadline.toLocaleString()} (${formatDuration(deadline.getTime() - Date.now())})`);
 
   if (o.foreground) {
     const code: number = await new Promise((r) => child.on('close', (c) => r(c ?? 1)));

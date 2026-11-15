@@ -4,7 +4,8 @@
  * deterministic RUN_REPORT.md. All model access goes through the injected SessionFactory (fakes in tests).
  */
 import fs from 'node:fs';
-import { Board, type Task, type TaskResult } from './board.js';
+import path from 'node:path';
+import { Board, deliverablePath, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
 import { Journal, journalEntryForTask, renderReport } from './journal.js';
@@ -103,6 +104,12 @@ export class Orchestrator {
   private readonly hardStop = new AbortController();
   /** Fires when the run starts winding down: in-flight workers are steered to finish, the planner is dropped. */
   private readonly softStop = new AbortController();
+  /** Per-task wrap-up signal: the endgame tells individual workers to save and finish. */
+  private readonly taskSoft = new Map<string, AbortController>();
+  /** Lets the endgame drop a planner that would only compete with the deliverable for the decode queue. */
+  private plannerStop?: AbortController;
+  private endgameLogged = false;
+  private endgamePlans = 0;
   private readonly evidence: Evidence;
 
   constructor(private d: LoopDeps) {
@@ -162,10 +169,14 @@ export class Orchestrator {
 
       const active = !this.stopping && !this.declared && !this.serverDown;
       if (active) {
-        for (const t of board.runnable(store.meta.workers - this.running.size)) this.startWorker(t);
+        const eg = this.endgame();
+        for (const t of board.runnable(store.meta.workers - this.running.size, eg?.only)) this.startWorker(t);
         if (!this.planner) {
-          const reason = this.planReason();
-          if (reason) this.startPlanner(reason);
+          const reason = eg ? eg.planReason : this.planReason();
+          if (reason) {
+            if (eg) this.endgamePlans++;
+            this.startPlanner(reason);
+          }
         }
       }
 
@@ -234,7 +245,80 @@ export class Orchestrator {
     ];
     const web = this.evidence.line();
     if (web) lines.push(web);
+    const missing = this.missingDeliverables();
+    if (missing.length) lines.push(`Deliverables not written yet: ${missing.join(', ')}.`);
     return lines.join('\n');
+  }
+
+  /** The last stretch of work time before the wrap-up reserve (see `endgame`). */
+  private endgameMs(): number {
+    const { cfg, store } = this.d;
+    const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
+    const w = cfg.wrapUp;
+    return Math.min(Math.max(w.endgameMinMs, w.endgameFraction * total), w.endgameMaxMs, 0.3 * total);
+  }
+
+  /** Declared deliverable files that do not exist on the run branch yet. */
+  private missingDeliverables(): string[] {
+    const out: string[] = [];
+    for (const d of this.d.store.meta.deliverables) {
+      const p = deliverablePath(d);
+      if (p && !fs.existsSync(path.join(this.d.ws.wsDir, p))) out.push(p);
+    }
+    return out;
+  }
+
+  /**
+   * Endgame: little work time is left and a declared deliverable file still does not exist. Plans tend to put the
+   * deliverable last, behind every other task; a live run lost its whole report that way. So tasks that write a missing
+   * deliverable stop waiting for unfinished tasks, nothing else starts, other running workers are told to save and
+   * finish (their files still merge, so the writer can use them), and the planner is called only if no task writes it.
+   * Returns undefined outside the endgame; otherwise a filter for which tasks may start, or a reason to plan.
+   */
+  private endgame(): { only?: (t: Task) => boolean; planReason?: string } | undefined {
+    const { store, board } = this.d;
+    const workLeft = store.msUntilDeadline() - this.reserveMs();
+    if (workLeft > this.endgameMs()) return undefined;
+    const missing = this.missingDeliverables();
+    if (missing.length === 0) return undefined;
+    const writes = (t: Task) => mayTouch(t, missing);
+    const writers = [...board.byStatus('pending'), ...board.running()].filter(writes);
+    if (writers.length === 0) {
+      if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
+      return {
+        planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
+      };
+    }
+    for (const t of board.byStatus('pending').filter(writes)) {
+      const dropped = t.deps.filter((id) => {
+        const dep = board.get(id);
+        return dep && dep.status !== 'done' && !writes(dep);
+      });
+      if (dropped.length === 0) continue;
+      board.update(t.id, {
+        deps: t.deps.filter((id) => !dropped.includes(id)),
+        instructions: `${t.instructions}\n\nNote from IRA: the run is nearly out of time, so this task starts without waiting for ${dropped.join(', ')}. Work from what is in the workspace now and list anything missing as followups.`,
+      });
+      this.event('endgame_relaxed', { id: t.id, dropped });
+      this.persist();
+    }
+    for (const [id, ctl] of this.taskSoft) {
+      const t = board.get(id);
+      if (t && !writes(t) && !ctl.signal.aborted) {
+        ctl.abort();
+        this.event('endgame_steer', { id });
+      }
+    }
+    if (this.planner && this.plannerStop && !this.plannerStop.signal.aborted) {
+      this.plannerStop.abort();
+      this.event('endgame_planner_dropped');
+    }
+    if (!this.endgameLogged) {
+      this.endgameLogged = true;
+      this.event('endgame', { workLeftMs: Math.round(workLeft), missing, writers: writers.map((t) => t.id) });
+      this.d.journal.entry(`Endgame: ${formatDuration(Math.max(0, workLeft))} of work time left and ${missing.join(', ')} not written yet. Only ${writers.map((t) => t.id).join(', ')} may start now.`);
+    }
+    return { only: writes };
   }
 
   private reserveMs(): number {
@@ -404,6 +488,7 @@ export class Orchestrator {
     this.plannerDirty = false;
     this.plannerNotes = [];
     const liveBefore = board.byStatus('pending').length + this.running.size;
+    const stop = (this.plannerStop = new AbortController());
     this.event('planner_start', { reason: reason.split('\n')[0] });
     this.planner = (async () => {
       let handle: PlannerHandle | undefined;
@@ -412,7 +497,7 @@ export class Orchestrator {
         const snapshot = await ws.snapshot().catch(() => undefined);
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
         handle = await factory.planner({ prompt, cwd: ws.wsDir });
-        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
         const evidence = handle.declared();
@@ -461,20 +546,40 @@ export class Orchestrator {
     this.event('task_start', { id: task.id, title: task.title, attempt: task.attempts });
 
     const cwd = await ws.createTaskWorktree(task.id);
-    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls });
+    // A retry continues from the previous attempt's work instead of redoing it (a rejected research note is usually
+    // one gap away from done). If the patch no longer applies to the moved branch, the worker is pointed at it.
+    const previous = await this.carryForward(task);
+    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls }, previous);
+    const soft = new AbortController();
+    this.taskSoft.set(task.id, soft);
     let handle: WorkerHandle | undefined;
     let run: AgentRunResult;
     try {
       handle = await factory.worker({ task, cwd, prompt });
       this.event('session', { id: task.id, file: handle.sessionFile?.() });
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: this.softStop.signal, softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
+    } finally {
+      this.taskSoft.delete(task.id);
     }
     const result = handle?.result();
     handle?.dispose();
     store.addTokens(run.usage.input, run.usage.output);
     await this.settle(task, cwd, run, result);
+  }
+
+  /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
+  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string } | undefined> {
+    const { ws } = this.d;
+    for (let a = task.attempts; a >= 1; a--) {
+      const patch = ws.patchPath(task.id, a);
+      if (!fs.existsSync(patch)) continue;
+      const applied = await ws.applyPatch(task.id, patch);
+      this.event('carry_forward', { id: task.id, patch: path.basename(patch), applied });
+      return { applied, patch };
+    }
+    return undefined;
   }
 
   /** Turn a finished agent run into: committed+merged work, a retry, or a permanent failure. */
@@ -523,7 +628,8 @@ export class Orchestrator {
         return end('requeued', { error: 'model server down during verification' });
       }
       if (v.outcome === 'fail') {
-        if (task.attempts < task.maxAttempts) {
+        // A retry only helps if there is time for it; late in the run, keep the work and record the issues.
+        if (task.attempts < task.maxAttempts && this.timeForFixes()) {
           return this.failTask(task, `verifier rejected the work: ${v.issues[0]}`, v.issues.map((i) => `Reviewer: ${i}`), end);
         }
         res = { ...res, status: 'partial', followups: [...res.followups, ...v.issues.map((i) => `Unresolved reviewer issue: ${i}`)] };

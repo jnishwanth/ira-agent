@@ -669,3 +669,184 @@ test('deadline reserve: a worker that ignores the steer is cut off after the gra
     h.cleanup();
   }
 });
+
+// ------------------------------------------------------------------ endgame and retries
+test('endgame: a missing deliverable gets the last stretch: its writer stops waiting, other workers are told to finish, nothing else starts', async () => {
+  const notes: Record<string, string> = { 'research a': 'notes/a.md', 'research b': 'notes/b.md', 'more research': 'notes/c.md' };
+  const h: Harness = await makeHarness({
+    workers: 2,
+    deadlineMs: 3000,
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 900, endgameFraction: 0, endgameMaxMs: 60_000 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md — the final report', 'OBJECTIVE.md (already exists)'] });
+        board.add([
+          task('research a', { touches: ['notes/a.md'] }),
+          task('research b', { touches: ['notes/b.md'] }),
+          task('synthesis', { touches: ['REPORT.md'], deps: ['t1', 't2'] }),
+          task('more research', { touches: ['notes/c.md'] }),
+        ]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) {
+        if (board.get('t4')!.status === 'pending') board.cancel('t4');
+        return { declare: 'report written' };
+      }
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.title === 'synthesis') {
+        const used = ['notes/a.md', 'notes/b.md'].filter((f) => fs.existsSync(path.join(cwd, f)));
+        write(cwd, 'REPORT.md', `# Report\nbuilt from: ${used.join(', ')}\n`);
+        return done('wrote the report');
+      }
+      write(cwd, notes[t.title], 'findings so far'); // saves as it goes
+      for (let i = 0; i < 2000 && !agent.steers.length; i++) await sleep(5); // would keep researching
+      return done('saved what I had', { status: 'partial' });
+    },
+  });
+  try {
+    await h.orch.run();
+    const ev = h.events();
+    assert.deepEqual(ev.find((e) => e.type === 'endgame')?.missing, ['REPORT.md'], 'OBJECTIVE.md exists, REPORT.md does not');
+    assert.deepEqual(ev.find((e) => e.type === 'endgame_relaxed')?.dropped, ['t1', 't2']);
+    assert.deepEqual(ev.filter((e) => e.type === 'endgame_steer').map((e) => e.id).sort(), ['t1', 't2']);
+    assert.match(h.workerPrompts.get('t3')![0], /Note from IRA: the run is nearly out of time/);
+    const report = fs.readFileSync(path.join(h.ws.wsDir, 'REPORT.md'), 'utf8');
+    assert.match(report, /built from: notes\/[ab]\.md/, 'the steered research was merged first and fed the synthesis');
+    const starts = ev.filter((e) => e.type === 'task_start').map((e) => e.id);
+    assert.ok(!starts.includes('t4') || starts.indexOf('t4') > starts.indexOf('t3'), `t4 must not start before the deliverable writer: ${starts}`);
+    assert.equal(h.board.get('t3')!.status, 'done');
+    assert.match(fs.readFileSync(h.store.paths.journal, 'utf8'), /Endgame: .* REPORT\.md not written yet/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('endgame with no task that writes the missing deliverable: the planner is asked for exactly that', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 2500,
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // capped at 30% of the run: 750 ms
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('notes', { touches: ['notes/a.md'] })]);
+        return;
+      }
+      if (/ENDGAME/.test(prompt) && !board.all().some((t) => t.title === 'write report')) board.add([task('write report', { touches: ['REPORT.md'] })]);
+      else if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+    },
+    worker: async (t, cwd) => {
+      write(cwd, t.title === 'notes' ? 'notes/a.md' : 'REPORT.md', 'x');
+      if (t.title === 'notes') await sleep(1600); // still researching when the endgame (last 750 ms of work time) begins
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const endgamePrompt = h.plannerPrompts.find((p) => /ENDGAME/.test(p));
+    assert.ok(endgamePrompt, 'the planner got the endgame reason');
+    assert.match(endgamePrompt!, /these deliverables do not exist yet: REPORT\.md/);
+    assert.match(h.plannerPrompts[1], /Deliverables not written yet: REPORT\.md/, 'the budget section names missing deliverables');
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a retry continues from the previous attempt: its patch is applied and the worker is told so', async () => {
+  const seen: string[] = [];
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('notes', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd, { attempt }) => {
+      const f = path.join(cwd, 'notes.md');
+      seen.push(fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '(none)');
+      fs.writeFileSync(f, attempt === 1 ? 'part one\n' : `${fs.readFileSync(f, 'utf8')}part two\n`);
+      return done();
+    },
+    verifier: (_t, { call }) => (call === 1 ? { pass: false, issues: ['part two is missing'] } : { pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(seen, ['(none)', 'part one\n'], 'attempt 2 started from attempt 1\'s file');
+    assert.match(h.workerPrompts.get('t1')![1], /previous attempt's changes are already in this checkout/);
+    assert.equal(fs.readFileSync(path.join(h.ws.wsDir, 'notes.md'), 'utf8'), 'part one\npart two\n');
+    assert.ok(h.events().some((e) => e.type === 'carry_forward' && e.applied === true));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a carried patch that no longer applies leaves a clean checkout and points the worker at the patch', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('edit shared', { touches: ['shared.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: async (_t, cwd, { attempt }) => {
+      if (attempt === 1) {
+        write(cwd, 'shared.txt', 'mine\n');
+        // meanwhile someone else lands a different shared.txt on the run branch
+        write(h.ws.wsDir, 'shared.txt', 'theirs\n');
+        await git(h.ws.wsDir, ['add', '-A']);
+        await git(h.ws.wsDir, ['commit', '-q', '-m', 'other work']);
+        return done();
+      }
+      assert.equal(fs.readFileSync(path.join(cwd, 'shared.txt'), 'utf8'), 'theirs\n', 'clean checkout of the new branch head');
+      write(cwd, 'shared.txt', 'theirs\nmine\n');
+      return done();
+    },
+    verifier: (_t, { call }) => (call === 1 ? { pass: false, issues: ['redo'] } : { pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.match(h.workerPrompts.get('t1')![1], /saved at .*t1-a1\.patch but no longer applies cleanly/);
+    assert.ok(h.events().some((e) => e.type === 'carry_forward' && e.applied === false));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('late in the run a verifier rejection keeps the work as partial instead of retrying', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 5 * 60_000, // less than reserve + 10 min: no time for a retry
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('report', { touches: ['REPORT.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'REPORT.md', 'draft');
+      return done();
+    },
+    verifier: () => ({ pass: false, issues: ['section 3 is thin'] }),
+  });
+  try {
+    await h.orch.run();
+    const t = h.board.get('t1')!;
+    assert.equal(t.attempts, 1);
+    assert.equal(t.status, 'done');
+    assert.equal(t.result!.status, 'partial');
+    assert.ok(t.result!.followups.some((f) => /section 3 is thin/.test(f)));
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')));
+  } finally {
+    h.cleanup();
+  }
+});

@@ -36,6 +36,18 @@ export class FakeAgent implements AgentLike {
   tool() {
     this.emit({ type: 'tool_execution_start', toolName: 'bash' });
   }
+  /** The stream shows the model starting to generate a call to `name` (e.g. a big `write`). */
+  startToolCall(name = 'write') {
+    this.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, partial: { content: [{ type: 'toolCall', name }] } } });
+  }
+  /** An assistant message that ends with a call to `name`; its tool runs until `turnEnd()`. */
+  callTool(name: string, output = 100) {
+    this.turn(output, { stopReason: 'toolUse', content: [{ type: 'toolCall', name, arguments: {} }] });
+    this.emit({ type: 'tool_execution_start', toolName: name });
+  }
+  turnEnd() {
+    this.emit({ type: 'turn_end' });
+  }
   async idle(ms: number) {
     const end = Date.now() + ms;
     while (!this.aborted && Date.now() < end) await sleep(2);

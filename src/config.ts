@@ -41,8 +41,21 @@ export interface IraConfig {
    * `hardStopMs`: everything still running is aborted this long before the deadline.
    * `finalVerifyMaxMs` / `finalVerifyMarginMs`: the wrap-up verification gets at most the former and always leaves the
    * latter free before the deadline (it is skipped if less than twice the margin remains).
+   * `endgame*`: the last stretch of work time before the reserve, clamp(fraction × run, min, max) and never more than
+   * 30% of the run. While a declared deliverable file is still missing in it, only tasks that write it start, their
+   * waits on unfinished tasks are dropped, and other running tasks are told to save and finish.
    */
-  wrapUp: { reserveMinMs: number; reserveFraction: number; workerGraceMs: number; hardStopMs: number; finalVerifyMaxMs: number; finalVerifyMarginMs: number };
+  wrapUp: {
+    reserveMinMs: number;
+    reserveFraction: number;
+    workerGraceMs: number;
+    hardStopMs: number;
+    finalVerifyMaxMs: number;
+    finalVerifyMarginMs: number;
+    endgameMinMs: number;
+    endgameFraction: number;
+    endgameMaxMs: number;
+  };
   server: { pauseMaxMs: number; pollMs: number };
   /** Path of the pi web extension providing web_search/web_fetch. */
   webExtension: string;
@@ -74,7 +87,7 @@ export const DEFAULT_CONFIG: IraConfig = {
   finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
   redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
-  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyMaxMs: 8 * 60_000, finalVerifyMarginMs: 2 * 60_000 },
+  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyMaxMs: 8 * 60_000, finalVerifyMarginMs: 2 * 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000 },
   server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },
   webExtension: path.join(os.homedir(), '.pi/agent/extensions/web/index.ts'),
   guard: {

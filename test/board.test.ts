@@ -197,3 +197,26 @@ test('renderBoard shows touches of pending and running tasks so the planner can 
   assert.match(text, /t2 \[pending\] later \(after t1\) \[touches: docs, README\.md\]/);
   assert.match(text, /t3 \[pending\] free$/m);
 });
+
+test('deliverablePath: the leading relative path of a deliverable line, or nothing', async () => {
+  const { deliverablePath } = await import('../src/board.js');
+  assert.equal(deliverablePath('REPORT.md — single deliverable: critical path, matrix'), 'REPORT.md');
+  assert.equal(deliverablePath('`src/cli.ts`: the new flag'), 'src/cli.ts');
+  assert.equal(deliverablePath('notes/ — one file per stream'), 'notes');
+  assert.equal(deliverablePath('**results/bench.csv**'), 'results/bench.csv');
+  assert.equal(deliverablePath('A short written verdict'), undefined, 'free text is not tracked');
+  assert.equal(deliverablePath('/etc/passwd'), undefined);
+  assert.equal(deliverablePath('../outside.md'), undefined);
+  assert.equal(deliverablePath(''), undefined);
+});
+
+test('mayTouch + runnable filter', async () => {
+  const { mayTouch } = await import('../src/board.js');
+  assert.equal(mayTouch({ kind: 'work', touches: ['REPORT.md'] }, ['REPORT.md']), true);
+  assert.equal(mayTouch({ kind: 'work', touches: ['notes/a.md'] }, ['REPORT.md']), false);
+  assert.equal(mayTouch({ kind: 'work', touches: [] }, ['REPORT.md']), true, 'no touches = may change anything');
+  assert.equal(mayTouch({ kind: 'review', touches: [] }, ['REPORT.md']), false);
+  const b = new Board();
+  b.add([nt('a', { touches: ['a'] }), nt('b', { touches: ['b'] })]);
+  assert.deepEqual(b.runnable(5, (t) => t.title === 'b').map((t) => t.id), ['t2']);
+});

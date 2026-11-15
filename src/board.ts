@@ -65,6 +65,24 @@ export function touchesOverlap(a: string[], b: string[]): boolean {
   return false;
 }
 
+/** Whether a task may change any of `paths` (a work task with no touches may change anything). */
+export function mayTouch(t: Pick<Task, 'kind' | 'touches'>, paths: string[]): boolean {
+  if (t.touches.length === 0) return t.kind !== 'review';
+  return touchesOverlap(t.touches, paths);
+}
+
+/**
+ * The file a deliverable line names, if it starts with one ("REPORT.md — the final report", "`src/cli.ts`: ...").
+ * Only relative, path-like tokens count, so free-text deliverables are simply not tracked.
+ */
+export function deliverablePath(text: string): string | undefined {
+  const first = text.trim().split(/\s+/)[0] ?? '';
+  const raw = first.replace(/^[`'"*]+/, '').replace(/[`'"*:,;]+$/, '');
+  if (!/^[\w.\-/]+$/.test(raw) || !/[./]/.test(raw) || raw.startsWith('/') || raw.split('/').includes('..')) return undefined;
+  const p = norm(raw);
+  return p && p !== '.' ? p : undefined;
+}
+
 /** Whether two tasks may not run at the same time (see `Board.runnable`). */
 export function tasksConflict(a: Pick<Task, 'kind' | 'touches'>, b: Pick<Task, 'kind' | 'touches'>): boolean {
   const inert = (t: Pick<Task, 'kind' | 'touches'>) => t.kind === 'review' && t.touches.length === 0; // inspects, changes nothing
@@ -138,12 +156,13 @@ export class Board {
    * touches is unknown territory, so it runs alone: a merge conflict costs a whole re-run, while serializing costs
    * little because the model server decodes one request at a time anyway.
    */
-  runnable(max: number): Task[] {
+  runnable(max: number, only?: (t: Task) => boolean): Task[] {
     const picked: Task[] = [];
     const busy: Task[] = this.running();
     for (const t of this.tasks.values()) {
       if (picked.length >= max) break;
       if (t.status !== 'pending') continue;
+      if (only && !only(t)) continue;
       if (!t.deps.every((d) => this.tasks.get(d)?.status === 'done')) continue;
       if (busy.some((b) => tasksConflict(t, b))) continue;
       picked.push(t);

@@ -56,6 +56,12 @@ export interface RunOptions {
    * delivered a result `softGraceMs` later it is aborted and asked for one through the normal finalize path.
    */
   softStop?: AbortSignal;
+  /**
+   * How long a budget or wrap-up abort may be held back while a write/edit call is being generated or executed
+   * (default 10 min). Aborting then throws the file away, which is how three tasks of one live run lost their
+   * whole output. The hard stop (`signal`) never waits.
+   */
+  saveGraceMs?: number;
   softGraceMs?: number;
   /** Asked only after an error, to tell "server down" from a task-level failure. */
   serverUp?: () => Promise<boolean>;
@@ -69,7 +75,10 @@ export interface RunOptions {
 }
 
 export const STEER_TEXT =
-  'You are close to your budget for this task. Stop exploring now: finish the essential work, make sure your files are saved, then call finish_task. Report anything unfinished as followups.';
+  'You are close to your budget for this task. Stop exploring now. If any findings or changes are not in your files yet, write them now (that comes first), then call finish_task. Report anything unfinished as followups.';
+
+/** Tools that save work to disk. Aborting while one of these is generated or executed loses that work. */
+const SAVE_TOOLS = new Set(['write', 'edit']);
 
 /** Wrap-up prompts that name the session's result tool (finish_task for workers, verdict for the verifier). */
 export function wrapUpTexts(resultTool: string) {
@@ -77,7 +86,7 @@ export function wrapUpTexts(resultTool: string) {
     steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.`,
     deadline:
       resultTool === 'finish_task'
-        ? 'The run is ending soon, so this task must wrap up now. Do not start anything new: make sure your files are saved, then call finish_task within the next couple of minutes (status "partial" if unfinished, with the remaining work as followups).'
+        ? 'The run is ending soon, so this task must wrap up now. Do not start anything new. If findings or changes are not in your files yet, write them now, then call finish_task (status "partial" if unfinished, with the remaining work as followups).'
         : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.`,
     finalize:
       resultTool === 'finish_task'
@@ -113,6 +122,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let softAt: number | undefined;
   let hardStopped = false;
   let lastError: string | undefined;
+  // Set while a write/edit call is being generated (seen in the stream) or executed (until turn_end).
+  let savingSince: number | undefined;
+  const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
 
   const fraction = () =>
     Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
@@ -123,7 +135,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (softAt === undefined) {
         softAt = Date.now();
         void agent.steer(texts.deadline).catch(() => {});
-      } else if (Date.now() - softAt >= (o.softGraceMs ?? 0)) {
+      } else if (Date.now() - softAt >= (o.softGraceMs ?? 0) && !saving()) {
         pending = 'wrapup';
         void agent.abort().catch(() => {});
         return;
@@ -131,6 +143,8 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     }
     const f = fraction();
     if (f >= 1) {
+      if (saving()) return; // let the file land first; re-checked when the turn ends
+
       pending = (Date.now() - started) / b.wallClockMs >= 1 ? 'wallclock' : 'budget';
       void agent.abort().catch(() => {});
     } else if (f >= b.steerAt && !steered) {
@@ -141,13 +155,24 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
 
   const unsub = agent.subscribe((e) => {
     o.onEvent?.(e);
-    if (e.type === 'message_end' && e.message?.role === 'assistant') {
+    if (e.type === 'message_update') {
+      const ev = e.assistantMessageEvent;
+      if (savingSince === undefined && (ev?.type === 'toolcall_start' || ev?.type === 'toolcall_delta')) {
+        const block = ev.partial?.content?.[ev.contentIndex];
+        if (block?.type === 'toolCall' && SAVE_TOOLS.has(block.name)) savingSince = Date.now();
+      }
+    } else if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const m = e.message;
       usage.turns++;
       usage.input += m.usage?.input ?? 0;
       usage.output += m.usage?.output ?? 0;
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
+      const saves = m.stopReason !== 'aborted' && m.stopReason !== 'error' && (m.content ?? []).some((c: any) => c?.type === 'toolCall' && SAVE_TOOLS.has(c.name));
+      if (saves) savingSince ??= Date.now(); // its tools run next; hold any abort until turn_end
+      else savingSince = undefined;
+    } else if (e.type === 'turn_end') {
+      savingSince = undefined;
     } else if (e.type === 'tool_execution_start') {
       usage.toolCalls++;
     } else if (e.type === 'auto_retry_end' && e.success === false) {
