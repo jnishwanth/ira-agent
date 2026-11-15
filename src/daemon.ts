@@ -26,7 +26,7 @@ export async function runDaemon(runDir: string): Promise<number> {
   const sleepOn = sleepManager.start(true);
   journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version });
 
-  // First signal: graceful stop (running tasks finish, MORNING.md written). Second: stop now.
+  // First signal: graceful stop (running tasks finish, RUN_REPORT.md written). Second: stop now.
   let signals = 0;
   const onSignal = () => {
     fs.writeFileSync(store.paths.stopFlag, ++signals > 1 ? 'now' : '');

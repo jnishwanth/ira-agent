@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, validateConfig, writeRunAgentDir } from '../src/config.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths } from '../src/run.js';
-import { Journal, journalEntryForTask, renderMorning } from '../src/journal.js';
+import { Journal, journalEntryForTask, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
 
 let tmp: string;
@@ -110,7 +110,7 @@ test('listRuns/resolveRun: newest first, id fragments, ambiguity and latest', ()
   assert.equal(listRuns(home)[0].alive, false, 'a run with no pid is not alive');
 });
 
-// ---------------------------------------------------------------- journal + morning
+// ---------------------------------------------------------------- journal + run report
 test('Journal appends events/entries/assumptions and journalEntryForTask is deterministic', () => {
   const meta = createRun({ home: path.join(tmp, 'home4'), objective: 'journal test', deadline: new Date(), workers: 1 });
   const p = runPaths(meta.runDir);
@@ -163,11 +163,11 @@ function sampleRun() {
   return { meta, tasks: b.all() };
 }
 
-test('renderMorning: section order, flagged assumptions first and de-duplicated, honest outcome line', () => {
+test('renderReport: section order, flagged assumptions first and de-duplicated, honest outcome line', () => {
   const { meta, tasks } = sampleRun();
-  const md = renderMorning({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
+  const md = renderReport({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
 
-  const order = ['# Morning report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
+  const order = ['# Run report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
   let at = -1;
   for (const s of order) {
     const i = md.indexOf(s);
@@ -186,35 +186,35 @@ test('renderMorning: section order, flagged assumptions first and de-duplicated,
   assert.match(md, /Fix tasks: t4/);
 });
 
-test('renderMorning: stopped/failed outcomes and fresh-workspace review commands; empty sections stay honest', () => {
+test('renderReport: stopped/failed outcomes and fresh-workspace review commands; empty sections stay honest', () => {
   const { meta } = sampleRun();
   const fresh = { ...meta, repoPath: undefined, baseSha: undefined, status: 'stopped' as const, stopReason: 'model server unreachable for 30m', dod: [], deliverables: [], redTeam: { findings: [], taskIds: [] } };
-  const md = renderMorning({ meta: fresh, tasks: [], commits: [] });
+  const md = renderReport({ meta: fresh, tasks: [], commits: [] });
   assert.match(md, /⏹ \*\*Stopped early\*\* — model server unreachable for 30m/);
   assert.match(md, /None flagged\./);
   assert.match(md, /_No criteria recorded\._/);
   assert.match(md, /0 commits on/);
   assert.match(md, /cd .*\/ws && git log --oneline/);
   assert.ok(!md.includes('Red-team findings'));
-  assert.match(renderMorning({ meta: { ...fresh, status: 'failed', stopReason: 'boom' }, tasks: [], commits: [] }), /❌ \*\*Run failed\*\* — boom/);
-  assert.match(renderMorning({ meta: { ...fresh, status: 'completed', stopReason: undefined }, tasks: [], commits: [] }), /no definition of done was recorded/);
+  assert.match(renderReport({ meta: { ...fresh, status: 'failed', stopReason: 'boom' }, tasks: [], commits: [] }), /❌ \*\*Run failed\*\* — boom/);
+  assert.match(renderReport({ meta: { ...fresh, status: 'completed', stopReason: undefined }, tasks: [], commits: [] }), /no definition of done was recorded/);
 
   const unchecked = { ...fresh, status: 'completed' as const, stopReason: undefined, dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'pass' as const }] };
-  assert.match(renderMorning({ meta: unchecked, tasks: [], commits: [] }), /Declared complete\*\* by the planner\. 1\/2 done-criteria were independently verified/, 'unchecked is not "partially met"');
+  assert.match(renderReport({ meta: unchecked, tasks: [], commits: [] }), /Declared complete\*\* by the planner\. 1\/2 done-criteria were independently verified/, 'unchecked is not "partially met"');
   const oneFailed = { ...unchecked, dod: [...unchecked.dod, { id: 'd3', text: 'z', status: 'fail' as const }] };
-  assert.match(renderMorning({ meta: oneFailed, tasks: [], commits: [] }), /Partially met\*\*: 1\/3 done-criteria verified, 1 failed/);
+  assert.match(renderReport({ meta: oneFailed, tasks: [], commits: [] }), /Partially met\*\*: 1\/3 done-criteria verified, 1 failed/);
   const allPass = { ...unchecked, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }] };
-  assert.match(renderMorning({ meta: allPass, tasks: [], commits: [] }), /Objective met\*\* \(1\/1/);
+  assert.match(renderReport({ meta: allPass, tasks: [], commits: [] }), /Objective met\*\* \(1\/1/);
 });
 
-test('renderMorning: a stopped run says what got done, and does not claim "0 met" when verification never ran', () => {
+test('renderReport: a stopped run says what got done, and does not claim "0 met" when verification never ran', () => {
   const { meta, tasks } = sampleRun();
   const base = { ...meta, status: 'stopped' as const, stopReason: 'deadline reached', dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'unknown' as const }] };
-  const never = renderMorning({ meta: base, tasks, commits: [] });
+  const never = renderReport({ meta: base, tasks, commits: [] });
   assert.match(never, /⏹ \*\*Stopped early\*\* — deadline reached \(\d+\/\d+ tasks done.*; done-criteria not verified before the run ended\)/);
   assert.ok(!/0\/2 done-criteria met/.test(never));
-  const some = renderMorning({ meta: { ...base, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }, { id: 'd2', text: 'y', status: 'fail' as const }, { id: 'd3', text: 'z', status: 'unknown' as const }] }, tasks, commits: [] });
+  const some = renderReport({ meta: { ...base, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }, { id: 'd2', text: 'y', status: 'fail' as const }, { id: 'd3', text: 'z', status: 'unknown' as const }] }, tasks, commits: [] });
   assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
-  const open = renderMorning({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
+  const open = renderReport({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
   assert.match(open, /1 unfinished/);
 });

@@ -31,10 +31,10 @@ export function journalEntryForTask(t: Task, outcome: 'done' | 'retry' | 'failed
 }
 
 // ----------------------------------------------------------------------------------------------
-// MORNING.md
+// RUN_REPORT.md
 // ----------------------------------------------------------------------------------------------
 
-export interface MorningInput {
+export interface ReportInput {
   meta: RunMeta;
   tasks: Task[];
   /** `git log --format='%h %s'` of the run branch since the base, newest first. */
@@ -78,7 +78,7 @@ function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
 }
 
-export function renderMorning(input: MorningInput): string {
+export function renderReport(input: ReportInput): string {
   const { meta, tasks, commits } = input;
   const now = input.now ?? new Date();
   const end = meta.endedAt ? new Date(meta.endedAt) : now;
@@ -86,7 +86,7 @@ export function renderMorning(input: MorningInput): string {
   const out: string[] = [];
   const h = (s: string) => out.push(`\n## ${s}\n`);
 
-  out.push(`# Morning report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
+  out.push(`# Run report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
   out.push('');
   out.push(outcomeLine(meta, tasks));
   out.push('');

@@ -9,7 +9,7 @@ import { TEST_PLAN, done, makeHarness, passAll, sleep, write, type Harness } fro
 const task = (title: string, extra: Record<string, unknown> = {}) => ({ title, instructions: `do ${title}`, doneWhen: `${title} done`, ...extra });
 const outcomes = (h: Harness) => h.events().filter((e) => e.type === 'task_end').map((e) => `${e.id}:${e.outcome}`);
 
-test('happy path: plan -> two ordered tasks -> commits on the run branch -> declared complete -> MORNING.md', async () => {
+test('happy path: plan -> two ordered tasks -> commits on the run branch -> declared complete -> RUN_REPORT.md', async () => {
   const h = await makeHarness({
     workers: 1,
     planner: (n, { board, store }) => {
@@ -39,9 +39,9 @@ test('happy path: plan -> two ordered tasks -> commits on the run branch -> decl
     assert.match(body, /Assumption: Used plain text/, 'assumptions travel in commit trailers');
     assert.equal(h.board.counts().done, 2);
     assert.ok(!fs.existsSync(h.ws.taskDir('t1')), 'task worktrees cleaned up');
-    const morning = fs.readFileSync(h.store.paths.morning, 'utf8');
-    assert.match(morning, /Used plain text/);
-    assert.match(morning, /ira\(t1\): make a/);
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /Used plain text/);
+    assert.match(report, /ira\(t1\): make a/);
     assert.equal(JSON.parse(fs.readFileSync(h.store.paths.board, 'utf8')).tasks.length, 2, 'board persisted');
     assert.ok(h.store.meta.tokens.output >= 100, 'worker + planner tokens accounted');
     assert.ok(h.plannerPrompts[0].includes('No plan exists yet'));
@@ -136,7 +136,7 @@ test('permanent failure: counted, reported to the planner, planner replaces it a
     assert.equal(h.board.get('t2')!.status, 'done');
     assert.match(h.plannerPrompts[1], /t1 "hard thing" FAILED permanently/);
     assert.equal(h.store.meta.consecutiveFailures, 0, 'reset by the later success');
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Failed tasks \(1\)/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Failed tasks \(1\)/);
   } finally {
     h.cleanup();
   }
@@ -274,7 +274,7 @@ test('server outage: task is requeued WITHOUT consuming an attempt, loop pauses,
   }
 });
 
-test('server never returns: run stops with a clear reason and still writes MORNING.md', async () => {
+test('server never returns: run stops with a clear reason and still writes RUN_REPORT.md', async () => {
   const h = await makeHarness({
     workers: 1,
     serverUp: async () => false,
@@ -288,14 +288,14 @@ test('server never returns: run stops with a clear reason and still writes MORNI
   try {
     assert.equal(await h.orch.run(), 'stopped');
     assert.match(h.store.meta.stopReason!, /model server unreachable/);
-    assert.ok(fs.existsSync(h.store.paths.morning));
+    assert.ok(fs.existsSync(h.store.paths.report));
     assert.equal(h.board.get('t1')!.status, 'pending', 'task preserved for resume');
   } finally {
     h.cleanup();
   }
 });
 
-test('graceful stop flag: finishes nothing new, writes MORNING.md, status stopped', async () => {
+test('graceful stop flag: finishes nothing new, writes RUN_REPORT.md, status stopped', async () => {
   const h = await makeHarness({
     workers: 1,
     planner: (n, { board, store }) => {
@@ -314,7 +314,7 @@ test('graceful stop flag: finishes nothing new, writes MORNING.md, status stoppe
     assert.equal(h.store.meta.stopReason, 'stopped by user');
     assert.equal(h.board.get('t1')!.status, 'done', 'the running task was allowed to finish');
     assert.equal(h.board.get('t2')!.status, 'pending', 'no new task started');
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Stopped early/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Stopped early/);
   } finally {
     h.cleanup();
   }
@@ -326,7 +326,7 @@ test('deadline already reached: nothing starts, run stops cleanly', async () => 
     assert.equal(await h.orch.run(), 'stopped');
     assert.equal(h.store.meta.stopReason, 'deadline reached');
     assert.equal(h.plannerCalls, 0);
-    assert.ok(fs.existsSync(h.store.paths.morning));
+    assert.ok(fs.existsSync(h.store.paths.report));
   } finally {
     h.cleanup();
   }
@@ -533,7 +533,7 @@ test('verifier: rejection on the LAST attempt keeps check-passing work as partia
     assert.deepEqual(t.result!.followups, ['Unresolved reviewer issue: does not say ready']);
     assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'out.txt')), 'the work was merged, not discarded');
     assert.match(h.plannerPrompts[1], /Unresolved reviewer issue: does not say ready/, 'the planner hears about it');
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Unresolved reviewer issue: does not say ready/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Unresolved reviewer issue: does not say ready/);
   } finally {
     h.cleanup();
   }

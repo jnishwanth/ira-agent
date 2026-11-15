@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Evidence, normUrl } from '../src/evidence.js';
 import { WORKER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
-import { renderMorning } from '../src/journal.js';
+import { renderReport } from '../src/journal.js';
 import { createRun } from '../src/run.js';
 import { done, makeHarness, TEST_PLAN, write } from './helpers/harness.js';
 
@@ -51,7 +51,7 @@ test('prompts carry the research-depth rules: opposing mandates, evidence-based 
   assert.match(WORKER_SYSTEM, /at least 6 pages actually opened/);
 });
 
-test('planner prompt shows time left and the web evidence so far; the morning report states the evidence', async () => {
+test('planner prompt shows time left and the web evidence so far; the run report states the evidence', async () => {
   const h = await makeHarness({
     workers: 1,
     planner: (n, { board, store }) => {
@@ -74,15 +74,15 @@ test('planner prompt shows time left and the web evidence so far; the morning re
     assert.doesNotMatch(h.plannerPrompts[0], /Web evidence so far/, 'nothing yet on the first call');
     assert.match(h.plannerPrompts[0], /# Budget\n.*elapsed, .*left until the deadline.*\n.*Output tokens used so far/s);
     assert.match(h.plannerPrompts[1], /Web evidence so far: 2 search queries, 2 page opens \(2 distinct pages actually read\)\./);
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /- Web evidence so far: 2 search queries, 2 page opens/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /- Web evidence so far: 2 search queries, 2 page opens/);
     assert.equal(JSON.parse(fs.readFileSync(path.join(h.store.paths.state, 'evidence.json'), 'utf8')).fetched.length, 2);
   } finally {
     h.cleanup();
   }
 });
 
-test('renderMorning omits the evidence line when there is none', () => {
+test('renderReport omits the evidence line when there is none', () => {
   const meta = createRun({ home: fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ev-')), objective: 'x', deadline: new Date(), workers: 1 });
-  assert.doesNotMatch(renderMorning({ meta, tasks: [], commits: [] }), /Web evidence/);
-  assert.match(renderMorning({ meta, tasks: [], commits: [], evidence: 'Web evidence so far: 1 search query' }), /- Web evidence so far: 1 search query/);
+  assert.doesNotMatch(renderReport({ meta, tasks: [], commits: [] }), /Web evidence/);
+  assert.match(renderReport({ meta, tasks: [], commits: [], evidence: 'Web evidence so far: 1 search query' }), /- Web evidence so far: 1 search query/);
 });

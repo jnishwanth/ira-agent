@@ -5,7 +5,7 @@ import { Command } from 'commander';
 import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
-import { renderMorning } from './journal.js';
+import { renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
@@ -97,7 +97,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   if (o.preflight !== false && process.stdin.isTTY && process.stdout.isTTY) {
     const io = terminalIO();
     try {
-      console.log('\nPre-flight: a few minutes now save a failed night. (Use --no-preflight to skip.)');
+      console.log('\nPre-flight: a few minutes now save a failed run. (Use --no-preflight to skip.)');
       const res = await runPreflight({
         objective: meta.objective,
         cwd: ws.wsDir,
@@ -136,16 +136,16 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
 
   if (o.foreground) {
     const code: number = await new Promise((r) => child.on('close', (c) => r(c ?? 1)));
-    console.log(`\nDone (exit ${code}). Report: ${store.paths.morning}`);
+    console.log(`\nDone (exit ${code}). Report: ${store.paths.report}`);
     return code;
   }
   child.unref();
-  console.log(`\nRunning in the background (pid ${child.pid}).\n  ira status          progress\n  ira log -f          live event stream\n  ira stop            graceful stop (add --now to abort immediately)\n  ira morning         the report (also at ${store.paths.morning})`);
+  console.log(`\nRunning in the background (pid ${child.pid}).\n  ira status          progress\n  ira log -f          live event stream\n  ira stop            graceful stop (add --now to abort immediately)\n  ira report          the run report (also at ${store.paths.report})`);
   return 0;
 }
 
 export async function runCli(argv: string[]): Promise<void> {
-  const program = new Command().name('ira').description('Overnight general-purpose agent on a local model').version('2.0.0-dev');
+  const program = new Command().name('ira').description('General-purpose long-running agent on a local model').version('2.0.0-dev');
 
   program
     .argument('[objective]', 'what to accomplish (research, build, fix, analyse...)')
@@ -210,13 +210,16 @@ export async function runCli(argv: string[]): Promise<void> {
       console.log(`Stop requested for ${meta.id}${o.now ? ' (immediate)' : ' (graceful)'}.`);
     });
 
-  program.command('morning [run]').description('print the morning report').action(async (r?: string) => {
+  const printReport = async (r?: string) => {
     const meta = ref(r);
     const p = runPaths(meta.runDir);
-    if (fs.existsSync(p.morning)) return void console.log(fs.readFileSync(p.morning, 'utf8'));
+    if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
+    // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderMorning({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined }));
-  });
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined }));
+  };
+  program.command('report [run]').description('print the run report').action(printReport);
+  program.command('morning [run]', { hidden: true }).action(printReport); // old name, kept so habits keep working
 
   program.command('__daemon <runDir>', { hidden: true }).action(async (runDir: string) => {
     const { runDaemon } = await import('./daemon.js');

@@ -34,7 +34,7 @@ test('final verify: every criterion checked against a disposable checkout; statu
     assert.match(h.finalPrompts[0], /- t1 \[done\]/, 'the verifier sees what was completed');
     assert.ok(!fs.existsSync(h.ws.taskDir('final')), 'disposable checkout removed');
     assert.equal((await h.ws.log()).includes('final'), false);
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Objective met\*\* \(2\/2 done-criteria verified\)/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met\*\* \(2\/2 done-criteria verified\)/);
     assert.equal(events(h, 'final_verify').length, 1);
   } finally {
     h.cleanup();
@@ -105,7 +105,7 @@ test('final verify that never passes stops reopening after maxFixRounds and repo
     assert.equal(await h.orch.run(), 'completed');
     assert.equal(h.finalPrompts.length, 3, 'initial + 2 fix rounds, then give up');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'fail']);
-    const md = fs.readFileSync(h.store.paths.morning, 'utf8');
+    const md = fs.readFileSync(h.store.paths.report, 'utf8');
     assert.match(md, /Partially met\*\*: 1\/2 done-criteria verified, 1 failed/);
     assert.match(md, /❌ out\.txt says ready[\s\S]*still wrong/);
   } finally {
@@ -152,7 +152,7 @@ test('final verify infrastructure trouble fails open: no report => statuses stay
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
     assert.equal(h.finalPrompts.length, 1, 'attempted once only');
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /Declared complete\*\* by the planner\. 0\/2/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Declared complete\*\* by the planner\. 0\/2/);
   } finally {
     h.cleanup();
   }
@@ -181,7 +181,7 @@ test('red team: material findings become fix tasks (low ignored), run reopens, f
     assert.equal(h.store.meta.redTeam.ran, true);
     assert.deepEqual(h.store.meta.redTeam.taskIds, ['t2', 't3']);
     assert.match(h.workerPrompts.get('t2')![0], /repro for Unvalidated input crashes it[\s\S]*Suggested fix: fix Unvalidated/);
-    const md = fs.readFileSync(h.store.paths.morning, 'utf8');
+    const md = fs.readFileSync(h.store.paths.report, 'utf8');
     assert.match(md, /## Red-team findings[\s\S]*\[high\] Unvalidated input crashes it[\s\S]*\[low\] Typo in help text[\s\S]*Fix tasks: t2, t3/);
   } finally {
     h.cleanup();
@@ -248,7 +248,7 @@ test('stalled/deadline-style stop still verifies the done-criteria at wrap-up, s
     assert.equal(h.finalPrompts.length, 1);
     assert.match(h.finalPrompts[0], /\(no claim: verifying at wrap-up\)/);
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
-    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /✅ out\.txt exists/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ out\.txt exists/);
   } finally {
     h.cleanup();
   }

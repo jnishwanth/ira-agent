@@ -1,13 +1,13 @@
 {
   "name": "ira",
   "version": "2.0.0-dev",
-  "description": "Overnight general-purpose agent: pi SDK + local Splash model, git-backed task board",
+  "description": "General-purpose long-running agent: pi SDK + local Splash model, git-backed task board",
   "type": "module",
   "bin": {
     "ira": "./dist/bin/ira.js"
   },
   "scripts": {
-    "build": "tsc && chmod +x dist/bin/ira.js",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/bin/ira.js",
     "start": "tsx bin/ira.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",

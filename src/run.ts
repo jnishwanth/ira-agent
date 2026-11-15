@@ -55,7 +55,7 @@ export interface RunPaths {
   daemonLog: string;
   ws: string;
   wt: string;
-  morning: string;
+  report: string;
   stopFlag: string;
 }
 
@@ -77,7 +77,7 @@ export function runPaths(runDir: string): RunPaths {
     daemonLog: path.join(state, 'daemon.log'),
     ws: path.join(runDir, 'ws'),
     wt: path.join(runDir, 'wt'),
-    morning: path.join(runDir, 'MORNING.md'),
+    report: path.join(runDir, 'RUN_REPORT.md'),
     stopFlag: path.join(state, 'STOP'),
   };
 }

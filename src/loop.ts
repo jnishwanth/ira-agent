@@ -1,13 +1,13 @@
 /**
  * The orchestration loop: keeps K worker sessions in flight on the task board, runs one planner at a
  * time to (re)fill it, turns every accepted task into a commit on the run branch, and wraps up with a
- * deterministic MORNING.md. All model access goes through the injected SessionFactory (fakes in tests).
+ * deterministic RUN_REPORT.md. All model access goes through the injected SessionFactory (fakes in tests).
  */
 import fs from 'node:fs';
 import { Board, type Task, type TaskResult } from './board.js';
 import type { IraConfig } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { Journal, journalEntryForTask, renderMorning } from './journal.js';
+import { Journal, journalEntryForTask, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -632,7 +632,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.morning, renderMorning({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;
