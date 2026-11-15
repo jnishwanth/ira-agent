@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, type RunBudgets } from '../src/agent/run-agent.js';
+import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, wrapUpTexts, type RunBudgets } from '../src/agent/run-agent.js';
 import { isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
 import { waitForServer } from '../src/server.js';
@@ -219,4 +219,62 @@ test('isInside / resolveForWrite basics', () => {
   assert.equal(isInside('/a/b', '/a'), false);
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')));
   assert.equal(resolveForWrite(root, 'new/deep/file.txt'), path.join(root, 'new/deep/file.txt'), 'non-existent tails are kept');
+});
+
+test('soft stop (run wrap-up): steered once with the deadline text; an agent that obeys finishes without being aborted', async () => {
+  const { sink, guard } = setup();
+  const soft = new AbortController();
+  const a = new FakeAgent(async (_t, ag) => {
+    for (let i = 0; i < 400 && !ag.steers.length; i++) {
+      ag.turn(1);
+      await sleep(3);
+    }
+    sink.calls++; // obeys: calls finish_task
+  });
+  setTimeout(() => soft.abort(), 30);
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 1000 });
+  assert.equal(r.reason, 'finished');
+  assert.equal(r.finalized, false);
+  assert.deepEqual(a.steers, [wrapUpTexts('finish_task').deadline]);
+  assert.match(a.steers[0], /run is ending soon/);
+  assert.equal(a.aborts, 0);
+});
+
+test('soft stop: an agent that ignores the steer is aborted after the grace period and finalized through the normal path', async () => {
+  const { sink, guard } = setup();
+  const soft = new AbortController();
+  const finalizingSeen: boolean[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      finalizingSeen.push(guard.finalizing);
+      sink.calls++;
+      return;
+    }
+    for (let i = 0; i < 1000 && !ag.aborted; i++) {
+      ag.turn(1);
+      await sleep(3);
+    }
+  });
+  setTimeout(() => soft.abort(), 20);
+  const t0 = Date.now();
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 80 });
+  assert.equal(r.reason, 'finished');
+  assert.equal(r.finalized, true);
+  assert.equal(a.steers.length, 1);
+  assert.deepEqual(finalizingSeen, [true]);
+  assert.ok(Date.now() - t0 < 1500);
+
+  // and when even the finalize prompt yields nothing, the reason says why the run ended
+  const g2 = { finalizing: false };
+  const b = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) return;
+    for (let i = 0; i < 1000 && !ag.aborted; i++) {
+      ag.turn(1);
+      await sleep(3);
+    }
+  });
+  const soft2 = new AbortController();
+  setTimeout(() => soft2.abort(), 10);
+  const r2 = await runAgent(b, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => false, guard: g2, tickMs: 5, softStop: soft2.signal, softGraceMs: 40 });
+  assert.equal(r2.reason, 'wrapup');
 });

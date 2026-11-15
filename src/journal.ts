@@ -39,17 +39,37 @@ export interface MorningInput {
   tasks: Task[];
   /** `git log --format='%h %s'` of the run branch since the base, newest first. */
   commits: string[];
+  /** One-line web evidence summary (searches / pages actually read). */
+  evidence?: string;
   now?: Date;
 }
 
 const ICON = { pass: '✅', fail: '❌', unknown: '❔' } as const;
 
-function outcomeLine(meta: RunMeta): string {
+/** What a stopped run did get done. "0/5 met" would be misleading when verification simply never ran. */
+function stoppedDetail(meta: RunMeta, tasks: Task[]): string {
+  const total = meta.dod.length;
+  const pass = meta.dod.filter((d) => d.status === 'pass').length;
+  const fail = meta.dod.filter((d) => d.status === 'fail').length;
+  const unknown = total - pass - fail;
+  const live = tasks.filter((t) => t.status !== 'cancelled');
+  const parts: string[] = [];
+  if (live.length) {
+    const open = live.filter((t) => t.status === 'pending' || t.status === 'running').length;
+    parts.push(`${live.filter((t) => t.status === 'done').length}/${live.length} tasks done${open ? `, ${open} unfinished` : ''}`);
+  }
+  if (total === 0) parts.push('no definition of done recorded');
+  else if (unknown === total) parts.push('done-criteria not verified before the run ended');
+  else parts.push(`${pass}/${total} done-criteria verified${fail ? `, ${fail} failed` : ''}${unknown ? `, ${unknown} unchecked` : ''}`);
+  return parts.join('; ');
+}
+
+function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   const total = meta.dod.length;
   const pass = meta.dod.filter((d) => d.status === 'pass').length;
   const reason = meta.stopReason ? ` — ${meta.stopReason}` : '';
   if (meta.status === 'failed') return `❌ **Run failed**${reason}`;
-  if (meta.status === 'stopped') return `⏹ **Stopped early**${reason} (${pass}/${total} done-criteria met)`;
+  if (meta.status === 'stopped') return `⏹ **Stopped early**${reason} (${stoppedDetail(meta, tasks)})`;
   if (meta.status === 'running' || meta.status === 'paused') return `⏳ **Still ${meta.status}** (${pass}/${total} done-criteria met so far)`;
   if (total === 0) return '⚠️ **Finished, but no definition of done was recorded**';
   const fail = meta.dod.filter((d) => d.status === 'fail').length;
@@ -68,7 +88,7 @@ export function renderMorning(input: MorningInput): string {
 
   out.push(`# Morning report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
   out.push('');
-  out.push(outcomeLine(meta));
+  out.push(outcomeLine(meta, tasks));
   out.push('');
   out.push(`- Run: \`${meta.id}\` · ${formatDuration(elapsedMs)} · phase \`${meta.phase}\``);
   out.push(`- Branch: \`${meta.branch}\`${meta.repoPath ? ` in \`${meta.repoPath}\`` : ''}`);
@@ -154,6 +174,7 @@ export function renderMorning(input: MorningInput): string {
   h('Stats');
   out.push(`- Tasks: ${counts.done} done, ${counts.failed} failed, ${counts.cancelled} cancelled, ${counts.pending + counts.running} unfinished (${attempts} attempts)`);
   out.push(`- Tokens: ${meta.tokens.input.toLocaleString('en-US')} in / ${meta.tokens.output.toLocaleString('en-US')} out (${tokPerSec.toFixed(1)} output tok/s averaged over the run)`);
+  if (input.evidence) out.push(`- ${input.evidence}`);
   out.push(`- Started ${meta.startedAt}${meta.endedAt ? `, ended ${meta.endedAt}` : ''}`);
   out.push('');
   return out.join('\n');

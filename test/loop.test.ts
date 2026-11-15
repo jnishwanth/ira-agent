@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Board } from '../src/board.js';
 import { git } from '../src/workspace.js';
-import { TEST_PLAN, done, makeHarness, sleep, write, type Harness } from './helpers/harness.js';
+import { TEST_PLAN, done, makeHarness, passAll, sleep, write, type Harness } from './helpers/harness.js';
 
 const task = (title: string, extra: Record<string, unknown> = {}) => ({ title, instructions: `do ${title}`, doneWhen: `${title} done`, ...extra });
 const outcomes = (h: Harness) => h.events().filter((e) => e.type === 'task_end').map((e) => `${e.id}:${e.outcome}`);
@@ -205,7 +205,7 @@ test('merge conflict between concurrent tasks: loser retries on the new base WIT
     planner: (n, { board, store }) => {
       if (n === 1) {
         store.update({ dod: TEST_PLAN.dod });
-        board.add([task('edit one'), task('edit two')]); // no touches: scheduler can't see the overlap
+        board.add([task('edit one', { touches: ['one'] }), task('edit two', { touches: ['two'] })]); // wrongly declared: the scheduler can't see the overlap
         return;
       }
       return { declare: 'both applied' };
@@ -599,6 +599,72 @@ test('verifier: server outage during verification requeues the task without burn
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(outcomes(h), ['t1:requeued', 't1:done']);
     assert.equal(h.board.get('t1')!.attempts, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+// ------------------------------------------------------------------ wrap-up of in-flight work
+const WRAP_CFG = { wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100 } };
+
+test('deadline reserve: a worker still running is steered to finish, its work is kept, and final verification still gets its time', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 2400,
+    cfg: WRAP_CFG,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod) }); // a copy: final verification mutates it
+        board.add([task('long job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'half done');
+      for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5); // keeps working until told the run is ending
+      return done('wrapped up when told', { status: 'partial', followups: ['finish the rest'] });
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    const t0 = Date.now();
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.equal(h.store.meta.stopReason, 'deadline reached');
+    assert.ok(Date.now() - t0 < 2600, 'the run ended by its deadline instead of waiting for the worker');
+    assert.equal(h.board.get('t1')!.status, 'done', 'the partial work was committed, not lost');
+    assert.equal(h.board.get('t1')!.result!.status, 'partial');
+    assert.ok(h.events().some((e) => e.type === 'wrap_up_started' && e.running?.includes('t1')));
+    assert.equal(h.finalPrompts.length, 1, 'final verification ran inside the reserve');
+    assert.equal(h.store.meta.dod[0].status, 'pass');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('deadline reserve: a worker that ignores the steer is cut off after the grace period and what it wrote is kept', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 2400,
+    cfg: WRAP_CFG,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod) }); // a copy: final verification mutates it
+        board.add([task('stubborn job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'work in progress');
+      while (!agent.aborted) await sleep(5); // never reacts to the steer
+      return 'no-result' as const;
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const t = h.board.get('t1')!;
+    assert.equal(t.status, 'done');
+    assert.equal(t.result!.status, 'partial');
+    assert.match(t.result!.summary, /Stopped \(wrapup\)/);
+    assert.equal(h.finalPrompts.length, 1);
   } finally {
     h.cleanup();
   }

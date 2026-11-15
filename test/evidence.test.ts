@@ -1,0 +1,88 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Evidence, normUrl } from '../src/evidence.js';
+import { WORKER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
+import { renderMorning } from '../src/journal.js';
+import { createRun } from '../src/run.js';
+import { done, makeHarness, TEST_PLAN, write } from './helpers/harness.js';
+
+const start = (toolName: string, args: any) => ({ type: 'tool_execution_start', toolName, args });
+
+test('Evidence counts searches and DISTINCT pages actually opened; ignores other tools and malformed args', () => {
+  const ev = new Evidence();
+  assert.equal(ev.line(), '', 'no web use => no line');
+  ev.observe('t1', start('web_search', { queries: ['a', 'b', 'c'] }));
+  ev.observe('t1', start('web_search', { query: 'd' }));
+  ev.observe('t1', start('web_fetch', { urls: ['https://x.com/a#frag', 'https://x.com/b/'] }));
+  ev.observe('t2', start('web_fetch', { url: 'https://X.com/a' })); // same page, different case + fragment
+  ev.observe('t2', start('bash', { command: 'ls' }));
+  ev.observe('t2', { type: 'message_end' });
+  ev.observe('t2', start('web_fetch', { urls: [123, '', null] }));
+  assert.deepEqual([ev.snapshot.searches, ev.snapshot.fetches, ev.distinctPages], [4, 3, 2]);
+  assert.deepEqual(ev.snapshot.byTask, { t1: { searches: 4, fetches: 2 }, t2: { searches: 0, fetches: 1 } });
+  assert.equal(ev.hasFetched('https://x.com/b'), true);
+  assert.equal(ev.hasFetched('https://x.com/c'), false);
+  assert.equal(normUrl(' https://A.com/p/#x '), 'https://a.com/p');
+  assert.match(ev.line(), /4 search queries, 3 page opens \(2 distinct pages actually read\)/);
+});
+
+test('Evidence persists to disk and resumes across daemon restarts', () => {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ev-')), 'evidence.json');
+  const a = new Evidence(f);
+  a.observe('t1', start('web_fetch', { url: 'https://a.com' }));
+  const b = new Evidence(f);
+  assert.equal(b.distinctPages, 1);
+  b.observe('t2', start('web_fetch', { url: 'https://a.com/' }));
+  assert.equal(b.distinctPages, 1, 'same page after resume is not double counted');
+  assert.equal(b.snapshot.fetches, 2);
+});
+
+test('prompts carry the research-depth rules: opposing mandates, evidence-based done, use the budget, open what you cite', () => {
+  for (const p of [PLANNER_SYSTEM, PREFLIGHT_SYSTEM]) {
+    assert.match(p, /EVIDENCE DEPTH, not by files existing/);
+    assert.match(p, /opposing mandates/);
+    assert.match(p, /Use the budget/);
+    assert.match(p, /Split research by QUESTION/);
+  }
+  assert.match(WORKER_SYSTEM, /Search snippets are for discovery, not evidence: open \(web_fetch\) every source you rely on/);
+  assert.match(WORKER_SYSTEM, /at least 6 pages actually opened/);
+});
+
+test('planner prompt shows time left and the web evidence so far; the morning report states the evidence', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([{ title: 'research it', instructions: 'i', doneWhen: 'd' }]);
+        return;
+      }
+      return { declare: 'ok' };
+    },
+    worker: (_t, cwd, { agent }) => {
+      agent.emit(start('web_search', { queries: ['q1', 'q2'] }));
+      agent.emit(start('web_fetch', { urls: ['https://a.com/1', 'https://b.com/2'] }));
+      write(cwd, 'notes.md', 'x');
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.doesNotMatch(h.plannerPrompts[0], /Web evidence so far/, 'nothing yet on the first call');
+    assert.match(h.plannerPrompts[0], /# Budget\n.*elapsed, .*left until the deadline.*\n.*Output tokens used so far/s);
+    assert.match(h.plannerPrompts[1], /Web evidence so far: 2 search queries, 2 page opens \(2 distinct pages actually read\)\./);
+    assert.match(fs.readFileSync(h.store.paths.morning, 'utf8'), /- Web evidence so far: 2 search queries, 2 page opens/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.store.paths.state, 'evidence.json'), 'utf8')).fetched.length, 2);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('renderMorning omits the evidence line when there is none', () => {
+  const meta = createRun({ home: fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ev-')), objective: 'x', deadline: new Date(), workers: 1 });
+  assert.doesNotMatch(renderMorning({ meta, tasks: [], commits: [] }), /Web evidence/);
+  assert.match(renderMorning({ meta, tasks: [], commits: [], evidence: 'Web evidence so far: 1 search query' }), /- Web evidence so far: 1 search query/);
+});

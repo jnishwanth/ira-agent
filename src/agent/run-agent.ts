@@ -29,6 +29,7 @@ export type EndReason =
   | 'no-finish' // the agent stopped without finish_task, even after a nudge
   | 'budget' // budget exhausted and the finalize prompt produced no result
   | 'wallclock'
+  | 'wrapup' // the run is ending (deadline reserve / user stop): steered, then finalized after the grace period
   | 'stopped' // external hard stop
   | 'server' // model server down: not the task's fault
   | 'error'; // provider/runtime error with the server up
@@ -50,6 +51,12 @@ export interface RunOptions {
   /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. */
   guard: { finalizing: boolean };
   signal?: AbortSignal;
+  /**
+   * Graceful stop (the run is entering wrap-up). When it fires the agent is told to finish now; if it has not
+   * delivered a result `softGraceMs` later it is aborted and asked for one through the normal finalize path.
+   */
+  softStop?: AbortSignal;
+  softGraceMs?: number;
   /** Asked only after an error, to tell "server down" from a task-level failure. */
   serverUp?: () => Promise<boolean>;
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
@@ -68,6 +75,10 @@ export const STEER_TEXT =
 export function wrapUpTexts(resultTool: string) {
   return {
     steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.`,
+    deadline:
+      resultTool === 'finish_task'
+        ? 'The run is ending soon, so this task must wrap up now. Do not start anything new: make sure your files are saved, then call finish_task within the next couple of minutes (status "partial" if unfinished, with the remaining work as followups).'
+        : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.`,
     finalize:
       resultTool === 'finish_task'
         ? 'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.'
@@ -98,7 +109,8 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
-  let pending: 'budget' | 'wallclock' | undefined; // finalize requested by check()
+  let pending: 'budget' | 'wallclock' | 'wrapup' | undefined; // finalize requested by check()
+  let softAt: number | undefined;
   let hardStopped = false;
   let lastError: string | undefined;
 
@@ -107,6 +119,16 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
 
   const check = () => {
     if (o.guard.finalizing || pending || hardStopped || o.isDone()) return;
+    if (o.softStop?.aborted) {
+      if (softAt === undefined) {
+        softAt = Date.now();
+        void agent.steer(texts.deadline).catch(() => {});
+      } else if (Date.now() - softAt >= (o.softGraceMs ?? 0)) {
+        pending = 'wrapup';
+        void agent.abort().catch(() => {});
+        return;
+      }
+    }
     const f = fraction();
     if (f >= 1) {
       pending = (Date.now() - started) / b.wallClockMs >= 1 ? 'wallclock' : 'budget';

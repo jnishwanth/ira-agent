@@ -15,6 +15,8 @@ import { runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from '
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
+import { Evidence } from './evidence.js';
+import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
   agent: AgentLike;
@@ -75,11 +77,11 @@ export interface LoopDeps {
   waitServer?: (signal: AbortSignal) => Promise<boolean>;
   check?: typeof runCheck;
   tickMs?: number;
+  /** Web evidence tracker (counts searches/pages actually opened). Optional: created in memory if absent. */
+  evidence?: Evidence;
 }
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
-
-const HARD_STOP_BEFORE_DEADLINE_MS = 3 * 60_000;
 
 export function wrapUpReserveMs(cfg: IraConfig, totalMs: number): number {
   return Math.min(Math.max(cfg.wrapUp.reserveMinMs, cfg.wrapUp.reserveFraction * totalMs), totalMs * 0.25);
@@ -99,8 +101,13 @@ export class Orchestrator {
   /** A final verification was attempted (even if it produced no report): wrap-up must not repeat it. */
   private finalVerifyAttempted = false;
   private readonly hardStop = new AbortController();
+  /** Fires when the run starts winding down: in-flight workers are steered to finish, the planner is dropped. */
+  private readonly softStop = new AbortController();
+  private readonly evidence: Evidence;
 
-  constructor(private d: LoopDeps) {}
+  constructor(private d: LoopDeps) {
+    this.evidence = d.evidence ?? new Evidence(`${d.store.paths.state}/evidence.json`);
+  }
 
   private persist() {
     persistBoard(this.d.store, this.d.board);
@@ -185,8 +192,12 @@ export class Orchestrator {
       else if (store.msUntilDeadline() <= reserve) this.stopping = 'deadline reached';
       else if (store.meta.consecutiveFailures >= cfg.failurePolicy.wrapUpAfter) this.stopping = `${store.meta.consecutiveFailures} consecutive failed tasks`;
     }
+    if (this.stopping && !this.softStop.signal.aborted) {
+      this.softStop.abort();
+      this.event('wrap_up_started', { reason: this.stopping, running: [...this.running.keys()] });
+    }
     if (this.stopping && store.stopRequested() && this.stopNow()) this.hardStop.abort();
-    if (store.msUntilDeadline() <= HARD_STOP_BEFORE_DEADLINE_MS) this.hardStop.abort();
+    if (store.msUntilDeadline() <= cfg.wrapUp.hardStopMs) this.hardStop.abort();
   }
 
   /** `ira stop --now` writes "now" into the STOP flag. */
@@ -210,6 +221,20 @@ export class Orchestrator {
     store.update({ status: ok ? 'running' : 'paused' });
     this.event(ok ? 'server_up' : 'server_gave_up');
     return ok;
+  }
+
+  /** Time/token/evidence picture for the planner, so it can scale ambition to what is left. */
+  private budgetLine(): string {
+    const { store } = this.d;
+    const elapsed = Date.now() - Date.parse(store.meta.startedAt);
+    const left = store.msUntilDeadline();
+    const lines = [
+      `${formatDuration(elapsed)} elapsed, ${formatDuration(Math.max(0, left))} left until the deadline (the last ${formatDuration(this.reserveMs())} are reserved for wrap-up). ${store.meta.workers} workers run in parallel but the model decodes one request at a time (~30 tokens/s).`,
+      `Output tokens used so far: ${store.meta.tokens.output.toLocaleString('en-US')}.`,
+    ];
+    const web = this.evidence.line();
+    if (web) lines.push(web);
+    return lines.join('\n');
   }
 
   private reserveMs(): number {
@@ -270,7 +295,7 @@ export class Orchestrator {
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check);
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined);
       handle = await factory.finalVerifier({ cwd, prompt });
       const b = cfg.finalVerify.budgets;
       const run = await runAgent(handle.agent, {
@@ -385,9 +410,9 @@ export class Orchestrator {
       let run: AgentRunResult | undefined;
       try {
         const snapshot = await ws.snapshot().catch(() => undefined);
-        const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot);
+        const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
         handle = await factory.planner({ prompt, cwd: ws.wsDir });
-        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: this.hardStop.signal, serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
         const evidence = handle.declared();
@@ -442,7 +467,7 @@ export class Orchestrator {
     try {
       handle = await factory.worker({ task, cwd, prompt });
       this.event('session', { id: task.id, file: handle.sessionFile?.() });
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: this.softStop.signal, softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
     }
@@ -547,6 +572,8 @@ export class Orchestrator {
         resultTool: 'verdict',
         guard: handle.guard,
         signal: this.hardStop.signal,
+        softStop: this.softStop.signal,
+        softGraceMs: 60_000,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
@@ -588,9 +615,11 @@ export class Orchestrator {
     // The reserve exists for this: a run that ended without verifying (deadline, stall) still gets its done-criteria
     // checked so the report states what is true. Skipped on user stop, crash, or when time is nearly gone.
     const left = store.msUntilDeadline();
-    if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 4 * 60_000) {
+    const { finalVerifyMaxMs, finalVerifyMarginMs } = this.d.cfg.wrapUp;
+    if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
+      const ms = Math.min(finalVerifyMaxMs, left - finalVerifyMarginMs);
       store.update({ phase: 'final-verify' });
-      await this.finalVerify(undefined, { signal: AbortSignal.timeout(Math.min(8 * 60_000, left - 2 * 60_000)), wallClockMs: Math.min(8 * 60_000, left - 2 * 60_000) });
+      await this.finalVerify(undefined, { signal: AbortSignal.timeout(ms), wallClockMs: ms });
     }
     store.update({ phase: 'wrap-up' });
     try {
@@ -603,7 +632,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.morning, renderMorning({ meta, tasks: board.all(), commits }));
+    atomicWriteString(store.paths.morning, renderMorning({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

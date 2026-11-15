@@ -6,6 +6,7 @@ import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
 import { renderMorning } from './journal.js';
+import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
 import { createAgentEnv } from './agent/session.js';
@@ -214,7 +215,7 @@ export async function runCli(argv: string[]): Promise<void> {
     const p = runPaths(meta.runDir);
     if (fs.existsSync(p.morning)) return void console.log(fs.readFileSync(p.morning, 'utf8'));
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderMorning({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []) }));
+    console.log(renderMorning({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined }));
   });
 
   program.command('__daemon <runDir>', { hidden: true }).action(async (runDir: string) => {

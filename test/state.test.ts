@@ -206,3 +206,15 @@ test('renderMorning: stopped/failed outcomes and fresh-workspace review commands
   const allPass = { ...unchecked, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }] };
   assert.match(renderMorning({ meta: allPass, tasks: [], commits: [] }), /Objective met\*\* \(1\/1/);
 });
+
+test('renderMorning: a stopped run says what got done, and does not claim "0 met" when verification never ran', () => {
+  const { meta, tasks } = sampleRun();
+  const base = { ...meta, status: 'stopped' as const, stopReason: 'deadline reached', dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'unknown' as const }] };
+  const never = renderMorning({ meta: base, tasks, commits: [] });
+  assert.match(never, /⏹ \*\*Stopped early\*\* — deadline reached \(\d+\/\d+ tasks done.*; done-criteria not verified before the run ended\)/);
+  assert.ok(!/0\/2 done-criteria met/.test(never));
+  const some = renderMorning({ meta: { ...base, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }, { id: 'd2', text: 'y', status: 'fail' as const }, { id: 'd3', text: 'z', status: 'unknown' as const }] }, tasks, commits: [] });
+  assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
+  const open = renderMorning({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
+  assert.match(open, /1 unfinished/);
+});

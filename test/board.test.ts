@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Board, touchesOverlap, type NewTask } from '../src/board.js';
 import { formatDuration, nextClockTime, parseDuration, slugify } from '../src/fsutil.js';
+import { renderBoard } from '../src/agent/prompts.js';
 
 const nt = (title: string, extra: Partial<NewTask> = {}): NewTask => ({
   title,
@@ -33,7 +34,7 @@ test('add: assigns sequential ids, validates required fields and deps', () => {
 
 test('runnable: respects deps and limit, in creation order', () => {
   const b = new Board();
-  b.add([nt('a'), nt('b', { deps: ['t1'] }), nt('c'), nt('d')]);
+  b.add([nt('a', { touches: ['a'] }), nt('b', { deps: ['t1'], touches: ['b'] }), nt('c', { touches: ['c'] }), nt('d', { touches: ['d'] })]);
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4'], 't2 waits for t1');
   assert.deepEqual(b.runnable(2).map((t) => t.id), ['t1', 't3']);
   b.start('t1');
@@ -41,14 +42,31 @@ test('runnable: respects deps and limit, in creation order', () => {
   assert.ok(b.runnable(10).map((t) => t.id).includes('t2'), 't2 unblocked once t1 is done');
 });
 
-test('runnable: overlapping touches never run together; empty touches are unconstrained', () => {
+test('runnable: overlapping touches never run together; review tasks with no touches are unconstrained', () => {
   const b = new Board();
-  b.add([nt('a', { touches: ['src/auth'] }), nt('b', { touches: ['src/auth/login.ts'] }), nt('c', { touches: ['docs'] }), nt('d')]);
+  b.add([nt('a', { touches: ['src/auth'] }), nt('b', { touches: ['src/auth/login.ts'] }), nt('c', { touches: ['docs'] }), nt('d', { kind: 'review' })]);
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4'], 't2 conflicts with t1 inside one batch');
   b.start('t1');
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t3', 't4'], 't2 still blocked by the RUNNING t1');
   b.complete('t1', RESULT);
   assert.ok(b.runnable(10).map((t) => t.id).includes('t2'));
+});
+
+test('runnable: a work task that declares no touches is unknown territory and runs alone', () => {
+  const b = new Board();
+  b.add([nt('known', { touches: ['notes/a.md'] }), nt('mystery'), nt('other', { touches: ['notes/b.md'] }), nt('look', { kind: 'review' })]);
+  // t1 starts alone with t3 and t4; the mystery task would conflict with t1 so it is skipped in the batch
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4']);
+  b.start('t1');
+  b.start('t3');
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4'], 'mystery waits while anything that changes files runs');
+  b.complete('t1', RESULT);
+  b.complete('t3', RESULT);
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t2', 't4']);
+  b.start('t2');
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4'], 'and while it runs it blocks every other file-changing task');
+  b.add([nt('late', { touches: ['z'] })]);
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4']);
 });
 
 test('fail: requeues with feedback until maxAttempts, then fails permanently', () => {
@@ -168,4 +186,14 @@ test('add: a task with the same title as a pending/running/done task is rejected
   // duplicates inside a single batch are caught too
   const batch = new Board().add([nt('Same'), nt('Same')]);
   assert.deepEqual([batch.added.length, batch.errors.length], [1, 1]);
+});
+
+test('renderBoard shows touches of pending and running tasks so the planner can avoid overlap', () => {
+  const b = new Board();
+  b.add([nt('edit report', { touches: ['REPORT.md'] }), nt('later', { deps: ['t1'], touches: ['docs', 'README.md'] }), nt('free')]);
+  b.start('t1');
+  const text = renderBoard(b);
+  assert.match(text, /t1 \[running\] edit report \[touches: REPORT\.md\]/);
+  assert.match(text, /t2 \[pending\] later \(after t1\) \[touches: docs, README\.md\]/);
+  assert.match(text, /t3 \[pending\] free$/m);
 });

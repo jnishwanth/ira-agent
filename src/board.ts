@@ -65,6 +65,14 @@ export function touchesOverlap(a: string[], b: string[]): boolean {
   return false;
 }
 
+/** Whether two tasks may not run at the same time (see `Board.runnable`). */
+export function tasksConflict(a: Pick<Task, 'kind' | 'touches'>, b: Pick<Task, 'kind' | 'touches'>): boolean {
+  const inert = (t: Pick<Task, 'kind' | 'touches'>) => t.kind === 'review' && t.touches.length === 0; // inspects, changes nothing
+  if (inert(a) || inert(b)) return false;
+  if (a.touches.length === 0 || b.touches.length === 0) return true; // may change anything
+  return touchesOverlap(a.touches, b.touches);
+}
+
 export class Board {
   private tasks = new Map<string, Task>();
   private seq = 0;
@@ -123,19 +131,23 @@ export class Board {
   }
 
   /**
-   * Up to `max` tasks that can start now: pending, all deps done, and touches disjoint from every
-   * running task and from each other. Order is creation order, so earlier tasks win ties.
+   * Up to `max` tasks that can start now: pending, all deps done, and compatible with every running task and
+   * with each other. Order is creation order, so earlier tasks win ties.
+   *
+   * Compatible = their `touches` are disjoint. A task that changes files (anything but `review`) and declares no
+   * touches is unknown territory, so it runs alone: a merge conflict costs a whole re-run, while serializing costs
+   * little because the model server decodes one request at a time anyway.
    */
   runnable(max: number): Task[] {
     const picked: Task[] = [];
-    const busy: string[][] = this.running().map((t) => t.touches);
+    const busy: Task[] = this.running();
     for (const t of this.tasks.values()) {
       if (picked.length >= max) break;
       if (t.status !== 'pending') continue;
       if (!t.deps.every((d) => this.tasks.get(d)?.status === 'done')) continue;
-      if (t.touches.length > 0 && busy.some((b) => touchesOverlap(t.touches, b))) continue;
+      if (busy.some((b) => tasksConflict(t, b))) continue;
       picked.push(t);
-      busy.push(t.touches);
+      busy.push(t);
     }
     return picked;
   }

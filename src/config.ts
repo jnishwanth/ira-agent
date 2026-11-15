@@ -36,7 +36,13 @@ export interface IraConfig {
   /** One adversarial pass over the finished deliverable; material findings become fix tasks. */
   redTeam: { enabled: boolean; maxFixTasks: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   failurePolicy: { replanAfter: number; wrapUpAfter: number };
-  wrapUp: { reserveMinMs: number; reserveFraction: number };
+  /**
+   * `workerGraceMs`: once wrap-up starts, in-flight workers are told to finish; after this long they are cut off and finalized.
+   * `hardStopMs`: everything still running is aborted this long before the deadline.
+   * `finalVerifyMaxMs` / `finalVerifyMarginMs`: the wrap-up verification gets at most the former and always leaves the
+   * latter free before the deadline (it is skipped if less than twice the margin remains).
+   */
+  wrapUp: { reserveMinMs: number; reserveFraction: number; workerGraceMs: number; hardStopMs: number; finalVerifyMaxMs: number; finalVerifyMarginMs: number };
   server: { pauseMaxMs: number; pollMs: number };
   /** Path of the pi web extension providing web_search/web_fetch. */
   webExtension: string;
@@ -68,7 +74,7 @@ export const DEFAULT_CONFIG: IraConfig = {
   finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
   redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
-  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05 },
+  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyMaxMs: 8 * 60_000, finalVerifyMarginMs: 2 * 60_000 },
   server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },
   webExtension: path.join(os.homedir(), '.pi/agent/extensions/web/index.ts'),
   guard: {

@@ -169,7 +169,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
           doneWhen: Type.String({ description: 'Concrete, observable acceptance criterion.' }),
           kind: Type.Optional(StringEnum(['work', 'review'] as const, { description: 'work (default) changes files; review only inspects and reports.' })),
           check: Type.Optional(Type.String({ description: 'Shell command that must exit 0 for this task.' })),
-          touches: Type.Optional(Type.Array(Type.String(), { description: 'Path prefixes this task will modify. Overlapping tasks never run concurrently.' })),
+          touches: Type.Optional(Type.Array(Type.String(), { description: 'Path prefixes this task may modify (required for any task that changes files). Overlapping tasks never run concurrently; a task with none is assumed to touch everything and runs alone.' })),
           deps: Type.Optional(Type.Array(Type.String(), { description: 'Ids of EXISTING tasks that must finish first.' })),
           after: Type.Optional(Type.Array(Type.Integer(), { description: '0-based indexes of EARLIER tasks in this same call that must finish first.' })),
         }),
