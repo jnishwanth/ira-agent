@@ -23,6 +23,10 @@ export async function runDaemon(runDir: string): Promise<number> {
   })();
   const persist = () => persistBoard(store, board);
 
+  // Nobody is waiting on an unattended run, so web_search may wait out a rate-limit cool-down (up to 90 s per
+  // call) instead of returning nothing; the decode queue serves other sessions meanwhile. Read by the web extension.
+  process.env.WEB_SEARCH_WAIT_MS ??= '90000';
+
   const sleepOn = sleepManager.start(true);
   journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version });
 

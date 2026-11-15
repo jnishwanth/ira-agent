@@ -29,6 +29,23 @@ test('Evidence counts searches and DISTINCT pages actually opened; ignores other
   assert.match(ev.line(), /4 search queries, 3 page opens \(2 distinct pages actually read\)/);
 });
 
+test('Evidence: pages the fetch tool reports as failed or empty are not counted as read; link listings are not reading', () => {
+  const ev = new Evidence();
+  const end = (pages: Array<{ url: string; status: string }>, extra: Record<string, unknown> = {}) => ({ type: 'tool_execution_end', toolName: 'web_fetch', result: { content: [], details: { pages, ...extra } } });
+  ev.observe('t1', start('web_fetch', { urls: ['https://a.com/ok', 'https://a.com/404', 'https://a.com/thin'] }));
+  ev.observe('t1', end([{ url: 'https://a.com/ok', status: 'ok' }, { url: 'https://a.com/404', status: 'error' }, { url: 'https://a.com/thin', status: 'thin' }]));
+  assert.equal(ev.distinctPages, 1);
+  assert.match(ev.line(), /3 page opens \(1 distinct pages actually read; 2 more failed, were blocked or came back empty\)/);
+  // a later successful retry of the thin page counts it after all
+  ev.observe('t1', start('web_fetch', { url: 'https://a.com/thin', js: true }));
+  ev.observe('t1', end([{ url: 'https://a.com/thin', status: 'ok' }]));
+  assert.equal(ev.distinctPages, 2);
+  // links: true is navigation
+  ev.observe('t1', start('web_fetch', { urls: ['https://a.com/nav'], links: true }));
+  ev.observe('t1', end([{ url: 'https://a.com/nav', status: 'ok' }], { links: true }));
+  assert.deepEqual([ev.snapshot.fetches, ev.distinctPages], [4, 2]);
+});
+
 test('Evidence persists to disk and resumes across daemon restarts', () => {
   const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ev-')), 'evidence.json');
   const a = new Evidence(f);
@@ -85,4 +102,10 @@ test('renderReport omits the evidence line when there is none', () => {
   const meta = createRun({ home: fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ev-')), objective: 'x', deadline: new Date(), workers: 1 });
   assert.doesNotMatch(renderReport({ meta, tasks: [], commits: [] }), /Web evidence/);
   assert.match(renderReport({ meta, tasks: [], commits: [], evidence: 'Web evidence so far: 1 search query' }), /- Web evidence so far: 1 search query/);
+});
+
+test('worker prompt carries the web extension guidance (pi drops tool guidelines under a custom system prompt)', () => {
+  assert.match(WORKER_SYSTEM, /links: true and find/);
+  assert.match(WORKER_SYSTEM, /never web_fetch search-engine result pages/);
+  assert.match(WORKER_SYSTEM, /rate-limited or a query was not sent, do not repeat it/);
 });
