@@ -159,10 +159,12 @@ export function renderMorning(input: MorningInput): string {
     if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}`);
   }
 
-  // 5. Follow-ups not turned into tasks
+  // 5. Follow-ups workers reported. The planner may already have turned some into later tasks and the report
+  // cannot tell which, so this is labelled as reported, not as open.
   const followups = [...new Set(tasks.flatMap((t) => t.result?.followups ?? []).map((f) => f.trim()).filter(Boolean))];
   if (followups.length) {
-    h('Open follow-ups');
+    h('Follow-ups reported by workers');
+    out.push('_The planner may already have handled some of these in later tasks; check the task commits above._\n');
     for (const f of followups.slice(0, 20)) out.push(`- ${f}`);
   }
 

@@ -167,7 +167,7 @@ test('renderMorning: section order, flagged assumptions first and de-duplicated,
   const { meta, tasks } = sampleRun();
   const md = renderMorning({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
 
-  const order = ['# Morning report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Open follow-ups', 'Stats'];
+  const order = ['# Morning report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
   let at = -1;
   for (const s of order) {
     const i = md.indexOf(s);
