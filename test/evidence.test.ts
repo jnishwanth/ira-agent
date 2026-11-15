@@ -104,8 +104,17 @@ test('renderReport omits the evidence line when there is none', () => {
   assert.match(renderReport({ meta, tasks: [], commits: [], evidence: 'Web evidence so far: 1 search query' }), /- Web evidence so far: 1 search query/);
 });
 
-test('worker prompt carries the web extension guidance (pi drops tool guidelines under a custom system prompt)', () => {
-  assert.match(WORKER_SYSTEM, /links: true and find/);
-  assert.match(WORKER_SYSTEM, /never web_fetch search-engine result pages/);
-  assert.match(WORKER_SYSTEM, /rate-limited or a query was not sent, do not repeat it/);
+test('tool guidance comes from the tools: the enabled tools\' own guidelines are appended, once, in tool order', async () => {
+  const { withToolNotes } = await import('../src/agent/session.js');
+  const defs = [
+    { name: 'web_fetch', promptGuidelines: ['Scan before reading.', 'Shared rule.'] },
+    { name: 'web_search', promptGuidelines: ['Shared rule.', ' Judge recency by the header. '] },
+    { name: 'web_research', promptGuidelines: ['Use web_research for deep questions.'] },
+    { name: 'finish_task' },
+  ];
+  const out = withToolNotes('ROLE PROMPT', ['web_search', 'web_fetch', 'finish_task'], defs);
+  assert.equal(out, 'ROLE PROMPT\n\nTool notes (from the tools themselves)\n- Shared rule.\n- Judge recency by the header.\n- Scan before reading.');
+  assert.doesNotMatch(out, /web_research/, 'guidance of tools the session does not enable stays out');
+  assert.equal(withToolNotes('ROLE PROMPT', ['finish_task'], defs), 'ROLE PROMPT', 'no guidelines, no section');
+  assert.doesNotMatch(WORKER_SYSTEM, /links: true|search-engine result pages/, 'IRA\'s prompt does not restate tool usage');
 });

@@ -1,6 +1,13 @@
 import path from 'node:path';
 import {
   createAgentSession,
+  createBashToolDefinition,
+  createEditToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
+  createReadToolDefinition,
+  createWriteToolDefinition,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
@@ -46,6 +53,40 @@ export interface SessionSpec {
   name: string;
 }
 
+type Guided = { name: string; promptGuidelines?: string[] };
+
+const BUILTIN_TOOLS: Record<string, (cwd: string) => Guided> = {
+  read: createReadToolDefinition,
+  bash: createBashToolDefinition,
+  edit: createEditToolDefinition,
+  write: createWriteToolDefinition,
+  grep: createGrepToolDefinition,
+  find: createFindToolDefinition,
+  ls: createLsToolDefinition,
+};
+
+/**
+ * pi builds a "rules" section from every enabled tool's promptGuidelines, but leaves it out when a custom system
+ * prompt is set, and IRA sets one for every role. So the tools' own guidance (pi's built-ins, the web extension)
+ * is appended here, for the tools this session enables only. The tools stay the single source of that guidance;
+ * IRA's role prompts carry only IRA policy. Deterministic for a role, so Splash's prefix cache is unaffected.
+ */
+export function withToolNotes(base: string, enabled: string[], defs: Guided[]): string {
+  const byName = new Map(defs.map((d) => [d.name, d]));
+  const seen = new Set<string>();
+  const rules: string[] = [];
+  for (const name of enabled) {
+    for (const g of byName.get(name)?.promptGuidelines ?? []) {
+      const rule = g.trim();
+      if (rule && !seen.has(rule)) {
+        seen.add(rule);
+        rules.push(`- ${rule}`);
+      }
+    }
+  }
+  return rules.length ? `${base}\n\nTool notes (from the tools themselves)\n${rules.join('\n')}` : base;
+}
+
 export async function createRoleSession(env: AgentEnv, spec: SessionSpec): Promise<AgentSession> {
   const { cfg } = env;
   const think = cfg.thinking[spec.role];
@@ -57,7 +98,8 @@ export async function createRoleSession(env: AgentEnv, spec: SessionSpec): Promi
     thinkingBudgets: { minimal: think.budget, low: think.budget, medium: think.budget, high: think.budget },
   });
 
-  const loader = new DefaultResourceLoader({
+  const enabled = [...spec.tools, ...spec.customTools.map((t) => t.name)];
+  const loader: DefaultResourceLoader = new DefaultResourceLoader({
     cwd: spec.cwd,
     agentDir: env.paths.agentDir,
     settingsManager,
@@ -69,6 +111,13 @@ export async function createRoleSession(env: AgentEnv, spec: SessionSpec): Promi
     noThemes: true,
     noContextFiles: true, // project instructions are injected explicitly into the run context
     systemPrompt: spec.systemPrompt,
+    // Runs inside reload(), after the extensions are loaded, so their tools' guidelines are available here.
+    systemPromptOverride: (base) =>
+      withToolNotes(base ?? spec.systemPrompt, enabled, [
+        ...Object.entries(BUILTIN_TOOLS).filter(([n]) => enabled.includes(n)).map(([, make]) => make(spec.cwd)),
+        ...loader.getExtensions().extensions.flatMap((e) => [...e.tools.values()].map((r) => r.definition)),
+        ...spec.customTools,
+      ]),
   });
   await loader.reload();
 
