@@ -5,7 +5,7 @@ import { Command } from 'commander';
 import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
-import { renderReport } from './journal.js';
+import { missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
@@ -223,7 +223,7 @@ export async function runCli(argv: string[]): Promise<void> {
     if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
     // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined }));
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
   program.command('morning [run]', { hidden: true }).action(printReport); // old name, kept so habits keep working

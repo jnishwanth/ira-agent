@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, validateConfig, writeRunAgentDir } from '../src/config.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths } from '../src/run.js';
-import { Journal, journalEntryForTask, renderReport } from '../src/journal.js';
+import { Journal, journalEntryForTask, missingDeliverables, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
 
 let tmp: string;
@@ -217,4 +217,25 @@ test('renderReport: a stopped run says what got done, and does not claim "0 met"
   assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
   const open = renderReport({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
   assert.match(open, /1 unfinished/);
+});
+
+test('renderReport marks declared deliverable files that were never written', () => {
+  const { meta, tasks } = sampleRun();
+  const m = { ...meta, deliverables: ['REVIEW.md — final review', 'notes/knx.md', 'a summary in chat'] };
+  const md = renderReport({ meta: m, tasks, commits: [], missingDeliverables: ['REVIEW.md'] });
+  assert.match(md, /- ❌ `REVIEW\.md — final review` \(not written\)/);
+  assert.match(md, /- ✅ `notes\/knx\.md`/);
+  assert.match(md, /- `a summary in chat`/, 'free-text deliverables are not judged');
+  assert.match(renderReport({ meta: m, tasks, commits: [] }), /- `REVIEW\.md — final review`\n/, 'no marks without the check');
+});
+
+test('missingDeliverables checks only path-like deliverables against the workspace', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-deliv-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'notes'));
+    fs.writeFileSync(path.join(ws, 'notes', 'knx.md'), 'x');
+    assert.deepEqual(missingDeliverables(['notes/knx.md', 'REVIEW.md — review', 'free text'], ws), ['REVIEW.md']);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
 });

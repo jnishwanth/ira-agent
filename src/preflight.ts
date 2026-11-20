@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
-import type { Board } from './board.js';
+import { Board } from './board.js';
 import { atomicWriteString } from './fsutil.js';
 import type { RunStore } from './run.js';
 import { runAgent, type AgentLike } from './agent/run-agent.js';
@@ -107,6 +107,10 @@ export function parsePlanJson(raw: string): { plan?: ProposedPlan; error?: strin
   for (const [i, t] of j.tasks.entries()) {
     if (!t || typeof t.title !== 'string' || typeof t.instructions !== 'string' || typeof t.doneWhen !== 'string') return { error: `tasks[${i}] needs string title, instructions and doneWhen` };
   }
+  // The same check propose_plan runs: otherwise a task the board refuses (and everything "after" it) is dropped
+  // only after the user approved the plan.
+  const { errors } = addTaskBatch(new Board(), j.tasks);
+  if (errors.length) return { error: errors.join('; ') };
   return { plan: j as ProposedPlan };
 }
 

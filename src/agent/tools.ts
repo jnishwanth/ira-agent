@@ -101,6 +101,18 @@ export interface BatchTask {
   after?: number[];
 }
 
+export const TOUCHES_DESCRIPTION = 'Path prefixes this task may modify. Required for every work task. Overlapping tasks never run concurrently; ["."] means it may change anything, so it runs alone.';
+
+/**
+ * A file-changing task without touches runs alone. In a live run the planner left them off three research tasks (each
+ * title named its notes file) and they waited 1.5h, so planner-facing tools (add_tasks, update_task, propose_plan and
+ * hand-edited plans) make the planner say it explicitly. Red-team fix tasks are added by IRA itself and may omit them.
+ */
+export function touchesError(kind: string | undefined, touches: string[] | undefined): string | undefined {
+  if ((kind ?? 'work') === 'review' || (touches ?? []).some((p) => String(p).trim())) return undefined;
+  return 'a work task must name the files or directories it writes in "touches" (e.g. ["notes/topic.md"]). Use ["."] only if it may change anything: it then runs alone, with no other file-changing task beside it.';
+}
+
 /** Add tasks one by one so later ones can depend (via `after`) on ones created in the same call. */
 export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array<{ id: string } | undefined>; errors: string[] } {
   const created: Array<{ id: string } | undefined> = [];
@@ -114,6 +126,11 @@ export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array
         errors.push(`tasks[${i}] "${t.title}": "after" index ${idx} does not refer to an earlier, successfully created task`);
         bad = true;
       } else fromAfter.push(dep.id);
+    }
+    const missing = touchesError(t.kind, t.touches);
+    if (missing) {
+      errors.push(`tasks[${i}] "${t.title}": ${missing}`);
+      bad = true;
     }
     if (bad) {
       created.push(undefined);
@@ -169,7 +186,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
           doneWhen: Type.String({ description: 'Concrete, observable acceptance criterion.' }),
           kind: Type.Optional(StringEnum(['work', 'review'] as const, { description: 'work (default) changes files; review only inspects and reports.' })),
           check: Type.Optional(Type.String({ description: 'Shell command that must exit 0 for this task.' })),
-          touches: Type.Optional(Type.Array(Type.String(), { description: 'Path prefixes this task may modify (required for any task that changes files). Overlapping tasks never run concurrently; a task with none is assumed to touch everything and runs alone.' })),
+          touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
           deps: Type.Optional(Type.Array(Type.String(), { description: 'Ids of EXISTING tasks that must finish first.' })),
           after: Type.Optional(Type.Array(Type.Integer(), { description: '0-based indexes of EARLIER tasks in this same call that must finish first.' })),
         }),
@@ -196,11 +213,14 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       instructions: Type.Optional(Type.String()),
       doneWhen: Type.Optional(Type.String()),
       check: Type.Optional(Type.String()),
-      touches: Type.Optional(Type.Array(Type.String())),
+      touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
       deps: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_id, p) {
       const { id, ...patch } = p;
+      const cur = board.get(id);
+      const missing = cur && patch.touches ? touchesError(cur.kind, patch.touches) : undefined;
+      if (missing) return text(`ERROR ${id}: ${missing}`);
       try {
         board.update(id, patch);
         ctx.persist();
@@ -423,7 +443,7 @@ A: ${answers[i]?.trim() || (q.default ? `(no preference) use the default: ${q.de
           doneWhen: Type.String(),
           kind: Type.Optional(StringEnum(['work', 'review'] as const)),
           check: Type.Optional(Type.String()),
-          touches: Type.Optional(Type.Array(Type.String())),
+          touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
           deps: Type.Optional(Type.Array(Type.String())),
           after: Type.Optional(Type.Array(Type.Integer())),
         }),

@@ -850,3 +850,72 @@ test('late in the run a verifier rejection keeps the work as partial instead of 
     h.cleanup();
   }
 });
+
+test('a planner that rightly takes no action while work is running is NOT a stall', async () => {
+  // The live run was stopped as "stalled" with one task running and nine queued.
+  const h = await makeHarness({
+    workers: 3,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('quick', { touches: ['a'] }), task('medium', { touches: ['b'] }), task('slow', { touches: ['c'] })]);
+        return;
+      }
+      if (board.byStatus('pending').length + board.running().length === 0) return { declare: 'all three done' };
+      // otherwise: nothing to add, the board is fine
+    },
+    worker: async (t, cwd) => {
+      await sleep(t.title === 'quick' ? 20 : t.title === 'medium' ? 150 : 600);
+      write(cwd, `${t.title}.txt`, 'x');
+      return done(t.title, { followups: t.title === 'slow' ? [] : [`polish ${t.title}`] });
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const empty = h.events().filter((e) => e.type === 'planner_end' && e.actions === 0).length;
+    assert.ok(empty >= 2, `the planner took no action at least twice while "slow" ran (got ${empty})`);
+    assert.deepEqual(outcomes(h).sort(), ['t1:done', 't2:done', 't3:done']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('replay: a run-alone research task is not starved by follow-ups, so the deliverable that depends on it gets written', async () => {
+  const h = await makeHarness({
+    workers: 3,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod, deliverables: ['REVIEW.md — the review'] });
+        board.add([
+          task('extract', { touches: ['PLAN_SUMMARY.md'] }),
+          task('quick', { touches: ['q.txt'] }),
+          task('research'), // no touches: runs alone (the planner left them off in the live run)
+          task('synth', { deps: ['t3'], touches: ['REVIEW.md'] }),
+        ]);
+        return;
+      }
+      if (n === 2) {
+        board.add([task('follow-up', { touches: ['notes/f.md'] })]); // small, touched, added while "research" waits
+        return;
+      }
+      if (board.byStatus('pending').length + board.running().length === 0) return { declare: 'REVIEW.md written' };
+    },
+    worker: async (t, cwd) => {
+      const ms: Record<string, number> = { extract: 200, quick: 10, research: 50, synth: 10, 'follow-up': 10 };
+      await sleep(ms[t.title] ?? 10);
+      const file: Record<string, string> = { extract: 'PLAN_SUMMARY.md', quick: 'q.txt', research: 'notes/r.md', synth: 'REVIEW.md', 'follow-up': 'notes/f.md' };
+      write(cwd, file[t.title], t.title);
+      return done(t.title, { followups: t.title === 'quick' ? ['look closer'] : [] });
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const starts = h.events().filter((e) => e.type === 'task_start').map((e) => e.title);
+    assert.ok(starts.indexOf('research') < starts.indexOf('follow-up'), `research must start before the younger follow-up: ${starts.join(', ')}`);
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REVIEW.md')));
+    assert.doesNotMatch(h.store.meta.stopReason ?? '', /stalled/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /- ✅ `REVIEW\.md — the review`/);
+  } finally {
+    h.cleanup();
+  }
+});

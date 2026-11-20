@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Board } from '../src/board.js';
 import { gateTask, runCheck, underTouches, type CheckResult } from '../src/verify.js';
 import { makeFinishTool, normalizeList, type FinishSink } from '../src/agent/tools.js';
@@ -120,4 +122,37 @@ test('wrapUpTexts names the right result tool for each role', async () => {
   assert.match(wrapUpTexts('verdict').steer, /call verdict now/);
   assert.equal(wrapUpTexts('finish_task').nudge, NUDGE_TEXT);
   assert.equal(wrapUpTexts('finish_task').finalize, FINALIZE_TEXT);
+});
+
+test('underTouches: "" and "." (whole tree) cover every file, so ["."] tasks get no false scope warnings', () => {
+  assert.equal(underTouches('src/a.ts', ['']), true);
+  assert.equal(underTouches('src/a.ts', ['.']), true);
+  const b = new Board();
+  b.add([{ title: 'all', instructions: 'i', doneWhen: 'd', touches: ['.'] }]);
+  assert.equal(underTouches('deep/x/y.md', b.get('t1')!.touches), true);
+});
+
+test('touchesError + update_task: a work task cannot be edited into having no touches', async () => {
+  const { touchesError, makePlannerTools } = await import('../src/agent/tools.js');
+  const { createRun, RunStore } = await import('../src/run.js');
+  assert.equal(touchesError('review', []), undefined);
+  assert.equal(touchesError('work', ['.']), undefined);
+  assert.match(touchesError(undefined, ['  '])!, /must name the files/);
+  const tmp = fs.mkdtempSync(path.join((await import('node:os')).tmpdir(), 'ira-tools-'));
+  try {
+    const store = RunStore.open(createRun({ home: tmp, objective: 'x', deadline: new Date(Date.now() + 3600_000), workers: 1 }).runDir);
+    const board = new Board();
+    board.add([{ title: 'w', instructions: 'i', doneWhen: 'd', touches: ['a'] }, { title: 'r', instructions: 'i', doneWhen: 'd', kind: 'review' }]);
+    const tools = makePlannerTools({ board, store, persist: () => {}, declared: {}, actions: { count: 0 } });
+    const update = tools.find((t) => t.name === 'update_task')! as any;
+    const r1 = await update.execute('1', { id: 't1', touches: [] });
+    assert.match(r1.content[0].text, /ERROR t1: a work task must name the files/);
+    assert.deepEqual(board.get('t1')!.touches, ['a'], 'unchanged');
+    await update.execute('2', { id: 't1', touches: ['b', ' '] });
+    assert.deepEqual(board.get('t1')!.touches, ['b'], 'blank entries are dropped, not turned into the whole tree');
+    await update.execute('3', { id: 't2', touches: [] });
+    assert.deepEqual(board.get('t2')!.touches, [], 'review tasks may have none');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

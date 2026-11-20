@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Board, touchesOverlap, type NewTask } from '../src/board.js';
+import { Board, isExclusive, isInert, touchesOverlap, type NewTask } from '../src/board.js';
 import { formatDuration, nextClockTime, parseDuration, slugify } from '../src/fsutil.js';
 import { renderBoard } from '../src/agent/prompts.js';
 
@@ -55,18 +55,18 @@ test('runnable: overlapping touches never run together; review tasks with no tou
 test('runnable: a work task that declares no touches is unknown territory and runs alone', () => {
   const b = new Board();
   b.add([nt('known', { touches: ['notes/a.md'] }), nt('mystery'), nt('other', { touches: ['notes/b.md'] }), nt('look', { kind: 'review' })]);
-  // t1 starts alone with t3 and t4; the mystery task would conflict with t1 so it is skipped in the batch
-  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't3', 't4']);
+  // t1 starts; the mystery task conflicts with it, and the younger t3 waits behind the mystery task (no starvation)
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t1', 't4']);
   b.start('t1');
-  b.start('t3');
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4'], 'mystery waits while anything that changes files runs');
   b.complete('t1', RESULT);
-  b.complete('t3', RESULT);
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t2', 't4']);
   b.start('t2');
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4'], 'and while it runs it blocks every other file-changing task');
   b.add([nt('late', { touches: ['z'] })]);
   assert.deepEqual(b.runnable(10).map((t) => t.id), ['t4']);
+  b.complete('t2', RESULT);
+  assert.deepEqual(b.runnable(10).map((t) => t.id), ['t3', 't4', 't5'], 'disjoint touched tasks run together again');
 });
 
 test('fail: requeues with feedback until maxAttempts, then fails permanently', () => {
@@ -190,12 +190,45 @@ test('add: a task with the same title as a pending/running/done task is rejected
 
 test('renderBoard shows touches of pending and running tasks so the planner can avoid overlap', () => {
   const b = new Board();
-  b.add([nt('edit report', { touches: ['REPORT.md'] }), nt('later', { deps: ['t1'], touches: ['docs', 'README.md'] }), nt('free')]);
+  b.add([nt('edit report', { touches: ['REPORT.md'] }), nt('later', { deps: ['t1'], touches: ['docs', 'README.md'] }), nt('free'), nt('look', { kind: 'review' }), nt('all', { touches: ['.'] })]);
   b.start('t1');
   const text = renderBoard(b);
   assert.match(text, /t1 \[running\] edit report \[touches: REPORT\.md\]/);
   assert.match(text, /t2 \[pending\] later \(after t1\) \[touches: docs, README\.md\]/);
-  assert.match(text, /t3 \[pending\] free$/m);
+  assert.match(text, /t3 \[pending\] free \[touches: everything — runs alone\]$/m, 'a serialized task says so, or the planner assumes it runs in parallel');
+  assert.match(text, /t4 \[pending\] look$/m, 'an inspect-only review task is not serialized');
+  assert.match(text, /t5 \[pending\] all \[touches: everything — runs alone\]$/m);
+});
+
+test('touches "." means the whole tree; isExclusive / isInert; ready() ignores conflicts', () => {
+  assert.equal(touchesOverlap(['.'], ['src/a.ts']), true);
+  assert.equal(touchesOverlap(['./'], ['docs']), true);
+  assert.equal(isExclusive({ kind: 'work', touches: [] }), true);
+  assert.equal(isExclusive({ kind: 'work', touches: ['.'] }), true);
+  assert.equal(isExclusive({ kind: 'work', touches: ['notes/a.md'] }), false);
+  assert.equal(isExclusive({ kind: 'review', touches: [] }), false);
+  assert.equal(isInert({ kind: 'review', touches: [] }), true);
+  const b = new Board();
+  b.add([nt('a', { touches: ['x'] }), nt('b', { touches: ['x'] }), nt('c', { deps: ['t1'], touches: ['y'] })]);
+  b.start('t1');
+  assert.deepEqual(b.ready().map((t) => t.id), ['t2'], 'held back by a conflict still counts as queued; unmet deps do not');
+  assert.deepEqual(b.runnable(5).map((t) => t.id), []);
+});
+
+test('runnable: an exclusive task is not starved by younger tasks that keep filling the free slots', () => {
+  // The live run: t1 (touched) runs, t2 must run alone, the planner keeps adding small touched follow-ups.
+  const b = new Board();
+  b.add([nt('extract', { touches: ['PLAN_SUMMARY.md'] }), nt('baseline research'), nt('look', { kind: 'review' })]);
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t1', 't3'], 'inert review tasks are never held back');
+  b.start('t1');
+  b.add([nt('follow-up 1', { touches: ['notes/safety.md'] })]);
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t3'], 'a younger file-changing task must not jump ahead of the waiting exclusive t2');
+  b.complete('t1', RESULT);
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t2', 't3'], 't2 starts as soon as the running work drains');
+  b.start('t2');
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t3'], 'while it runs it still runs alone');
+  b.complete('t2', RESULT);
+  assert.deepEqual(b.runnable(2).map((t) => t.id), ['t3', 't4']);
 });
 
 test('deliverablePath: the leading relative path of a deliverable line, or nothing', async () => {
@@ -219,4 +252,38 @@ test('mayTouch + runnable filter', async () => {
   const b = new Board();
   b.add([nt('a', { touches: ['a'] }), nt('b', { touches: ['b'] })]);
   assert.deepEqual(b.runnable(5, (t) => t.title === 'b').map((t) => t.id), ['t2']);
+});
+
+test('addTaskBatch (add_tasks, propose_plan) refuses a work task without touches; ["."] and review tasks are fine', async () => {
+  const { addTaskBatch } = await import('../src/agent/tools.js');
+  const b = new Board();
+  const r = addTaskBatch(b, [
+    { title: 'research knx', instructions: 'i', doneWhen: 'd' },
+    { title: 'refactor all', instructions: 'i', doneWhen: 'd', touches: ['.'] },
+    { title: 'inspect', instructions: 'i', doneWhen: 'd', kind: 'review' },
+    { title: 'blank', instructions: 'i', doneWhen: 'd', touches: ['  '] },
+    { title: 'after the refused one', instructions: 'i', doneWhen: 'd', touches: ['x'], after: [0] },
+  ]);
+  assert.deepEqual(r.created.map((c) => c?.id), [undefined, 't1', 't2', undefined, undefined]);
+  assert.equal(r.errors.length, 3);
+  assert.match(r.errors[0], /research knx.*must name the files.*\["\."\]/);
+  assert.deepEqual(b.get('t1')!.touches, [''], '"." is stored as the whole tree');
+  assert.equal(isExclusive(b.get('t1')!), true);
+});
+
+test('a blank touches entry is dropped: it must not turn a one-file task into a whole-tree task', () => {
+  const b = new Board();
+  b.add([nt('one file', { touches: ['notes/knx.md', '', '  '] })]);
+  assert.deepEqual(b.get('t1')!.touches, ['notes/knx.md']);
+  assert.equal(isExclusive(b.get('t1')!), false);
+});
+
+test('worker prompt names whole-tree touches instead of printing a blank list', async () => {
+  const { buildWorkerPrompt } = await import('../src/agent/prompts.js');
+  const b = new Board();
+  b.add([nt('all', { touches: ['.'] }), nt('one', { touches: ['a.md'] })]);
+  const ctx = { meta: { objective: 'o', dod: [], deliverables: [] } };
+  const budget = { outputTokens: 1000, toolCalls: 5 };
+  assert.match(buildWorkerPrompt(ctx, b.get('t1')!, budget), /Expected to touch: anything \(this task runs alone\)/);
+  assert.match(buildWorkerPrompt(ctx, b.get('t2')!, budget), /Expected to touch: a\.md/);
 });

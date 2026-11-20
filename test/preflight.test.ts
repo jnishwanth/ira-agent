@@ -19,7 +19,7 @@ const PLAN: ProposedPlan = {
   assumptions: ['Python 3 stdlib only'],
   tasks: [
     { title: 'Implement', instructions: 'write wordfreq.py', doneWhen: 'it runs', touches: ['wordfreq.py'] },
-    { title: 'Tests', instructions: 'write tests', doneWhen: 'they pass', after: [0] },
+    { title: 'Tests', instructions: 'write tests', doneWhen: 'they pass', after: [0], touches: ['test_wordfreq.py'] },
   ],
 };
 
@@ -188,6 +188,8 @@ test('parsePlanJson validates hand-edited plans', () => {
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, definitionOfDone: [] })).error!, /definitionOfDone/);
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, tasks: [] })).error!, /tasks/);
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, tasks: [{ title: 'x' }] })).error!, /tasks\[0\]/);
+  const untouched = { ...PLAN, tasks: [PLAN.tasks[0], { title: 'Docs', instructions: 'write docs', doneWhen: 'written' }] };
+  assert.match(parsePlanJson(JSON.stringify(untouched)).error!, /tasks\[1\] "Docs": a work task must name the files/, 'refused before approval, not dropped after it');
 });
 
 test('terminalIO: questions use defaults on empty input; review loop handles revise, junk input, and approve', async () => {

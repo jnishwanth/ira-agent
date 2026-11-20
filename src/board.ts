@@ -53,7 +53,14 @@ export interface AddResult {
   errors: string[];
 }
 
-const norm = (p: string) => p.replace(/^\.\//, '').replace(/\/+$/, '');
+/** `./docs/` -> `docs`; `.` and `./` -> `` (the whole tree, which overlaps everything). */
+const norm = (p: string) => {
+  const n = p.trim().replace(/^\.\//, '').replace(/\/+$/, '');
+  return n === '.' ? '' : n;
+};
+
+/** Blank entries are dropped first: a stray "" next to real paths must not turn into "the whole tree". */
+const normTouches = (touches: string[] | undefined) => (touches ?? []).filter((p) => String(p).trim()).map(norm);
 
 /** Two path prefixes conflict if they are equal or one contains the other. */
 export function touchesOverlap(a: string[], b: string[]): boolean {
@@ -83,10 +90,19 @@ export function deliverablePath(text: string): string | undefined {
   return p && p !== '.' ? p : undefined;
 }
 
+/** A review task with no touches only inspects: it changes nothing and conflicts with nothing. */
+export function isInert(t: Pick<Task, 'kind' | 'touches'>): boolean {
+  return t.kind === 'review' && t.touches.length === 0;
+}
+
+/** A task that may change anything (no touches on a file-changing task, or the whole tree): it runs alone. */
+export function isExclusive(t: Pick<Task, 'kind' | 'touches'>): boolean {
+  return (t.touches.length === 0 && t.kind !== 'review') || t.touches.some((p) => norm(p) === '');
+}
+
 /** Whether two tasks may not run at the same time (see `Board.runnable`). */
 export function tasksConflict(a: Pick<Task, 'kind' | 'touches'>, b: Pick<Task, 'kind' | 'touches'>): boolean {
-  const inert = (t: Pick<Task, 'kind' | 'touches'>) => t.kind === 'review' && t.touches.length === 0; // inspects, changes nothing
-  if (inert(a) || inert(b)) return false;
+  if (isInert(a) || isInert(b)) return false;
   if (a.touches.length === 0 || b.touches.length === 0) return true; // may change anything
   return touchesOverlap(a.touches, b.touches);
 }
@@ -145,7 +161,17 @@ export class Board {
     return this.byStatus('pending').filter((t) => t.deps.some((d) => ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled')));
   }
   isIdle(): boolean {
-    return this.byStatus('running').length === 0 && this.runnable(1).length === 0;
+    return this.byStatus('running').length === 0 && !this.canStartAny();
+  }
+
+  /** Could any task start right now? */
+  canStartAny(): boolean {
+    return this.runnable(1).length > 0;
+  }
+
+  /** Pending tasks whose deps are all done: queued work, whether or not a conflict holds it back right now. */
+  ready(): Task[] {
+    return this.byStatus('pending').filter((t) => t.deps.every((d) => this.tasks.get(d)?.status === 'done'));
   }
 
   /**
@@ -155,16 +181,25 @@ export class Board {
    * Compatible = their `touches` are disjoint. A task that changes files (anything but `review`) and declares no
    * touches is unknown territory, so it runs alone: a merge conflict costs a whole re-run, while serializing costs
    * little because the model server decodes one request at a time anyway.
+   *
+   * Running alone must not mean waiting forever. Picking greedily, younger tasks with touches kept filling every
+   * freed slot, so an exclusive task only started once the whole board drained: in a live run, three research
+   * tasks waited 1.5h behind follow-ups and the deliverable that depended on them was never written.
    */
   runnable(max: number, only?: (t: Task) => boolean): Task[] {
     const picked: Task[] = [];
     const busy: Task[] = this.running();
+    const solo: Task[] = [];
     for (const t of this.tasks.values()) {
       if (picked.length >= max) break;
       if (t.status !== 'pending') continue;
       if (only && !only(t)) continue;
       if (!t.deps.every((d) => this.tasks.get(d)?.status === 'done')) continue;
-      if (busy.some((b) => tasksConflict(t, b))) continue;
+      if (solo.length > 0 && !isInert(t)) continue;
+      if (busy.some((b) => tasksConflict(t, b))) {
+        if (isExclusive(t)) solo.push(t);
+        continue;
+      }
       picked.push(t);
       busy.push(t);
     }
@@ -202,7 +237,7 @@ export class Board {
         instructions: n.instructions.trim(),
         doneWhen: n.doneWhen.trim(),
         check: n.check?.trim() || undefined,
-        touches: (n.touches ?? []).map(norm),
+        touches: normTouches(n.touches),
         deps,
         status: 'pending',
         attempts: 0,
@@ -277,7 +312,7 @@ export class Board {
       const unknown = patch.deps.filter((d) => !this.tasks.has(d) || d === id);
       if (unknown.length) throw new Error(`invalid dependency id(s) ${unknown.join(', ')}`);
     }
-    Object.assign(t, patch, patch.touches ? { touches: patch.touches.map(norm) } : {});
+    Object.assign(t, patch, patch.touches ? { touches: normTouches(patch.touches) } : {});
     return t;
   }
 

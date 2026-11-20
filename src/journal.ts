@@ -1,5 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { appendLine, formatDuration } from './fsutil.js';
-import type { Task } from './board.js';
+import { deliverablePath, type Task } from './board.js';
 import type { RunMeta, RunPaths } from './run.js';
 
 /** Append-only logs: events.jsonl (machine), journal.md (human timeline), assumptions.md (flagged guesses). */
@@ -41,7 +43,19 @@ export interface ReportInput {
   commits: string[];
   /** One-line web evidence summary (searches / pages actually read). */
   evidence?: string;
+  /** Declared deliverable files that do not exist in the workspace. When given, deliverables are marked ✅/❌. */
+  missingDeliverables?: string[];
   now?: Date;
+}
+
+/** Declared deliverables that name a file (see `deliverablePath`) which does not exist under `wsDir`. */
+export function missingDeliverables(deliverables: string[], wsDir: string): string[] {
+  const out: string[] = [];
+  for (const d of deliverables) {
+    const p = deliverablePath(d);
+    if (p && !fs.existsSync(path.join(wsDir, p))) out.push(p);
+  }
+  return out;
 }
 
 const ICON = { pass: '✅', fail: '❌', unknown: '❔' } as const;
@@ -117,7 +131,14 @@ export function renderReport(input: ReportInput): string {
 
   // 3. Deliverables and how to review
   h('What was produced');
-  if (meta.deliverables.length) for (const d of meta.deliverables) out.push(`- \`${d}\``);
+  // Declared is not produced: a stopped run listed its missing REVIEW.md here as if it existed.
+  const missing = input.missingDeliverables;
+  const mark = (d: string) => {
+    const p = deliverablePath(d);
+    if (!missing || !p) return '';
+    return missing.includes(p) ? '❌ ' : '✅ ';
+  };
+  if (meta.deliverables.length) for (const d of meta.deliverables) out.push(`- ${mark(d)}\`${d}\`${mark(d) === '❌ ' ? ' (not written)' : ''}`);
   else out.push('_No deliverables declared._');
   out.push('');
   out.push(`${commits.length} commit${commits.length === 1 ? '' : 's'} on \`${meta.branch}\`:`);

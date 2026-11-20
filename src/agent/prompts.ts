@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Board, Task } from '../board.js';
+import { isExclusive, type Board, type Task } from '../board.js';
 import type { DodItem, RunMeta } from '../run.js';
 
 // Layout is chosen for Splash's prefix cache: [static system prompt] [per-run context] [per-task section].
@@ -23,7 +23,7 @@ const PLANNING_RULES = `How to plan
 - First call set_plan if no plan exists. Then break the remaining work into SMALL tasks (each completable in roughly 10-15 minutes by one worker) using add_tasks.
 - Workers run in ISOLATED checkouts and see only work that has already been merged. A task that uses, tests, documents, builds on or modifies another task's output MUST list that task in deps (or "after"); otherwise it will not find the files and will invent its own copy, causing merge conflicts. Only genuinely independent tasks (disjoint files, no shared interfaces) should run in parallel.
 - The run-level check command only guards against regressions while it passes on the current branch. If it is failing now (or does not exist yet) and a task must make it pass, give that task its own "check"; otherwise the task is not held to it. Final verification re-runs the run-level check on the finished branch.
-- Every task needs a self-contained "instructions" (workers see nothing else but the run context), and a concrete, observable "doneWhen". Every task that can change files MUST name them in "touches" (a review or QA task that may fix what it finds touches whatever it might fix, e.g. REPORT.md). Tasks with overlapping touches never run concurrently, so give independent work disjoint touches; a task with no touches is treated as touching everything and runs alone. Before adding a task, check the Board: if a pending or running task already touches the same file, make the new one depend on it. Use "deps" only for real ordering.
+- Every task needs a self-contained "instructions" (workers see nothing else but the run context), and a concrete, observable "doneWhen". Every task that can change files MUST name them in "touches" (a review or QA task that may fix what it finds touches whatever it might fix, e.g. REPORT.md). Tasks with overlapping touches never run concurrently, so give independent work disjoint touches. A work task without touches is refused; use ["."] only for a task that may change anything: it runs alone, and younger file-changing tasks wait until it has started. Before adding a task, check the Board: if a pending or running task already touches the same file, make the new one depend on it. Use "deps" only for real ordering.
 - Prefer a few well-scoped tasks over many tiny ones. Do not duplicate work already on the board. Add a task for each valuable follow-up a worker reported; skip the rest.
 - Before adding tasks, compare the Board with the Workspace section: work from a failed or cancelled task may already exist on the branch (a merge-conflict failure means other work already covers those files). Inspect files with read/ls instead of assuming, and do not re-create what exists.
 - Research objectives: parallel workers must never edit the same file. Give each research task its own notes file (e.g. notes/<topic>.md) containing findings with source URLs, then add a synthesis task that depends on them and writes the deliverable (e.g. REPORT.md) from those notes, resolving contradictions and keeping every citation.
@@ -120,7 +120,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
     `\nDone when: ${task.doneWhen}`,
   ];
   if (task.check) lines.push(`Check command for this task (must exit 0): \`${task.check}\``);
-  if (task.touches.length) lines.push(`Expected to touch: ${task.touches.join(', ')}`);
+  if (task.touches.length) lines.push(`Expected to touch: ${isExclusive(task) ? 'anything (this task runs alone)' : task.touches.join(', ')}`);
   if (task.feedback.length) {
     lines.push(`\n# This is attempt ${task.attempts} of ${task.maxAttempts}. Earlier attempt(s) were rejected:`);
     for (const f of task.feedback.slice(-3)) lines.push(`- ${f.trim().slice(0, 1500)}`);
@@ -146,7 +146,8 @@ export function renderBoard(board: Board): string {
         return `${base} (${r.status}) — ${clip(r.summary, 240)}${fu}`;
       }
       if (t.status === 'failed') return `${base} — ${clip(t.error ?? 'failed', 200)} (after ${t.attempts} attempts)`;
-      const touches = t.touches.length ? ` [touches: ${t.touches.join(', ')}]` : '';
+      // Shown explicitly: a planner that cannot see a task is serialized assumes it runs in parallel.
+      const touches = isExclusive(t) ? ' [touches: everything — runs alone]' : t.touches.length ? ` [touches: ${t.touches.join(', ')}]` : '';
       if (t.status === 'pending') return `${base}${t.deps.length ? ` (after ${t.deps.join(', ')})` : ''}${touches}${t.feedback.length ? ' — retrying' : ''}`;
       return `${base}${touches}`;
     })

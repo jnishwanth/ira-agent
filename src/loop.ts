@@ -5,10 +5,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { Board, deliverablePath, mayTouch, type Task, type TaskResult } from './board.js';
+import { Board, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { Journal, journalEntryForTask, renderReport } from './journal.js';
+import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -260,12 +260,7 @@ export class Orchestrator {
 
   /** Declared deliverable files that do not exist on the run branch yet. */
   private missingDeliverables(): string[] {
-    const out: string[] = [];
-    for (const d of this.d.store.meta.deliverables) {
-      const p = deliverablePath(d);
-      if (p && !fs.existsSync(path.join(this.d.ws.wsDir, p))) out.push(p);
-    }
-    return out;
+    return missingDeliverables(this.d.store.meta.deliverables, this.d.ws.wsDir);
   }
 
   /**
@@ -479,7 +474,9 @@ export class Orchestrator {
     }
     const blocked = board.blocked();
     if (blocked.length && this.running.size === 0) return `Tasks are blocked by failed dependencies: ${blocked.map((t) => t.id).join(', ')}. Cancel or replace them.${notes}`;
-    if (this.plannerDirty && board.runnable(idle).length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
+    // Queued = ready to start once conflicts clear. A slot idle only because a task runs alone is not a reason to
+    // plan (that run called the planner 8 times with 9 tasks queued, and its follow-ups pushed the deliverable back).
+    if (this.plannerDirty && board.ready().length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
     return undefined;
   }
 
@@ -508,9 +505,12 @@ export class Orchestrator {
         }
         if (run.reason === 'server') this.serverDown = true;
         const liveAfter = board.byStatus('pending').length + this.running.size;
-        // Stalled = the planner did nothing at all (no add/update/cancel/set_plan/declare). Replacing a task is not a stall.
+        // Stalled = the planner did nothing at all (no add/update/cancel/set_plan/declare) AND nothing else can move.
+        // Replacing a task is not a stall, and neither is a planner that rightly leaves a busy board alone: a live run
+        // was stopped as "stalled" with one task running and nine queued.
         const acted = handle.actions() > 0;
-        if (!acted && run.reason !== 'server' && run.reason !== 'stopped') this.emptyPlans++;
+        const canProgress = this.running.size > 0 || board.canStartAny();
+        if (!acted && !canProgress && run.reason !== 'server' && run.reason !== 'stopped') this.emptyPlans++;
         else this.emptyPlans = 0;
         if (this.emptyPlans >= 2) this.stopping ??= 'stalled: the planner twice took no action and did not declare completion';
         this.event('planner_end', { reason: run.reason, actions: handle.actions(), open: liveAfter, tokens: run.usage.output });
@@ -738,7 +738,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables() }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;
