@@ -122,7 +122,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         ag.turn(40);
         if (out !== 'no-report') report = out;
       });
-      return { agent, guard: { finalizing: false }, report: () => report, dispose() {} };
+      return { agent, guard: { finalizing: false }, report: () => report, sessionFile: () => `fake-final-${call}.jsonl`, dispose() {} };
     },
     async redTeam({ cwd, prompt }): Promise<RedTeamHandle> {
       h.redPrompts.push(prompt);
@@ -135,7 +135,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         ag.turn(40);
         if (out !== 'no-report') findings = out;
       });
-      return { agent, guard: { finalizing: false }, findings: () => findings, dispose() {} };
+      return { agent, guard: { finalizing: false }, findings: () => findings, sessionFile: () => `fake-redteam-${call}.jsonl`, dispose() {} };
     },
     async verifier({ task, cwd, prompt }): Promise<VerifierHandle> {
       h.verifierPrompts.push(prompt);
@@ -151,7 +151,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           if (out !== 'no-verdict') verdict = { pass: true, issues: [], concerns: [], evidence: 'ok', ...out };
         }
       });
-      return { agent, guard: { finalizing: false }, verdict: () => verdict, dispose() {} };
+      return { agent, guard: { finalizing: false }, verdict: () => verdict, sessionFile: () => `fake-${task.id}-verify-${call}.jsonl`, dispose() {} };
     },
     async planner({ prompt }): Promise<PlannerHandle> {
       h.plannerPrompts.push(prompt);
@@ -169,7 +169,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         if (r && r.declare) declared = r.declare;
         acted = fingerprint() !== before || !!declared; // mirrors the real tools' action counter
       });
-      return { agent, guard, declared: () => declared, actions: () => (acted ? 1 : 0), dispose() {} };
+      return { agent, guard, declared: () => declared, actions: () => (acted ? 1 : 0), sessionFile: () => `fake-planner-${call}.jsonl`, dispose() {} };
     },
   };
 

@@ -249,3 +249,18 @@ test('Workspace.destroy: a cancelled repo-mode pre-flight leaves no worktree, br
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('preflight: the session is reported through onSession as soon as it exists, so the run records it', async () => {
+  const io = scriptedIO([], [{ action: 'approve', plan: PLAN }]);
+  const model = modelThatCalls(async (call) => void (await call('propose_plan', PLAN)));
+  const files: Array<string | undefined> = [];
+  const res = await runPreflight({
+    objective: 'make wordfreq',
+    cwd: process.cwd(),
+    io,
+    factory: async (input) => ({ ...(await model(input)), sessionFile: () => '/runs/r/.ira/sessions/preflight/s.jsonl' }),
+    onSession: (f) => files.push(f),
+  });
+  assert.equal(res.status, 'approved');
+  assert.deepEqual(files, ['/runs/r/.ira/sessions/preflight/s.jsonl']);
+});

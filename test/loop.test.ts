@@ -919,3 +919,37 @@ test('replay: a run-alone research task is not starved by follow-ups, so the del
     h.cleanup();
   }
 });
+
+test('every session is recorded with its role when it is created (ira stats reads roles from events, not folder names)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod, deliverables: ['out.txt'] });
+        board.add([task('make out')]);
+        return;
+      }
+      return { declare: 'out.txt exists' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready\n');
+      return done('wrote out.txt');
+    },
+    verifier: () => ({ pass: true }),
+    finalVerifier: passAll,
+    redTeam: () => [],
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const sessions = h.events().filter((e) => e.type === 'session');
+    assert.deepEqual([...new Set(sessions.map((e) => e.role))].sort(), ['finalverify', 'planner', 'redteam', 'verifier', 'worker']);
+    assert.ok(sessions.every((e) => typeof e.file === 'string' && e.file.length > 0), 'every event names its session file');
+    const worker = sessions.find((e) => e.role === 'worker');
+    assert.deepEqual([worker.id, worker.attempt], ['t1', 1]);
+    const verifier = sessions.find((e) => e.role === 'verifier');
+    assert.deepEqual([verifier.id, verifier.attempt], ['t1', 1], 'the verifier is tied to the attempt it reviewed');
+    assert.equal(sessions.find((e) => e.role === 'planner').id, undefined);
+  } finally {
+    h.cleanup();
+  }
+});

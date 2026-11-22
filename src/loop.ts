@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Board, mayTouch, type Task, type TaskResult } from './board.js';
-import type { IraConfig } from './config.js';
+import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
@@ -33,24 +33,28 @@ export interface PlannerHandle {
   declared(): string | undefined;
   /** Number of successful planning actions taken (tools that changed the plan or board). */
   actions(): number;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface VerifierHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   verdict(): Verdict | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface FinalVerifierHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   report(): DodReport | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface RedTeamHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   findings(): Finding[] | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface SessionFactory {
@@ -121,6 +125,11 @@ export class Orchestrator {
   }
   private event(type: string, data: Record<string, unknown> = {}) {
     this.d.journal.event(type, data);
+  }
+
+  /** Every session is recorded with its role when it is created, so `ira stats` never has to infer a role from a folder name. */
+  private recordSession(role: Role, handle: { sessionFile?(): string | undefined }, task?: Task) {
+    this.event('session', { role, id: task?.id, attempt: task?.attempts, file: handle.sessionFile?.() });
   }
 
   private get workerBudgets(): RunBudgets {
@@ -376,6 +385,7 @@ export class Orchestrator {
       }
       const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined);
       handle = await factory.finalVerifier({ cwd, prompt });
+      this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
@@ -422,6 +432,7 @@ export class Orchestrator {
       created = true;
       const prompt = buildRedTeamPrompt(this.d.promptCtx(), board);
       handle = await factory.redTeam({ cwd, prompt });
+      this.recordSession('redteam', handle);
       const b = cfg.redTeam.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
@@ -494,6 +505,7 @@ export class Orchestrator {
         const snapshot = await ws.snapshot().catch(() => undefined);
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
         handle = await factory.planner({ prompt, cwd: ws.wsDir });
+        this.recordSession('planner', handle);
         run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
@@ -556,7 +568,7 @@ export class Orchestrator {
     let run: AgentRunResult;
     try {
       handle = await factory.worker({ task, cwd, prompt });
-      this.event('session', { id: task.id, file: handle.sessionFile?.() });
+      this.recordSession('worker', handle, task);
       run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
@@ -670,6 +682,7 @@ export class Orchestrator {
       const diff = await ws.diff(task.id);
       const prompt = buildVerifierPrompt(this.d.promptCtx(), task, res, diff, warnings);
       handle = await this.d.factory.verifier({ task, cwd, prompt });
+      this.recordSession('verifier', handle, task);
       const vb = cfg.verifier.budgets;
       const run = await runAgent(handle.agent, {
         prompt,

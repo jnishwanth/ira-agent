@@ -18,6 +18,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 export interface PreflightSession {
   agent: AgentLike;
   guard: { finalizing: boolean };
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export type PreflightFactory = (input: { cwd: string; tools: ToolDefinition[] }) => Promise<PreflightSession>;
@@ -37,9 +38,12 @@ export async function runPreflight(o: {
   serverUp?: () => Promise<boolean>;
   /** Extra context lines for the model (e.g. "repo mode: working on branch X"). */
   notes?: string[];
+  /** Called once the session exists, so the caller can record it (the daemon's journal does not exist yet). */
+  onSession?: (file: string | undefined) => void;
 }): Promise<PreflightResult> {
   const state: PreflightState = { questionsAsked: 0 };
   const session = await o.factory({ cwd: o.cwd, tools: makePreflightTools(o.io, state) });
+  o.onSession?.(session.sessionFile?.());
   try {
     const prompt = [`# Objective\n${o.objective}`, ...(o.notes ?? []), '\nThe user is present and waiting. Begin.'].join('\n');
     const run = await runAgent(session.agent, {

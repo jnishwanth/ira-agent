@@ -5,7 +5,7 @@ import { Command } from 'commander';
 import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
-import { missingDeliverables, renderReport } from './journal.js';
+import { Journal, missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
@@ -13,6 +13,7 @@ import { createAgentEnv } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
+import { collectRunStats, renderStats } from './stats.js';
 import { isServerUp } from './server.js';
 import { Workspace } from './workspace.js';
 
@@ -40,6 +41,8 @@ export function formatEvent(e: any): string {
     case 'server_up': return `${t} ▶ model server back`;
     case 'warning': return `${t} ⚠ ${e.warning}`;
     case 'run_end': return `${t} ■ run ended: ${e.status}${e.reason ? ` (${e.reason})` : ''}`;
+    // Before every session was recorded, only workers emitted this (with no role).
+    case 'session': return `${t} · session ${e.role ?? 'worker'}${e.id ? ` ${e.id}` : ''}${e.attempt ? ` a${e.attempt}` : ''}`;
     default: return `${t} · ${e.type} ${kv(Object.keys(rest))}`.trim();
   }
 }
@@ -106,6 +109,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
         factory: piPreflightFactory(await createAgentEnv(cfg, store.paths)),
         serverUp: () => isServerUp(model.serverUrl),
         notes: repoPath ? [`The work happens on branch ${ws.branch}, a worktree of ${repoPath}; the user's checkout is never touched.`] : ['This is a fresh, empty git workspace.'],
+        onSession: (file) => new Journal(store.paths).event('session', { role: 'preflight', file }),
       });
       if (res.status === 'quit') {
         await ws.destroy();
@@ -226,6 +230,14 @@ export async function runCli(argv: string[]): Promise<void> {
     console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
+  program
+    .command('stats [runs...]')
+    .description('tokens, thinking share, model busy time, tool errors and web pages, one column per run (default: the latest)')
+    .option('--json', 'print the raw numbers as JSON')
+    .action((refs: string[], o: { json?: boolean }) => {
+      const stats = (refs.length ? refs : [undefined]).map((r) => collectRunStats(ref(r).runDir));
+      console.log(o.json ? JSON.stringify(stats, null, 2) : renderStats(stats));
+    });
   program.command('morning [run]', { hidden: true }).action(printReport); // old name, kept so habits keep working
 
   program.command('__daemon <runDir>', { hidden: true }).action(async (runDir: string) => {

@@ -52,7 +52,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: false,
         name: `${task.id}-a${task.attempts}-verify`,
       });
-      return { agent: session, guard: guard.state, verdict: () => sink.verdict, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, verdict: () => sink.verdict, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async finalVerifier({ cwd }) {
@@ -68,7 +68,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: true,
         name: `final-verify-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, report: () => sink.report, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, report: () => sink.report, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async redTeam({ cwd }) {
@@ -84,7 +84,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: true,
         name: `red-team-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, findings: () => sink.findings, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, findings: () => sink.findings, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async planner({ cwd }) {
@@ -100,7 +100,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: false,
         name: `planner-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
   };
 }
@@ -119,6 +119,6 @@ export function piPreflightFactory(env: AgentEnv): PreflightFactory {
       web: false,
       name: 'preflight',
     });
-    return { agent: session, guard: guard.state, dispose: () => session.dispose() };
+    return { agent: session, guard: guard.state, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
   };
 }

@@ -45,6 +45,16 @@ export function isInside(parent: string, child: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+/**
+ * How each block reason starts. The model sees the full reason as the tool result; `ira stats` classifies a blocked
+ * call by these prefixes, so they live here once instead of being copied.
+ */
+export const BLOCK_REASONS = {
+  budget: 'Your budget is exhausted.',
+  policy: 'Blocked by IRA safety policy',
+  outside: 'Writes are limited to your task workspace',
+} as const;
+
 export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; state: GuardState } {
   const state: GuardState = { finalizing: false, blocked: [] };
   const root = real(opts.root);
@@ -62,14 +72,14 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
       const input = (event.input ?? {}) as Record<string, unknown>;
 
       if (state.finalizing && !finalizeTools.has(tool)) {
-        return block(tool, tool, 'Your budget is exhausted. Do not call any other tool: call finish_task now with what you have.');
+        return block(tool, tool, `${BLOCK_REASONS.budget} Do not call any other tool: call finish_task now with what you have.`);
       }
 
       if (tool === 'bash') {
         const cmd = String(input.command ?? '');
         const hit = deny.find((r) => r.test(cmd));
         if (hit) {
-          return block(tool, cmd, 'Blocked by IRA safety policy (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in finish_task.');
+          return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in finish_task.`);
         }
       }
 
@@ -77,7 +87,7 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
         const target = resolveForWrite(root, String(input.path ?? ''));
         const ok = isInside(root, target) || TEMP_ROOTS.some((t) => isInside(t, target));
         if (!ok) {
-          return block(tool, String(input.path), `Writes are limited to your task workspace (${root}). ${target} is outside it.`);
+          return block(tool, String(input.path), `${BLOCK_REASONS.outside} (${root}). ${target} is outside it.`);
         }
       }
       return undefined;
