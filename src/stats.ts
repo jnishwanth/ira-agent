@@ -11,11 +11,13 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
-import { RunStore, runPaths } from './run.js';
-import { X509Certificate } from "node:crypto";
+import { RunStore, isRunAlive, runPaths } from './run.js';
 
-export const ERROR_KINDS = ['validation', 'blocked', 'aborted', 'no-match', 'exit', 'other'] as const;
-/** validation/blocked/aborted/no-match are tool-use problems; `exit` (bash non-zero) is often the model doing its job (a failing test). */
+export const ERROR_KINDS = ['validation', 'blocked', 'aborted', 'no-match', 'timeout', 'exit', 'other'] as const;
+/**
+ * validation/blocked/no-match/timeout are tool-use problems; `aborted` is IRA stopping a call (budget, wrap-up); `exit`
+ * (bash non-zero) is often the model doing its job (a failing test).
+ */
 export type ErrorKind = (typeof ERROR_KINDS)[number];
 
 export const PAGE_OUTCOMES = ['ok', 'thin', 'not-found', 'blocked', 'server', 'no-response', 'other', 'unknown'] as const;
@@ -65,7 +67,7 @@ export interface SessionStats {
 
 export interface RoleStats extends Omit<
   SessionStats,
-  "spans" | "thinkingLevel"
+  'spans' | 'thinkingLevel'
 > {
   sessions: number;
   thinkingLevels: string[];
@@ -125,6 +127,9 @@ export function classifyError(tool: string, text: string): ErrorKind {
   if (Object.values(BLOCK_REASONS).some((p) => t.startsWith(p))) return 'blocked';
   if (t.startsWith('Operation aborted')) return 'aborted'; // IRA's budget / wrap-up abort
   if (tool === 'edit' && t.startsWith('Could not find')) return 'no-match';
+  // pi's bash tool appends its status to the output, so these end the text.
+  if (tool === 'bash' && /Command aborted\s*$/.test(t)) return 'aborted';
+  if (tool === 'bash' && /Command timed out after \d+ seconds\s*$/.test(t)) return 'timeout';
   if (tool === 'bash' && /Command exited with code \d+\s*$/.test(t)) return 'exit';
   return 'other';
 }
@@ -270,7 +275,8 @@ export function readSession(lines: string[]): SessionStats {
       }
       if (m.toolName === 'web_fetch') {
         const d = m.details ?? {};
-        if (Array.isArray(d.pages)) for (const p of d.pages) s.pages[pageOutcome(p)]++;
+        // The web extension lives outside this repo: an entry that is not an object counts as unknown instead of crashing.
+        if (Array.isArray(d.pages)) for (const p of d.pages) s.pages[p && typeof p === 'object' ? pageOutcome(p) : 'unknown']++;
         else if (typeof d.total === 'number') {
           // Before per-page statuses (Nov 15 13:55 and earlier) only the counts were saved: ok, and not ok for an unrecorded reason.
           const ok = typeof d.ok === 'number' ? d.ok : 0;
@@ -312,6 +318,48 @@ const entries = (dir: string, dirs: boolean): string[] => {
   }
 };
 
+/**
+ * When each daemon was in charge: from its daemon_start to its run_end, to the next daemon_start (it died), or for the
+ * last daemon to now while it is alive and to its last event otherwise. Time between daemons is not wall time, and a
+ * run left "running" by a dead daemon does not keep growing.
+ */
+function daemonWindows(events: any[], alive: boolean, now: number): Interval[] {
+  const windows: Interval[] = [];
+  let from: number | undefined;
+  let last = NaN;
+  const close = (to: number) => {
+    if (from !== undefined && Number.isFinite(to) && to > from) windows.push([from, to]);
+    from = undefined;
+  };
+  for (const e of events) {
+    const ts = Date.parse(e.ts ?? '');
+    if (!Number.isFinite(ts)) continue;
+    if (e.type === 'daemon_start') {
+      close(last);
+      from = ts;
+    } else if (e.type === 'run_end') {
+      close(ts);
+    }
+    last = ts;
+  }
+  close(alive ? now : last);
+  return windows;
+}
+
+/**
+ * Two daemons ran with the same setup if their thinking and model match, and every server fact BOTH recorded matches.
+ * A daemon that started while Splash was still loading records no efforts; that is not a change.
+ */
+function sameSetup(a: RunSetup, b: RunSetup): boolean {
+  if (stable(a.thinking) !== stable(b.thinking) || stable(a.model) !== stable(b.model)) return false;
+  for (const key of ['version', 'efforts', 'defaultEffort'] as const) {
+    const x = a.server?.[key];
+    const y = b.server?.[key];
+    if (x !== undefined && y !== undefined && stable(x) !== stable(y)) return false;
+  }
+  return true;
+}
+
 /** Read one run directory. Session files are found by scanning `.ira/sessions/` (the absolute paths in events break if a run folder moves). */
 export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const meta = RunStore.open(runDir).meta;
@@ -330,12 +378,12 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
 
   const total = emptyRole();
   const roles: Partial<Record<StatsRole, RoleStats>> = {};
-  const spans: Span[] = [];
+  const spans: Array<Span & { role: StatsRole }> = [];
   for (const folder of entries(p.sessions, true)) {
     const role = roleOf.get(folder) ?? roleFromFolder(folder);
     for (const file of entries(path.join(p.sessions, folder), false)) {
       const s = readSession(lines(path.join(p.sessions, folder, file)));
-      spans.push(...s.spans);
+      spans.push(...s.spans.map((t) => ({ ...t, role })));
       addTo((roles[role] ??= emptyRole()), s);
       addTo(total, s);
     }
@@ -344,27 +392,26 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const tasks = { done: 0, retry: 0, failed: 0, requeued: 0 };
   for (const e of events) if (e.type === 'task_end' && e.outcome in tasks) tasks[e.outcome as keyof typeof tasks]++;
 
-  const start = Date.parse(events.find((e) => e.type === 'daemon_start')?.ts ?? '');
-  const runEnd = events.findLast((e) => e.type === 'run_end')?.ts;
-  const running = meta.status === 'running' || meta.status === 'paused';
-  const end = runEnd ? Date.parse(runEnd) : running ? now : Date.parse(events.at(-1)?.ts ?? '');
-  const wallMs = Number.isFinite(start) && Number.isFinite(end) ? end - start : undefined;
-  // Busy time is measured over the wall-clock window, so busy ≤ wall. Preflight runs before daemon_start: counting it
+  // Busy time is measured inside the daemons' windows, so busy ≤ wall. Preflight runs before daemon_start: counting it
   // made the Nov 16 run (1h54m wall) look 2h00m busy, though only 110.6 of its 121 busy minutes were inside the run.
-  const inWindow = spans
-    .map((t) => (wallMs === undefined ? t : clipSpan(t, start, end)))
-    .filter((t) => t.end > t.start);
+  const windows = daemonWindows(events, isRunAlive(meta), now);
+  const wallMs = windows.length ? windows.reduce((a, [from, to]) => a + (to - from), 0) : undefined;
+  // Without a daemon window (preflight quit, or the daemon died before logging) there is no run time; preflight's turns are
+  // the user's interactive time, so they never count as busy.
+  const inWindow = windows.length
+    ? windows.flatMap(([from, to]) => spans.map((t) => clipSpan(t, from, to))).filter((t) => t.end > t.start)
+    : spans.filter((t) => t.end > t.start && t.role !== 'preflight');
   const busy = busyMs(inWindow.map((t): Interval => [t.start, t.end]));
 
   // Recorded on every daemon start (a resumed daemon reloads config.json and reconnects to the server).
   const setups = events
-    .filter((e) => e.type === "daemon_start" && e.thinking)
+    .filter((e) => e.type === 'daemon_start' && e.thinking)
     .map((e): RunSetup => ({
       thinking: e.thinking,
       model: e.model,
       server: e.server,
     }));
-  const setupChanged = setups.some((x) => stable(x) !== stable(setups[0]));
+  const setupChanged = setups.some((x) => !sameSetup(x, setups[0]));
 
   return {
     id: meta.id,
@@ -395,23 +442,22 @@ export function renderStats(runs: RunStats[]): string {
   const rows: Row[] = [];
   const row = (label: string, f: (r: RunStats) => string) => rows.push([label, ...runs.map(f)]);
 
-  row("", (r) => clip(r.id, 30));
-  row("objective", (r) => clip(r.objective.replace(/\s+/g, " "), 30));
-  row("status", (r) => r.status);
-  row("server", (r) => r.setup?.server?.version ?? "n/a");
+  row('', (r) => clip(r.id, 30));
+  row('objective', (r) => clip(r.objective.replace(/\s+/g, ' '), 30));
+  row('status', (r) => r.status);
+  row('server', (r) => r.setup?.server?.version ?? 'n/a');
   if (runs.some((r) => r.setupChanged))
-    row("setup changed on resume", (r) => (r.setupChanged ? "yes" : "no"));
-  row("wall clock", (r) =>
-    r.wallMs === undefined ? "n/a" : formatDuration(r.wallMs),
+    row('setup changed on resume', (r) => (r.setupChanged ? 'yes' : 'no'));
+  row('wall clock', (r) =>
+    r.wallMs === undefined ? 'n/a' : formatDuration(r.wallMs),
   );
   row(
-    "model busy",
+    'model busy',
     (r) =>
-      `${formatDuration(r.busyMs)}${r.wallMs ? ` (${pct(r.busyMs, r.wallMs)} of wall)` : ""}`,
+      `${formatDuration(r.busyMs)}${r.wallMs ? ` (${pct(r.busyMs, r.wallMs)} of wall)` : ''}`,
   );
-  row("output tok/s while busy", (r) =>
-    r.busyMs > 0 ? (r.total.output / (r.busyMs / 1000)).toFixed(1) : "n/a",
-  );
+  // Tokens and time from the same window: total.output also counts preflight, whose time is outside busyMs.
+  row('output tok/s while busy', (r) => (r.busyMs > 0 ? (r.concurrency.reduce((a, l) => a + l.tokens, 0) / (r.busyMs / 1000)).toFixed(1) : 'n/a'));
   const ks = [
     ...new Set(runs.flatMap((r) => r.concurrency.map((l) => l.k))),
   ].sort((a, b) => a - b);
@@ -420,14 +466,14 @@ export function renderStats(runs: RunStats[]): string {
       const l = r.concurrency.find((x) => x.k === k);
       return l && l.ms > 0
         ? `${(l.tokens / (l.ms / 1000)).toFixed(1)} tok/s · ${formatDuration(l.ms)}`
-        : "—";
+        : '—';
     });
   }
-  row("mean in flight", (r) => {
+  row('mean in flight', (r) => {
     const ms = r.concurrency.reduce((a, l) => a + l.ms, 0);
     return ms > 0
       ? (r.concurrency.reduce((a, l) => a + l.k * l.ms, 0) / ms).toFixed(2)
-      : "n/a";
+      : 'n/a';
   });
   row('tasks done/retry/failed', (r) => `${r.tasks.done}/${r.tasks.retry}/${r.tasks.failed}${r.tasks.requeued ? ` +${r.tasks.requeued} requeued` : ''}`);
   row('output tokens', (r) => tok(r.total.output));
@@ -443,29 +489,28 @@ export function renderStats(runs: RunStats[]): string {
     runs.some((r) => r.roles[role]),
   )) {
     const of = (f: (s: RoleStats) => string) => (r: RunStats) =>
-      r.roles[role] ? f(r.roles[role]!) : "—";
-    rows.push([`── ${role}`, ...runs.map(() => "")]);
+      r.roles[role] ? f(r.roles[role]!) : '—';
+    rows.push([`── ${role}`, ...runs.map(() => '')]);
     row(
-      "sessions / turns",
+      'sessions / turns',
       of((s) => `${s.sessions} / ${s.turns}`),
     );
     row(
-      "output tokens",
+      'output tokens',
       of((s) => tok(s.output)),
     );
     row(
-      "thinking",
+      'thinking',
       of(
         (s) =>
-          `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.join("/")})` : ""}`,
+          `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.join('/')})` : ''}`,
       ),
     );
-    if (role !== "unknown" && runs.some((r) => r.setup?.thinking?.[role]))
-      row("thinking budget", (r) =>
-        String(r.setup?.thinking?.[role as Role]?.budget ?? "n/a"),
-      );
+    // '—' like every other row when the run never had this role; 'n/a' when it had the role but no recorded setup.
+    if (role !== 'unknown' && runs.some((r) => r.setup?.thinking?.[role]))
+      row('thinking budget', (r) => (r.roles[role] ? String(r.setup?.thinking?.[role as Role]?.budget ?? 'n/a') : '—'));
     row(
-      "tool calls",
+      'tool calls',
       of((s) => String(s.toolCalls)),
     );
     for (const k of ERROR_KINDS.filter((k) =>
@@ -477,7 +522,7 @@ export function renderStats(runs: RunStats[]): string {
       );
     if (runs.some((r) => (r.roles[role]?.wastedRepeats ?? 0) > 0))
       row(
-        "wasted repeats",
+        'wasted repeats',
         of((s) => String(s.wastedRepeats)),
       );
   }

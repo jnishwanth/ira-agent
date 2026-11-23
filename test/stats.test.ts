@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
-import { createRun, runPaths } from '../src/run.js';
+import { RunStore, createRun, runPaths } from '../src/run.js';
 import { busyMs, classifyError, collectRunStats, concurrency, pageOutcome, readSession, renderStats, roleFromFolder, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
@@ -137,6 +138,8 @@ test('classifyError: every kind, with blocked reasons taken from the real guard'
   assert.equal(classifyError('edit', 'Could not find the exact text in REPORT.md. The old text must match exactly including all whitespace and newlines.'), 'no-match');
   assert.equal(classifyError('edit', 'Could not find edits[2] in REPORT.md.'), 'no-match');
   assert.equal(classifyError('bash', 'ℹ fail 1\nCommand exited with code 1\n'), 'exit');
+  assert.equal(classifyError('bash', 'partial test output\n\nCommand aborted'), 'aborted', 'IRA stopped a running command (pi appends the status)');
+  assert.equal(classifyError('bash', 'still installing…\n\nCommand timed out after 120 seconds'), 'timeout');
   assert.equal(classifyError('read', 'ENOENT: no such file or directory'), 'other');
   assert.equal(classifyError('read', 'Could not find the exact text'), 'other', 'no-match is an edit-only kind');
 });
@@ -170,6 +173,7 @@ test('readSession: tokens, thinking, turn intervals, errors, wasted repeats and 
   const bad = call('edit', { path: 'a.md', edits: [] });
   const fetch = call('web_fetch', { urls: ['https://x.test/a', 'https://x.test/b'] });
   const oldFetch = call('web_fetch', { urls: ['https://x.test/c', 'https://x.test/d', 'https://x.test/e'] });
+  const badFetch = call('web_fetch', { urls: ['https://x.test/f', 'https://x.test/g'] });
   const s = readSession([
     header(),
     level('medium'),
@@ -179,9 +183,10 @@ test('readSession: tokens, thinking, turn intervals, errors, wasted repeats and 
     assistant(12_000, 15_000, { output: 40, reasoning: 10, calls: [bad, fetch] }),
     result(15_100, bad, 'Could not find the exact text in a.md.', { isError: true }),
     result(16_000, fetch, '…', { details: { ok: 1, total: 2, links: false, pages: [{ url: 'https://x.test/a', status: 'ok', code: 200, notFound: false }, { url: 'https://x.test/b', status: 'error', code: 404, notFound: true }] } }),
-    assistant(17_000, 18_000, { output: 10, calls: [r3, oldFetch] }),
+    assistant(17_000, 18_000, { output: 10, calls: [r3, oldFetch, badFetch] }),
     result(18_100, r3, 'line 1 (edited)'),
     result(18_200, oldFetch, '…', { details: { ok: 2, total: 3 } }), // before per-page statuses: counts only
+    result(18_300, badFetch, '…', { details: { pages: [null, 'https://x.test/f'] } }), // malformed entries from the extension
     '{"type":"message","id":"half-writ', // a live run's last line
   ]);
   assert.equal(s.turns, 3);
@@ -192,10 +197,10 @@ test('readSession: tokens, thinking, turn intervals, errors, wasted repeats and 
     [{ start: T0 + 1_000, end: T0 + 11_000, output: 100 }, { start: T0 + 12_000, end: T0 + 15_000, output: 40 }, { start: T0 + 17_000, end: T0 + 18_000, output: 10 }],
     'a turn runs from message.timestamp to its entry timestamp',
   );
-  assert.equal(s.toolCalls, 6);
+  assert.equal(s.toolCalls, 7);
   assert.equal(s.errors['no-match'], 1);
   assert.equal(s.wastedRepeats, 1);
-  assert.deepEqual([s.pages.ok, s.pages['not-found'], s.pages.unknown], [3, 1, 1], 'per-page details, plus counts-only details (2 ok of 3)');
+  assert.deepEqual([s.pages.ok, s.pages['not-found'], s.pages.unknown], [3, 1, 3], 'per-page details, counts-only details (2 ok of 3), and 2 malformed entries counted as unknown');
 
   const quiet = readSession([header(), assistant(0, 1000, { output: 20 })]);
   assert.equal(quiet.reasoning, undefined, 'no reasoning reported → n/a, not 0');
@@ -249,7 +254,10 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
     const live = collectRunStats(meta.runDir, T0 + 999); // run.json says running; drop run_end to simulate a live run
     assert.equal(live.wallMs, 3_600_000, 'a recorded run_end wins');
     fs.writeFileSync(p.events, events.slice(0, -1).map((e) => JSON.stringify(e)).join('\n') + '\n');
-    assert.equal(collectRunStats(meta.runDir, T0 + 120_000).wallMs, 120_000, 'while running, wall clock runs to now');
+    RunStore.open(meta.runDir).update({ pid: process.pid }); // a live daemon
+    assert.equal(collectRunStats(meta.runDir, T0 + 120_000).wallMs, 120_000, 'while a live daemon runs, wall clock runs to now');
+    RunStore.open(meta.runDir).update({ pid: spawnSync('true').pid! }); // a daemon that has exited: crashed, run left "running"
+    assert.equal(collectRunStats(meta.runDir, T0 + 9_999_999).wallMs, 6, 'a dead daemon’s run ends at its last event, it does not keep growing');
 
     assert.equal(s.setup?.server?.version, 'Splash 1.7.0', 'the setup comes from daemon_start');
     assert.equal(s.setup?.thinking?.planner?.level, 'medium');
@@ -259,6 +267,65 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
 
     const json = JSON.parse(JSON.stringify(s));
     assert.equal(json.roles.worker.sessions, 2, '--json carries plain data');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('collectRunStats: each daemon’s own window (gaps are not wall time); throughput uses tokens from the same window; a setup missing server facts is not a change', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'Windows', deadline: new Date(T0 + 7_200_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    const session = (folder: string, lines: string[]) => {
+      fs.mkdirSync(path.join(p.sessions, folder), { recursive: true });
+      fs.writeFileSync(path.join(p.sessions, folder, 'x.jsonl'), lines.join('\n') + '\n');
+    };
+    session('preflight', [header(), assistant(-50_000, -10_000, { output: 4_000 })]); // before the first daemon: 4k tokens, no window time
+    session('t1-a1', [header(), assistant(0, 10_000, { output: 100 })]); // daemon 1
+    session('t2-a1', [header(), assistant(100_000, 120_000, { output: 200 })]); // daemon 2
+    const server = { version: 'Splash 1.7.0', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' };
+    const thinking = { planner: { level: 'high', budget: 8192 } };
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking, model: { provider: 'splash', id: 'm' }, server },
+      { ts: iso(10_000), type: 'task_end', id: 't1', outcome: 'done' }, // daemon 1 dies after this
+      { ts: iso(90_000), type: 'daemon_start', thinking, model: { provider: 'splash', id: 'm' }, server: { version: 'Splash 1.7.0' } }, // Splash still loading
+      { ts: iso(130_000), type: 'run_end', status: 'completed' },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const s = collectRunStats(meta.runDir);
+    assert.equal(s.wallMs, 10_000 + 40_000, 'daemon 1: 0–10 s (its last event); daemon 2: 90–130 s; the 80 s between is not wall time');
+    assert.equal(s.busyMs, 30_000);
+    assert.equal(s.setupChanged, false, 'efforts missing from the second record is unknown, not different');
+    const tps = renderStats([s]).split('\n').find((l) => l.startsWith('output tok/s while busy'))!;
+    assert.match(tps, /\b10\.0$/, '300 tokens in 30 busy s; the 4k preflight tokens are outside the window and not counted');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('collectRunStats: with no daemon window, preflight turns are not busy time; the budget row shows — for a role a run never had', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const mk = (objective: string, folders: Record<string, string[]>, events: object[]) => {
+      const meta = createRun({ home, objective, deadline: new Date(T0 + 7_200_000), workers: 1, now: new Date(T0) });
+      const p = runPaths(meta.runDir);
+      for (const [folder, ls] of Object.entries(folders)) {
+        fs.mkdirSync(path.join(p.sessions, folder), { recursive: true });
+        fs.writeFileSync(path.join(p.sessions, folder, 'x.jsonl'), ls.join('\n') + '\n');
+      }
+      fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + (events.length ? '\n' : ''));
+      return collectRunStats(meta.runDir);
+    };
+    const quit = mk('Quit at plan approval', { preflight: [header(), assistant(0, 60_000, { output: 900 })] }, []);
+    assert.deepEqual([quit.wallMs, quit.busyMs, quit.concurrency], [undefined, 0, []], 'no daemon: no run time, and preflight is the user’s time');
+
+    const thinking = { planner: { level: 'high', budget: 8192 }, redteam: { level: 'high', budget: 8192 } };
+    const start = { ts: iso(0), type: 'daemon_start', thinking };
+    const withRed = mk('A', { 'red-team-1': [header(), assistant(0, 1_000, { output: 10 })] }, [start, { ts: iso(2_000), type: 'run_end' }]);
+    const withoutRed = mk('B', { 't1-a1': [header(), assistant(0, 1_000, { output: 10 })] }, [start, { ts: iso(2_000), type: 'run_end' }]);
+    const budget = renderStats([withRed, withoutRed]).split('\n').find((l) => l.startsWith('thinking budget'))!;
+    assert.match(budget, /^thinking budget\s+8192\s+—$/, 'B never ran a red team');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

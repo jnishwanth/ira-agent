@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, thinkingOverrides, validateConfig, writeRunAgentDir } from '../src/config.js';
-import { RunStore, createRun, listRuns, resolveRun, runPaths } from '../src/run.js';
+import { RunStore, createRun, isRunAlive, listRuns, resolveRun, runPaths } from '../src/run.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
 
@@ -238,6 +238,31 @@ test('missingDeliverables checks only path-like deliverables against the workspa
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('resolveRun/listRuns: a moved or renamed run folder is reported where it is now, not where run.json says it was created', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-state-test-'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-moved-'));
+  try {
+    const r = createRun({ home, objective: 'moved run', deadline: new Date(Date.now() + 60_000), workers: 1 });
+    const renamed = path.join(home, 'runs', 'renamed');
+    fs.renameSync(r.runDir, renamed);
+    assert.equal(resolveRun(home, r.id).runDir, renamed, 'found by id in its new folder');
+    assert.equal(listRuns(home)[0].meta.runDir, renamed);
+    const moved = path.join(elsewhere, 'backup');
+    fs.renameSync(renamed, moved);
+    assert.equal(resolveRun(home, moved).runDir, moved, 'found by path');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('isRunAlive: running or paused (waiting for the model server) with a live daemon; one rule for ira status and ira stats', () => {
+  assert.equal(isRunAlive({ status: 'running', pid: process.pid }), true);
+  assert.equal(isRunAlive({ status: 'paused', pid: process.pid }), true, 'a paused daemon is waiting, not dead');
+  assert.equal(isRunAlive({ status: 'running', pid: undefined }), false);
+  assert.equal(isRunAlive({ status: 'completed', pid: process.pid }), false);
 });
 
 test('thinkingOverrides: names each thinking setting that differs from the defaults (printed at start, so a leftover config.json is noticed)', () => {
