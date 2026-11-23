@@ -13,7 +13,11 @@ export interface RoleThinking {
 }
 
 export interface IraConfig {
-  /** Parallel agent loops. Splash decodes serially (measured M1), so >2-3 only lengthens queues. */
+  /**
+   * Parallel agent loops. Splash serves requests concurrently, but how much a second one adds depends on the version
+   * (`ira stats`, net output tok/s by requests in flight): before 1.7.0, 1 → 2 gave +61-72% (Nov 15-16); on 1.7.0 only
+   * +2-13% (Nov 23, two 1 h runs), so a second worker there mostly splits the same throughput.
+   */
   workers: number;
   maxAttempts: number;
   /** pi provider/model; unset => pi's own default from ~/.pi/agent/settings.json. */
@@ -74,6 +78,9 @@ export const DEFAULT_CONFIG: IraConfig = {
   // (thinking_token_budget) and rarely binds: 3% of planner turns, 1% of worker turns, 10% of verifier turns (Nov 15-16).
   thinking: {
     preflight: { level: 'medium', budget: 4096 },
+    // Kept at high (A/B Nov 23, Splash 1.7.0, runs 2026-11-23-0716 vs -0846): medium cut planner thinking per turn 59%,
+    // but that was only ~5k tokens (~2.6 min of a 1 h run, total output unchanged), and its specs got vaguer: no report
+    // structure (the answer ended up last) and no citation-verification task. The planner's output shapes every session.
     planner: { level: 'high', budget: 8192 },
     worker: { level: 'medium', budget: 4096 },
     verifier: { level: 'low', budget: 2048 },
