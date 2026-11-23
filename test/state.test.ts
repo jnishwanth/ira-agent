@@ -271,3 +271,14 @@ test('thinkingOverrides: names each thinking setting that differs from the defau
   assert.deepEqual(thinkingOverrides(cfg), ['planner level=medium (default high)', 'verifier budget=1024 (default 2048)']);
   assert.equal(cfg.thinking.planner.budget, 8192, 'overriding the level keeps the default budget (deepMerge)');
 });
+
+test('validateConfig: the final-verify window must leave time to check beyond the graceful stop; an old 8-min max still works', async () => {
+  const { finalVerifyWindowMs } = await import('../src/loop.js');
+  const bad = deepMerge(structuredClone(DEFAULT_CONFIG), { wrapUp: { finalVerifyMaxMs: 3 * 60_000 } }); // = the 3-min stop
+  assert.ok(validateConfig(bad).some((e) => /finalVerifyMaxMs .* must exceed budgets\.finalizeGraceMs/.test(e)));
+  // Before Nov 24 finalVerifyMaxMs capped only the checking time, and 8 min was the default: such a config must still start.
+  const old = deepMerge(structuredClone(DEFAULT_CONFIG), { wrapUp: { finalVerifyMaxMs: 8 * 60_000 } });
+  assert.deepEqual(validateConfig(old), []);
+  assert.equal(finalVerifyWindowMs(old, 4 * 3_600_000), 8 * 60_000, 'the min is clamped down to the max');
+  assert.deepEqual(validateConfig(structuredClone(DEFAULT_CONFIG)), [], 'the defaults are valid');
+});

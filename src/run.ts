@@ -33,7 +33,9 @@ export interface RunMeta {
   approach?: string;
   deliverables: string[];
   dod: DodItem[];
-  redTeam: { ran?: boolean; findings: string[]; taskIds: string[] };
+  redTeam: { ran?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
+  finalVerify?: { notChecked: string[] };
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

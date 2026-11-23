@@ -43,8 +43,16 @@ export interface IraConfig {
   /**
    * `workerGraceMs`: once wrap-up starts, in-flight workers are told to finish; after this long they are cut off and finalized.
    * `hardStopMs`: everything still running is aborted this long before the deadline.
-   * `finalVerifyMaxMs` / `finalVerifyMarginMs`: the wrap-up verification gets at most the former and always leaves the
-   * latter free before the deadline (it is skipped if less than twice the margin remains).
+   * `finalVerify{Fraction,MinMs,MaxMs}`: the wrap-up verification's window, clamp(fraction × run, min, max). It ends with a
+   * graceful stop of `budgets.finalizeGraceMs` in which only report_dod is allowed; the hard timeout comes after it. Before,
+   * the hard timeout fell at the same instant as the budget: 2 of 8 runs lost their verdict, one while writing it.
+   * `finalVerifyMaxMs` caps the whole window (checking + stop); a min above it is clamped down to it. The run-level check
+   * runs inside the window, so it uses up checking time, never the stop.
+   * `finalVerifyMarginMs`: always left free before the deadline (verification is skipped if less than twice it remains).
+   * `verifierGraceMs`: once wrap-up starts, a running task verifier is told to deliver its verdict; after this long it is finalized.
+   * The reserve grows when needed to hold the drain (workerGraceMs + finalizeGraceMs for the last workers, then
+   * verifierGraceMs + finalizeGraceMs for their verifiers) + the window + the margin, still capped at 25% of the run.
+   * Live drains took 3.7 and 8.8 min (Nov 23 runs A, B) against the 3 min reserved before.
    * `endgame*`: the last stretch of work time before the reserve, clamp(fraction × run, min, max) and never more than
    * 30% of the run. While a declared deliverable file is still missing in it, only tasks that write it start, their
    * waits on unfinished tasks are dropped, and other running tasks are told to save and finish.
@@ -54,8 +62,11 @@ export interface IraConfig {
     reserveFraction: number;
     workerGraceMs: number;
     hardStopMs: number;
+    finalVerifyFraction: number;
+    finalVerifyMinMs: number;
     finalVerifyMaxMs: number;
     finalVerifyMarginMs: number;
+    verifierGraceMs: number;
     endgameMinMs: number;
     endgameFraction: number;
     endgameMaxMs: number;
@@ -99,7 +110,11 @@ export const DEFAULT_CONFIG: IraConfig = {
   finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
   redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
-  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyMaxMs: 8 * 60_000, finalVerifyMarginMs: 2 * 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000 },
+  // finalVerifyMinMs 11 min = the 8 min of checking runs had before + the 3-min graceful stop (run A's last turn took 2.4 min).
+  // finalVerifyFraction 0.04 (chosen with the user, Nov 24) grows the window with the run: 8 h -> 19 min, 12 h -> 29 min.
+  // finalVerifyMaxMs 30 min: a cap so a day-long run does not spend an hour verifying; no final verification so far needed more
+  // than its 8 min to check. verifierGraceMs 60 s: the value the task verifier's wrap-up grace always had (was inline in loop.ts).
+  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyFraction: 0.04, finalVerifyMinMs: 11 * 60_000, finalVerifyMaxMs: 30 * 60_000, finalVerifyMarginMs: 2 * 60_000, verifierGraceMs: 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000 },
   server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },
   webExtension: path.join(os.homedir(), '.pi/agent/extensions/web/index.ts'),
   guard: {
@@ -155,6 +170,11 @@ export function validateConfig(c: IraConfig): string[] {
   if (c.budgets.taskOutputTokens < 1000) errs.push('budgets.taskOutputTokens is too small to be useful (<1000)');
   if (c.failurePolicy.wrapUpAfter <= c.failurePolicy.replanAfter) errs.push('failurePolicy.wrapUpAfter must exceed replanAfter');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
+  const w = c.wrapUp;
+  // A window no longer than the graceful stop leaves the final verifier no time to check anything. (Before Nov 24,
+  // finalVerifyMaxMs capped only the checking time; an old 8-min value is still valid: 5 min checking + the 3-min stop.)
+  if (!(w.finalVerifyMaxMs > c.budgets.finalizeGraceMs)) errs.push('wrapUp.finalVerifyMaxMs (the whole final-verify window, checking + stop) must exceed budgets.finalizeGraceMs (the stop)');
+  if (!(w.finalVerifyFraction >= 0 && w.finalVerifyFraction < 0.25)) errs.push('wrapUp.finalVerifyFraction must be in [0, 0.25)');
   for (const p of c.guard.denyBash) {
     try { new RegExp(p, 'i'); } catch { errs.push(`guard.denyBash has an invalid regex: ${p}`); }
   }

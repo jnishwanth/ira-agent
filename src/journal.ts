@@ -92,6 +92,12 @@ function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
 }
 
+function notChecked(out: string[], items: string[] | undefined, label: string): void {
+  if (!items?.length) return;
+  out.push('', `**${label}:**`);
+  for (const t of items) out.push(`- ${t.trim().replace(/\n/g, ' ')}`);
+}
+
 export function renderReport(input: ReportInput): string {
   const { meta, tasks, commits } = input;
   const now = input.now ?? new Date();
@@ -127,7 +133,10 @@ export function renderReport(input: ReportInput): string {
   // 2. Definition of done
   h('Definition of done');
   if (meta.dod.length === 0) out.push('_No criteria recorded._');
-  for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - evidence: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+  // An unknown criterion's text says what was not checked (and any earlier verdict), not observed proof.
+  for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - ${d.status === 'unknown' ? 'note' : 'evidence'}: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+  // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
+  notChecked(out, meta.finalVerify?.notChecked, 'Not checked before verification had to stop');
 
   // 3. Deliverables and how to review
   h('What was produced');
@@ -174,9 +183,10 @@ export function renderReport(input: ReportInput): string {
   }
   if (blockedOrCancelled.length) out.push(`\nCancelled: ${blockedOrCancelled.map((t) => `${t.id} ${t.title}`).join('; ')}`);
 
-  if (meta.redTeam.findings.length) {
+  if (meta.redTeam.findings.length || meta.redTeam.notChecked?.length) {
     h('Red-team findings');
     for (const f of meta.redTeam.findings) out.push(`- ${f.trim()}`);
+    notChecked(out, meta.redTeam.notChecked, 'Not tried before the red team had to stop');
     if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}`);
   }
 

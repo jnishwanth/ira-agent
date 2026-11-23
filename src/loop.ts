@@ -54,6 +54,8 @@ export interface RedTeamHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   findings(): Finding[] | undefined;
+  /** What it meant to try but did not get to (time ran out or it was told to stop). */
+  notChecked?(): string[] | undefined;
   sessionFile?(): string | undefined;
   dispose(): void;
 }
@@ -88,8 +90,36 @@ export interface LoopDeps {
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
 
+/** The wrap-up final verification's window (checking + graceful stop): clamp(fraction × run, min, max), so it scales with the run. */
+export function finalVerifyWindowMs(cfg: IraConfig, totalMs: number): number {
+  const w = cfg.wrapUp;
+  return Math.min(Math.max(w.finalVerifyFraction * totalMs, w.finalVerifyMinMs), w.finalVerifyMaxMs);
+}
+
+/**
+ * Time held back before the deadline: enough to drain the last tasks (workers' grace + finalize, then their verifiers'
+ * grace + finalize), the final-verify window (when final verification is on) and the margin. Never over 25% of the run.
+ * Sized for the whole drain because a long one came out of the final verifier's checking time (run B drained 8.8 min).
+ */
 export function wrapUpReserveMs(cfg: IraConfig, totalMs: number): number {
-  return Math.min(Math.max(cfg.wrapUp.reserveMinMs, cfg.wrapUp.reserveFraction * totalMs), totalMs * 0.25);
+  const w = cfg.wrapUp;
+  const fin = cfg.budgets.finalizeGraceMs;
+  const drain = w.workerGraceMs + fin + (cfg.verifier.enabled ? w.verifierGraceMs + fin : 0);
+  const fits = drain + (cfg.finalVerify.enabled ? finalVerifyWindowMs(cfg, totalMs) : 0) + w.finalVerifyMarginMs;
+  return Math.min(Math.max(w.reserveMinMs, w.reserveFraction * totalMs, fits), totalMs * 0.25);
+}
+
+/**
+ * How the final verifier spends a window of `windowMs`: checking until `budgetMs` (runAgent steers at 75% of it, then
+ * finalizes: only report_dod is allowed), and the hard timeout at `hardMs`. `stopMs` is the graceful stop it needs to
+ * deliver a verdict (one capped thinking turn + the call). undefined = not enough time to verify at all: skip it.
+ * The hard timeout must come after the budget: when both fell at the same instant, 2 of 8 runs lost their verdict.
+ */
+export function splitFinalVerify(windowMs: number, stopMs: number): { budgetMs: number; hardMs: number } | undefined {
+  // The graceful stop is never shrunk: one cut short is how run A lost its verdict. Checking gets whatever is left; even a
+  // few seconds are worth it, because the verifier can still mark criteria unchecked and list what is left (notChecked).
+  if (!(windowMs > stopMs)) return undefined; // no room to check anything and still stop gracefully
+  return { budgetMs: windowMs - stopMs, hardMs: windowMs };
 }
 
 export class Orchestrator {
@@ -368,9 +398,14 @@ export class Orchestrator {
   }
 
   /** Verify every done-criterion against a disposable checkout of the run branch. Fail-open on infrastructure trouble. */
-  private async finalVerify(evidence: string | undefined, o: { signal: AbortSignal; wallClockMs?: number }): Promise<{ ok: boolean; problems: string[] }> {
+  /**
+   * `signal`: the hard stop (the run's own, after the planner declares completion). `endsAt` (wrap-up): a window fixed in
+   * time; the worktree and the run-level check use part of it, and only the rest is split into checking + the graceful stop.
+   */
+  private async finalVerify(evidence: string | undefined, o: { signal?: AbortSignal; endsAt?: number }): Promise<{ ok: boolean; problems: string[] }> {
     const { ws, store, board, cfg, factory } = this.d;
     this.finalVerifyAttempted = true;
+    store.update((m) => void delete m.finalVerify); // leftovers belong to the round that wrote them, not to a later branch state
     const problems: string[] = [];
     let handle: FinalVerifierHandle | undefined;
     let created = false;
@@ -383,32 +418,52 @@ export class Orchestrator {
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
       }
+      let signal = o.signal;
+      let wallClockMs: number | undefined;
+      if (o.endsAt !== undefined) {
+        // Timed from here, not from the start of the window: a 3-min check timed from the start would eat the whole stop.
+        const times = splitFinalVerify(o.endsAt - Date.now(), cfg.budgets.finalizeGraceMs);
+        if (!times) {
+          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
+          return { ok: problems.length === 0, problems };
+        }
+        signal = AbortSignal.timeout(times.hardMs);
+        wallClockMs = times.budgetMs;
+      }
       const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined);
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
-        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: o.wallClockMs ?? b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
+        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: wallClockMs ?? b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
         isDone: () => !!handle!.report(),
         resultTool: 'report_dod',
         guard: handle.guard,
-        signal: o.signal,
+        signal,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
       store.addTokens(run.usage.input, run.usage.output);
       const report = handle.report();
-      this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), checkOk: check?.ok, tokens: run.usage.output });
+      this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), notChecked: report?.notChecked?.length, checkOk: check?.ok, tokens: run.usage.output });
       if (report) {
         store.update((m) => {
           for (const it of report.items) {
             const d = m.dod.find((x) => x.id === it.id);
-            if (d) {
+            if (!d) continue;
+            if (it.status === 'unchecked') {
+              // Not looked at this round (time ran out): not a failure, so it does not reopen the run. Fix tasks may have run
+              // since an earlier verdict, so the status is unknown now, and the earlier verdict is kept as a note.
+              const earlier = d.status !== 'unknown' ? `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. ` : '';
+              d.status = 'unknown';
+              d.evidence = `${earlier}Not ${earlier ? 're-' : ''}checked: ${it.evidence}`;
+            } else {
               d.status = it.status;
               d.evidence = it.evidence;
             }
           }
+          m.finalVerify = { notChecked: report.notChecked ?? [] };
         });
         for (const it of report.items) if (it.status === 'fail') problems.push(`${it.id}: ${it.evidence}`);
       }
@@ -457,6 +512,7 @@ export class Orchestrator {
       ).added;
       store.update((m) => {
         m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
+        m.redTeam.notChecked = handle!.notChecked?.() ?? [];
         m.redTeam.taskIds = added.map((t) => t.id);
       });
       this.persist();
@@ -692,7 +748,7 @@ export class Orchestrator {
         guard: handle.guard,
         signal: this.hardStop.signal,
         softStop: this.softStop.signal,
-        softGraceMs: 60_000,
+        softGraceMs: cfg.wrapUp.verifierGraceMs,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
@@ -734,11 +790,14 @@ export class Orchestrator {
     // The reserve exists for this: a run that ended without verifying (deadline, stall) still gets its done-criteria
     // checked so the report states what is true. Skipped on user stop, crash, or when time is nearly gone.
     const left = store.msUntilDeadline();
-    const { finalVerifyMaxMs, finalVerifyMarginMs } = this.d.cfg.wrapUp;
+    const { finalVerifyMarginMs } = this.d.cfg.wrapUp;
     if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
-      const ms = Math.min(finalVerifyMaxMs, left - finalVerifyMarginMs);
-      store.update({ phase: 'final-verify' });
-      await this.finalVerify(undefined, { signal: AbortSignal.timeout(ms), wallClockMs: ms });
+      const runMs = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
+      const windowMs = Math.min(finalVerifyWindowMs(this.d.cfg, runMs), left - finalVerifyMarginMs);
+      if (splitFinalVerify(windowMs, this.d.cfg.budgets.finalizeGraceMs)) {
+        store.update({ phase: 'final-verify' });
+        await this.finalVerify(undefined, { endsAt: Date.now() + windowMs });
+      } else this.event('final_verify_skipped', { reason: 'too little time left for a graceful stop', leftMs: left, windowMs });
     }
     store.update({ phase: 'wrap-up' });
     try {

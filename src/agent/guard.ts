@@ -6,6 +6,8 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
 export interface GuardState {
   /** Set by the watchdog when the budget is spent: only `finish_task` may run. */
   finalizing: boolean;
+  /** Set by the watchdog once the session is told to stop (steered, wrap-up, or finalizing). report_dod accepts `unchecked` only then. */
+  stopping?: boolean;
   blocked: Array<{ tool: string; detail: string; reason: string }>;
 }
 

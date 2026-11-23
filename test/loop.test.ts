@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Board } from '../src/board.js';
+import { DEFAULT_CONFIG } from '../src/config.js';
+import { finalVerifyWindowMs, splitFinalVerify, wrapUpReserveMs } from '../src/loop.js';
 import { git } from '../src/workspace.js';
 import { TEST_PLAN, done, makeHarness, passAll, sleep, write, type Harness } from './helpers/harness.js';
 
@@ -951,5 +953,41 @@ test('every session is recorded with its role when it is created (ira stats read
     assert.equal(sessions.find((e) => e.role === 'planner').id, undefined);
   } finally {
     h.cleanup();
+  }
+});
+
+test('final-verify window scales with the run (clamp 4%, 11–30 min) and the reserve grows to hold the drain + window + margin, capped at 25%', () => {
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  const min = (ms: number) => Math.round(ms / 6_000) / 10; // minutes, to 0.1
+  const rows: Array<[hours: number, window: number, reserve: number]> = [
+    [1, 11, 15], // reserve wants drain 10 (3+3 workers, 1+3 verifiers) + 11 + 2 = 23 min, capped at 25% of 1 h
+    [2, 11, 23],
+    [4, 11, 23],
+    [8, 19.2, 31.2],
+    [12, 28.8, 40.8],
+    [24, 30, 72], // 5% of the run is already more than enough
+  ];
+  for (const [hours, window, reserve] of rows) {
+    assert.equal(min(finalVerifyWindowMs(cfg, hours * 3_600_000)), window, `${hours} h window`);
+    assert.equal(min(wrapUpReserveMs(cfg, hours * 3_600_000)), reserve, `${hours} h reserve`);
+  }
+  const off = structuredClone(DEFAULT_CONFIG);
+  off.finalVerify.enabled = false;
+  assert.equal(min(wrapUpReserveMs(off, 2 * 3_600_000)), 15, 'without final verification the reserve holds no time for it');
+  const noVerifier = structuredClone(DEFAULT_CONFIG);
+  noVerifier.verifier.enabled = false;
+  assert.equal(min(wrapUpReserveMs(noVerifier, 2 * 3_600_000)), 19, 'without task verifiers the drain is only the workers’ 3 + 3 min');
+});
+
+test('splitFinalVerify: the hard timeout comes after the budget, leaving the graceful stop to deliver the verdict', () => {
+  const m = 60_000;
+  assert.deepEqual(splitFinalVerify(19 * m, 3 * m), { budgetMs: 16 * m, hardMs: 19 * m }, '8 h run: 16 min checking + 3 min to deliver');
+  assert.deepEqual(splitFinalVerify(11 * m, 3 * m), { budgetMs: 8 * m, hardMs: 11 * m }, '2–4 h run: 8 min checking, as before, + 3 min');
+  assert.deepEqual(splitFinalVerify(4 * m, 3 * m), { budgetMs: m, hardMs: 4 * m }, 'a short window keeps the full graceful stop; checking gets the rest');
+  assert.equal(splitFinalVerify(3 * m, 3 * m), undefined, 'no room to check and still stop gracefully: skip');
+  assert.equal(splitFinalVerify(Number.NaN, 3 * m), undefined);
+  for (let w = 0; w <= 30 * m; w += 15_000) {
+    const t = splitFinalVerify(w, 3 * m);
+    if (t) assert.ok(t.budgetMs > 0 && t.budgetMs < t.hardMs && t.hardMs <= w, `window ${w} ms: ${JSON.stringify(t)}`);
   }
 });

@@ -48,8 +48,8 @@ export interface RunOptions {
   budgets: RunBudgets;
   /** True once finish_task has been recorded. */
   isDone: () => boolean;
-  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. */
-  guard: { finalizing: boolean };
+  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. `stopping` is set once the agent is told to stop. */
+  guard: { finalizing: boolean; stopping?: boolean };
   signal?: AbortSignal;
   /**
    * Graceful stop (the run is entering wrap-up). When it fires the agent is told to finish now; if it has not
@@ -57,9 +57,9 @@ export interface RunOptions {
    */
   softStop?: AbortSignal;
   /**
-   * How long a budget or wrap-up abort may be held back while a write/edit call is being generated or executed
-   * (default 10 min). Aborting then throws the file away, which is how three tasks of one live run lost their
-   * whole output. The hard stop (`signal`) never waits.
+   * How long a budget or wrap-up abort may be held back while a write/edit call, or the session's result tool, is being
+   * generated or executed (default 10 min). Aborting then throws the work away: three tasks of one live run lost their
+   * whole output that way, and a final verifier lost its verdict while writing it. The hard stop (`signal`) never waits.
    */
   saveGraceMs?: number;
   softGraceMs?: number;
@@ -77,21 +77,27 @@ export interface RunOptions {
 export const STEER_TEXT =
   'You are close to your budget for this task. Stop exploring now. If any findings or changes are not in your files yet, write them now (that comes first), then call finish_task. Report anything unfinished as followups.';
 
-/** Tools that save work to disk. Aborting while one of these is generated or executed loses that work. */
+/** Tools that save work to disk. Aborting while one of these (or the session's result tool) is generated or executed loses that work. */
 const SAVE_TOOLS = new Set(['write', 'edit']);
+
+/** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
+const LEFTOVERS: Record<string, string> = {
+  report_dod: ' Mark each criterion you did not get to as unchecked, and list the checks you meant to do under notChecked.',
+  report_findings: ' List what you meant to try but did not get to under notChecked.',
+};
 
 /** Wrap-up prompts that name the session's result tool (finish_task for workers, verdict for the verifier). */
 export function wrapUpTexts(resultTool: string) {
   return {
-    steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.`,
+    steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.${LEFTOVERS[resultTool] ?? ''}`,
     deadline:
       resultTool === 'finish_task'
         ? 'The run is ending soon, so this task must wrap up now. Do not start anything new. If findings or changes are not in your files yet, write them now, then call finish_task (status "partial" if unfinished, with the remaining work as followups).'
-        : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.`,
+        : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.${LEFTOVERS[resultTool] ?? ''}`,
     finalize:
       resultTool === 'finish_task'
         ? 'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.'
-        : `Your budget is exhausted. Do not call any tool except ${resultTool}. Call ${resultTool} NOW with your best judgment so far.`,
+        : `Your budget is exhausted. Do not call any tool except ${resultTool}. Call ${resultTool} NOW with your best judgment so far.${LEFTOVERS[resultTool] ?? ''}`,
     nudge:
       resultTool === 'finish_task'
         ? 'You stopped without calling finish_task. Do not do more work unless the task is clearly unfinished; call finish_task now with the real status, a short summary, and any assumptions you made.'
@@ -114,7 +120,10 @@ const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: b
 
 export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRunResult> {
   const b = o.budgets;
-  const texts = wrapUpTexts(o.resultTool ?? 'finish_task');
+  const resultTool = o.resultTool ?? 'finish_task';
+  const texts = wrapUpTexts(resultTool);
+  // A result is work too: while the result tool is being written, a budget/wrap-up abort waits like it does for write/edit.
+  const saves = (name: string) => SAVE_TOOLS.has(name) || name === resultTool;
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
@@ -122,8 +131,10 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let softAt: number | undefined;
   let hardStopped = false;
   let lastError: string | undefined;
-  // Set while a write/edit call is being generated (seen in the stream) or executed (until turn_end).
+  // Set while a save (write/edit or the result tool) is being generated (seen in the stream) or executed: until each of
+  // those calls ends, not until the whole turn does, so a long bash in the same message is not held (review, Nov 24).
   let savingSince: number | undefined;
+  let savesRunning = new Set<string>();
   const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
 
   const fraction = () =>
@@ -134,6 +145,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     if (o.softStop?.aborted) {
       if (softAt === undefined) {
         softAt = Date.now();
+        o.guard.stopping = true;
         void agent.steer(texts.deadline).catch(() => {});
       } else if (Date.now() - softAt >= (o.softGraceMs ?? 0) && !saving()) {
         pending = 'wrapup';
@@ -149,6 +161,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       void agent.abort().catch(() => {});
     } else if (f >= b.steerAt && !steered) {
       steered = true;
+      o.guard.stopping = true;
       void agent.steer(texts.steer).catch(() => {});
     }
   };
@@ -159,7 +172,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const ev = e.assistantMessageEvent;
       if (savingSince === undefined && (ev?.type === 'toolcall_start' || ev?.type === 'toolcall_delta')) {
         const block = ev.partial?.content?.[ev.contentIndex];
-        if (block?.type === 'toolCall' && SAVE_TOOLS.has(block.name)) savingSince = Date.now();
+        if (block?.type === 'toolCall' && saves(block.name)) savingSince = Date.now();
       }
     } else if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const m = e.message;
@@ -168,11 +181,15 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       usage.output += m.usage?.output ?? 0;
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
-      const saves = m.stopReason !== 'aborted' && m.stopReason !== 'error' && (m.content ?? []).some((c: any) => c?.type === 'toolCall' && SAVE_TOOLS.has(c.name));
-      if (saves) savingSince ??= Date.now(); // its tools run next; hold any abort until turn_end
+      const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
+      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && saves(c.name)).map((c: any) => String(c.id)) : []);
+      if (savesRunning.size) savingSince ??= Date.now(); // they run next; hold any abort until they end
       else savingSince = undefined;
     } else if (e.type === 'turn_end') {
       savingSince = undefined;
+      savesRunning.clear();
+    } else if (e.type === 'tool_execution_end') {
+      if (savesRunning.delete(String(e.toolCallId)) && savesRunning.size === 0) savingSince = undefined;
     } else if (e.type === 'tool_execution_start') {
       usage.toolCalls++;
     } else if (e.type === 'auto_retry_end' && e.success === false) {
@@ -210,6 +227,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (pending) {
         const reason = pending;
         o.guard.finalizing = true;
+        o.guard.stopping = true;
         const fin = await withTimeout(prompt(texts.finalize), b.finalizeGraceMs);
         if (fin.timedOut) await agent.abort().catch(() => {});
         return o.isDone() ? result('finished', { finalized: true }) : result(reason);

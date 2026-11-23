@@ -307,3 +307,180 @@ test('the removed disposable worktrees leave no stray branches behind', async ()
     h.cleanup();
   }
 });
+
+test('wrap-up final verifier that ignores the steer still delivers when finalized; unchecked criteria and leftovers reach run.json and RUN_REPORT.md', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 2400,
+    cfg: {
+      wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 400, finalVerifyMaxMs: 400 },
+      budgets: { finalizeGraceMs: 150 },
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('long job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'ready');
+      for (let i = 0; i < 1000 && !agent.steers.length; i++) await new Promise((r) => setTimeout(r, 5));
+      return done('wrapped up when told', { status: 'partial' });
+    },
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) {
+        await agent.idle(5_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
+        return 'no-report';
+      }
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      return {
+        items: [
+          { id: 'd1', status: 'pass', evidence: 'out.txt exists' },
+          { id: 'd2', status: 'unchecked', evidence: 'did not get to read out.txt' },
+        ],
+        notChecked: ['read out.txt and confirm it says ready'],
+      };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'finalized and delivered, not killed by the hard timeout');
+    assert.deepEqual(fv[0].items, ['d1:pass', 'd2:unchecked']);
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'unknown'], 'unchecked is not a failure');
+    assert.deepEqual(h.store.meta.finalVerify?.notChecked, ['read out.txt and confirm it says ready']);
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /Not checked before verification had to stop:\*\*\n- read out\.txt and confirm it says ready/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('red-team leftovers: what it meant to try but did not get to is kept and shown in RUN_REPORT.md', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: planOnceThenDeclare,
+    worker: writer,
+    finalVerifier: passAll,
+    redTeam: () => ({ findings: [finding('Typo in help text', 'low')], notChecked: ['run the tool on an empty file'] }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(h.store.meta.redTeam.notChecked, ['run the tool on an empty file']);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Not tried before the red team had to stop:\*\*\n- run the tool on an empty file/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up: the run-level check runs inside the window and uses up checking time, never the graceful stop', async () => {
+  let startAt = 0;
+  let finalizeAt = 0;
+  const h = await makeHarness({
+    workers: 1,
+    check: 'sleep 0.4', // a slow run-level check (review: a 3-min `npm test` timed from the window start ate the whole stop)
+    cfg: { wrapUp: { finalVerifyFraction: 0, finalVerifyMinMs: 1000, finalVerifyMaxMs: 1000 }, budgets: { finalizeGraceMs: 300 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+      } // later calls take no action => stalled => wrap-up verification
+    },
+    worker: writer,
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) {
+        startAt = Date.now(); // after the worktree and the ≥400 ms check
+        await agent.idle(5_000); // ignores the steer, until the budget aborts it
+        return 'no-report';
+      }
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      finalizeAt = Date.now();
+      return passAll({ store: h.store } as any);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'the stop was kept whole after the check, so the verdict landed');
+    // Checking time is 1000 − check (≥400) − stop (300) ≤ 300 ms. Sized as if the check took no time, it would be 700 ms
+    // and the session would overrun its window into the deadline margin.
+    assert.ok(finalizeAt - startAt < 500, `checking time ${finalizeAt - startAt} ms came out of the window, not on top of it`);
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a later round that could not check a criterion keeps the earlier verdict as a note; leftovers belong to their own round', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt)) {
+        board.add([task('fix d2')]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title === 'fix d2' ? 'fixed.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) =>
+      c.call === 1
+        ? { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'fail', evidence: 'lacks ready' }], notChecked: ['an old leftover'] }
+        : { items: [{ id: 'd1', status: 'unchecked', evidence: 'ran out of time' }, { id: 'd2', status: 'pass', evidence: 'fixed' }] },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', String(h.store.meta.stopReason));
+    assert.equal(h.finalPrompts.length, 2);
+    const [d1, d2] = h.store.meta.dod;
+    assert.equal(d1.status, 'unknown', 'fix tasks ran since the earlier pass, so it is unknown now');
+    assert.equal(d1.evidence, 'Earlier round: pass: exists. Not re-checked: ran out of time');
+    assert.equal(d2.status, 'pass');
+    assert.deepEqual(h.store.meta.finalVerify?.notChecked, [], 'round 2 left nothing over; round 1’s list is gone');
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /❔ out\.txt exists\n {2}- note: Earlier round: pass: exists\. Not re-checked: ran out of time/);
+    assert.doesNotMatch(report, /an old leftover/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a round that delivers no report clears the previous round’s leftovers (they described an older branch)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt)) {
+        board.add([task('fix d2')]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title === 'fix d2' ? 'fixed.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'fail', evidence: 'lacks ready' }], notChecked: ['an old leftover'] } : 'no-report'),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', String(h.store.meta.stopReason));
+    assert.equal(h.store.meta.finalVerify, undefined);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /an old leftover/);
+  } finally {
+    h.cleanup();
+  }
+});

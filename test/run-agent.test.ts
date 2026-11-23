@@ -11,7 +11,7 @@ import { describeServer, waitForServer } from '../src/server.js';
 import { FakeAgent, sleep } from './helpers/fake-agent.js';
 
 const budgets = (o: Partial<RunBudgets> = {}): RunBudgets => ({ outputTokens: 250, toolCalls: 100, wallClockMs: 60_000, steerAt: 0.75, finalizeGraceMs: 150, ...o });
-const setup = () => ({ sink: { calls: 0 }, guard: { finalizing: false } });
+const setup = () => ({ sink: { calls: 0 }, guard: { finalizing: false } as { finalizing: boolean; stopping?: boolean } });
 
 test('finishes normally: usage counted, no steer, no nudge', async () => {
   const { sink, guard } = setup();
@@ -384,4 +384,68 @@ test('describeServer: the model’s advertised efforts and the server version; w
     srv.close();
   }
   assert.deepEqual(await describeServer('http://127.0.0.1:1', 'qwen', { timeoutMs: 500, version: async () => undefined }), { version: undefined, efforts: undefined, defaultEffort: undefined }, 'server down');
+});
+
+test('a budget abort waits while the result tool is being written; without the hold the verdict is lost', async () => {
+  const run = async (resultTool: string) => {
+    const { guard } = setup();
+    let reported = false;
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t !== 'go') return; // the finalize prompt: nothing more to do
+      await sleep(10);
+      ag.startToolCall('report_dod'); // starts writing the verdict (run A: killed mid-write)
+      await sleep(150); // well past the 40 ms budget
+      log.push(ag.aborted ? 'aborted mid-verdict' : 'verdict written');
+      if (ag.aborted) return;
+      ag.callTool('report_dod', 50);
+      reported = true;
+      ag.turnEnd();
+    });
+    const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9, wallClockMs: 40 }), isDone: () => reported, guard, tickMs: 5, resultTool });
+    return { log, reason: r.reason };
+  };
+  assert.deepEqual(await run('report_dod'), { log: ['verdict written'], reason: 'finished' }, 'held like write/edit');
+  assert.deepEqual((await run('finish_task')).log, ['aborted mid-verdict'], 'a tool that is not the session’s result tool is not held');
+});
+
+test('the save hold ends when the save itself ends: a long bash in the same message is not held', async () => {
+  const { guard } = setup();
+  let heldMs = -1;
+  const a = new FakeAgent(async (t, ag) => {
+    if (t !== 'go') return;
+    await sleep(5);
+    ag.callTool(['bash', 'write']); // one message, both run in parallel (pi's default)
+    await sleep(5);
+    ag.toolEnd('write'); // the file has landed; the bash goes on (review: an 8-min e2e run held a budget abort)
+    const t0 = Date.now();
+    await ag.idle(2000);
+    heldMs = Date.now() - t0;
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9, wallClockMs: 40 }), isDone: () => false, guard, tickMs: 5 });
+  assert.equal(r.reason, 'wallclock');
+  assert.ok(heldMs >= 0 && heldMs < 1000, `aborted during the bash, not held for it (${heldMs} ms)`);
+});
+
+test('the guard learns when the session is told to stop: a steer, the wrap-up stop, or finalizing', async () => {
+  const steered = setup();
+  const a = new FakeAgent(async (t, ag) => {
+    if (t !== 'go') return;
+    assert.equal(steered.guard.stopping, undefined, 'not before');
+    ag.turn(200); // 80% of 250 tokens: steered
+    assert.equal(steered.guard.stopping, true);
+    steered.sink.calls++;
+  });
+  await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => steered.sink.calls > 0, guard: steered.guard, tickMs: 5 });
+
+  const soft = setup();
+  const stop = new AbortController();
+  stop.abort();
+  const b = new FakeAgent(async (t, ag) => {
+    if (t !== 'go') return;
+    ag.turn(10);
+    assert.equal(soft.guard.stopping, true, 'wrap-up began');
+    soft.sink.calls++;
+  });
+  await runAgent(b, { prompt: 'go', budgets: budgets(), isDone: () => soft.sink.calls > 0, guard: soft.guard, tickMs: 5, softStop: stop.signal, softGraceMs: 1000 });
 });

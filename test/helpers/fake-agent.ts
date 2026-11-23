@@ -40,10 +40,14 @@ export class FakeAgent implements AgentLike {
   startToolCall(name = 'write') {
     this.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, partial: { content: [{ type: 'toolCall', name }] } } });
   }
-  /** An assistant message that ends with a call to `name`; its tool runs until `turnEnd()`. */
-  callTool(name: string, output = 100) {
-    this.turn(output, { stopReason: 'toolUse', content: [{ type: 'toolCall', name, arguments: {} }] });
-    this.emit({ type: 'tool_execution_start', toolName: name });
+  /** An assistant message that ends with calls to `names` (run in parallel, like pi's default); each runs until `toolEnd()` or `turnEnd()`. */
+  callTool(name: string | string[], output = 100) {
+    const names = Array.isArray(name) ? name : [name];
+    this.turn(output, { stopReason: 'toolUse', content: names.map((n) => ({ type: 'toolCall', id: `call-${n}`, name: n, arguments: {} })) });
+    for (const n of names) this.emit({ type: 'tool_execution_start', toolName: n, toolCallId: `call-${n}` });
+  }
+  toolEnd(name: string) {
+    this.emit({ type: 'tool_execution_end', toolName: name, toolCallId: `call-${name}`, isError: false });
   }
   turnEnd() {
     this.emit({ type: 'turn_end' });

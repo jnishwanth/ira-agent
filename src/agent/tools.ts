@@ -311,14 +311,20 @@ export function makeVerdictTool(sink: VerdictSink): ToolDefinition {
 // ---------------------------------------------------------------------------------------------
 
 export interface DodReport {
-  items: Array<{ id: string; status: 'pass' | 'fail'; evidence: string }>;
+  items: Array<{ id: string; status: 'pass' | 'fail' | 'unchecked'; evidence: string }>;
+  /** Checks it meant to do but did not get to (time ran out or it was told to stop). Shown in RUN_REPORT.md. */
+  notChecked?: string[];
 }
 export interface DodSink {
   report?: DodReport;
   calls: number;
 }
 
-export function makeDodTool(sink: DodSink): ToolDefinition {
+/**
+ * `when` is the session's guard state: `unchecked` is accepted only once the session has been told to stop, so a
+ * verifier with time left cannot skip the work by marking everything unchecked (review, Nov 24).
+ */
+export function makeDodTool(sink: DodSink, when: { stopping?: boolean; finalizing?: boolean }): ToolDefinition {
   return defineTool({
     name: 'report_dod',
     label: 'Report done-criteria',
@@ -327,16 +333,24 @@ export function makeDodTool(sink: DodSink): ToolDefinition {
       items: Type.Array(
         Type.Object({
           id: Type.String({ description: 'The criterion id, e.g. d1.' }),
-          status: StringEnum(['pass', 'fail'] as const, { description: 'pass only with concrete evidence you observed yourself.' }),
-          evidence: Type.String({ description: 'What you ran or read, and what you saw. For a fail, say precisely what is wrong.' }),
+          status: StringEnum(['pass', 'fail', 'unchecked'] as const, {
+            description: 'pass only with concrete evidence you observed yourself. unchecked if you did not get to check it before you had to stop: never guess pass or fail.',
+          }),
+          evidence: Type.String({ description: 'What you ran or read, and what you saw. For a fail, say precisely what is wrong. For unchecked, what is left to check.' }),
         }),
         { minItems: 1 },
+      ),
+      notChecked: Type.Optional(
+        Type.Array(Type.String(), { description: 'Checks you meant to do but did not get to (time ran out or you were told to stop), each specific: what to check and where (e.g. a cited URL and the claim it should support).' }),
       ),
     }),
     async execute(_id, p) {
       sink.calls++;
       if (sink.report) return text('A report was already recorded.', { terminate: true });
-      sink.report = { items: p.items.map((i) => ({ id: i.id.trim(), status: i.status as 'pass' | 'fail', evidence: i.evidence.trim() })) };
+      const unchecked = p.items.filter((i) => i.status === 'unchecked').map((i) => i.id.trim());
+      if (unchecked.length && !when.stopping && !when.finalizing)
+        return text(`Not recorded: you still have time, and unchecked is only for criteria you could not get to before being told to stop. Check ${unchecked.join(', ')} now, then call report_dod again with pass or fail for each.`);
+      sink.report = { items: p.items.map((i) => ({ id: i.id.trim(), status: i.status as DodReport['items'][number]['status'], evidence: i.evidence.trim() })), notChecked: normalizeList(p.notChecked) };
       return text('Recorded.', { terminate: true });
     },
   }) as unknown as ToolDefinition;
@@ -350,6 +364,8 @@ export interface Finding {
 }
 export interface FindingsSink {
   findings?: Finding[];
+  /** What it meant to try but did not get to (time ran out or it was told to stop). Shown in RUN_REPORT.md. */
+  notChecked?: string[];
   calls: number;
 }
 
@@ -368,11 +384,15 @@ export function makeFindingsTool(sink: FindingsSink): ToolDefinition {
         }),
         { maxItems: 8 },
       ),
+      notChecked: Type.Optional(
+        Type.Array(Type.String(), { description: 'What you meant to try but did not get to (time ran out or you were told to stop), each specific: what to try and where.' }),
+      ),
     }),
     async execute(_id, p) {
       sink.calls++;
       if (sink.findings) return text('Findings were already recorded.', { terminate: true });
       sink.findings = p.findings.map((f) => ({ title: f.title.trim(), severity: f.severity as Finding['severity'], evidence: f.evidence.trim(), fix: f.fix.trim() }));
+      sink.notChecked = normalizeList(p.notChecked);
       return text('Recorded.', { terminate: true });
     },
   }) as unknown as ToolDefinition;

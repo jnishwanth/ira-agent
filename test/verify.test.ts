@@ -156,3 +156,25 @@ test('touchesError + update_task: a work task cannot be edited into having no to
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('report_dod accepts unchecked criteria (only once told to stop) and a notChecked list; report_findings keeps notChecked', async () => {
+  const { makeDodTool, makeFindingsTool } = await import('../src/agent/tools.js');
+  const dod: { report?: any; calls: number } = { calls: 0 };
+  const state = { stopping: false, finalizing: false };
+  const tool = makeDodTool(dod, state) as any;
+  const args = { items: [{ id: ' d1 ', status: 'unchecked', evidence: ' ran out of time ' }, { id: 'd2', status: 'pass', evidence: 'ok' }], notChecked: ['  open the cited URL  '] };
+  const early = await tool.execute('1', args);
+  assert.equal(dod.report, undefined, 'with time left, unchecked is refused and nothing is recorded');
+  assert.notEqual(early.terminate, true, 'the session goes on so it can check');
+  assert.match(early.content[0].text, /Check d1 now/);
+  state.stopping = true; // runAgent steered it, or wrap-up began
+  const late = await tool.execute('2', args);
+  assert.equal(late.terminate, true);
+  assert.deepEqual(dod.report, { items: [{ id: 'd1', status: 'unchecked', evidence: 'ran out of time' }, { id: 'd2', status: 'pass', evidence: 'ok' }], notChecked: ['open the cited URL'] });
+  const old: { report?: any; calls: number } = { calls: 0 };
+  await (makeDodTool(old, { stopping: false, finalizing: false }) as any).execute('1', { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }] });
+  assert.deepEqual(old.report.notChecked, [], 'no leftovers given: an empty list');
+  const red: { findings?: any; notChecked?: string[]; calls: number } = { calls: 0 };
+  await (makeFindingsTool(red) as any).execute('1', { findings: [], notChecked: ['fuzz the parser'] });
+  assert.deepEqual([red.findings, red.notChecked], [[], ['fuzz the parser']]);
+});

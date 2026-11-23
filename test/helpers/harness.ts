@@ -24,8 +24,10 @@ export type WorkerScript = (task: Task, cwd: string, ctx: { attempt: number; pro
 export type VerifierOutcome = Partial<Verdict> | 'server-error' | 'no-verdict';
 export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string }) => Promise<VerifierOutcome> | VerifierOutcome;
 
-export type FinalVerifierScript = (ctx: { call: number; prompt: string; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
-export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string }) => Promise<Finding[] | 'no-report'> | Finding[] | 'no-report';
+/** `text` is the message the fake received (the first prompt, or with `finalVerifierHearsAll` also the steer/finalize/nudge texts). */
+export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
+export type RedTeamOutcome = Finding[] | { findings: Finding[]; notChecked: string[] } | 'no-report';
+export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string }) => Promise<RedTeamOutcome> | RedTeamOutcome;
 
 /** A final-verifier script that passes every criterion. */
 export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.dod.map((d) => ({ id: d.id, status: 'pass' as const, evidence: `verified ${d.id}` })) });
@@ -33,6 +35,8 @@ export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.
 export interface HarnessOptions {
   /** Enables final verification of the done-criteria; omit to leave it disabled. */
   finalVerifier?: FinalVerifierScript;
+  /** Call the final-verifier script for every message, not only the first prompt (e.g. one that answers only when finalized). */
+  finalVerifierHearsAll?: boolean;
   /** Enables the red-team pass; omit to leave it disabled. */
   redTeam?: RedTeamScript;
   /** Enables the verifier; called once per verification. Omit to leave the verifier disabled. */
@@ -116,8 +120,8 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       const call = h.finalPrompts.length;
       let report: DodReport | undefined;
       const agent = new FakeAgent(async (text, ag) => {
-        if (text !== prompt) return;
-        const out = await o.finalVerifier!({ call, prompt, cwd, store, board });
+        if (text !== prompt && !o.finalVerifierHearsAll) return;
+        const out = await o.finalVerifier!({ call, prompt, text, agent: ag, cwd, store, board });
         ag.tool();
         ag.turn(40);
         if (out !== 'no-report') report = out;
@@ -128,14 +132,16 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       h.redPrompts.push(prompt);
       const call = h.redPrompts.length;
       let findings: Finding[] | undefined;
+      let notChecked: string[] | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return;
         const out = await o.redTeam!({ call, prompt, cwd });
         ag.tool();
         ag.turn(40);
-        if (out !== 'no-report') findings = out;
+        if (Array.isArray(out)) findings = out;
+        else if (out !== 'no-report') ({ findings, notChecked } = out);
       });
-      return { agent, guard: { finalizing: false }, findings: () => findings, sessionFile: () => `fake-redteam-${call}.jsonl`, dispose() {} };
+      return { agent, guard: { finalizing: false }, findings: () => findings, notChecked: () => notChecked, sessionFile: () => `fake-redteam-${call}.jsonl`, dispose() {} };
     },
     async verifier({ task, cwd, prompt }): Promise<VerifierHandle> {
       h.verifierPrompts.push(prompt);

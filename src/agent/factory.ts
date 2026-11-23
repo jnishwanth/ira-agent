@@ -63,7 +63,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: FINAL_VERIFIER_SYSTEM,
         tools: INSPECTOR_TOOLS,
-        customTools: [makeDodTool(sink)],
+        customTools: [makeDodTool(sink, guard.state)],
         extensions: [guard.extension],
         web: true,
         name: `final-verify-${Date.now()}`,
@@ -84,7 +84,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: true,
         name: `red-team-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, findings: () => sink.findings, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, findings: () => sink.findings, notChecked: () => sink.notChecked, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async planner({ cwd }) {
