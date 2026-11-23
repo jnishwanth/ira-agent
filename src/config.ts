@@ -16,7 +16,8 @@ export interface IraConfig {
   /**
    * Parallel agent loops. Splash serves requests concurrently, but how much a second one adds depends on the version
    * (`ira stats`, net output tok/s by requests in flight): before 1.7.0, 1 → 2 gave +61-72% (Nov 15-16); on 1.7.0 only
-   * +2-13% (Nov 23, two 1 h runs), so a second worker there mostly splits the same throughput.
+   * +2-13% (Nov 23, two 1 h runs), so a second worker there mostly splits the same throughput; on 1.7.1, +26%
+   * (37.2 -> 47.0 tok/s, Nov 24, one 1 h run, run 2026-11-24-0344). It moves with the Splash version: re-check with `ira stats`.
    */
   workers: number;
   maxAttempts: number;
