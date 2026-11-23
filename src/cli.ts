@@ -165,7 +165,7 @@ export async function runCli(argv: string[]): Promise<void> {
     .option('--repo <path>', 'work on a git repo: IRA uses its own branch and worktree, never your checkout')
     .option('--until <HH:MM>', 'wall-clock deadline (next occurrence)')
     .option('--max-time <duration>', 'run for at most this long (default 8h)')
-    .option('--workers <n>', 'parallel workers (default 2; Splash decodes serially, so more rarely helps)')
+    .option('--workers <n>', 'parallel workers (default 2; on Splash 1.7 a second request in flight adds only ~2-13% throughput, so more rarely helps)')
     .option('--check <cmd>', 'shell command that must pass before work is accepted (e.g. "npm test")')
     .option('--no-preflight', 'skip the interactive questions and plan approval; the planner plans on its own')
     .option('--foreground', 'run attached to this terminal instead of in the background')
