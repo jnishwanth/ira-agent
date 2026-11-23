@@ -79,8 +79,9 @@ export const DEFAULT_CONFIG: IraConfig = {
   thinking: {
     preflight: { level: 'medium', budget: 4096 },
     // Kept at high (A/B Nov 23, Splash 1.7.0, runs 2026-11-23-0716 vs -0846): medium cut planner thinking per turn 59%,
-    // but that was only ~5k tokens (~2.6 min of a 1 h run, total output unchanged), and its specs got vaguer: no report
-    // structure (the answer ended up last) and no citation-verification task. The planner's output shapes every session.
+    // ~2.6 min in that 1 h run; extrapolated to earlier multi-hour runs, 3-12% of model time, scaling with how often the
+    // planner is called. Its specs got vaguer (no report structure, so the answer ended up last; no citation-verification
+    // task), and that cost scales with planner calls too: every spec steers hours of worker time.
     planner: { level: 'high', budget: 8192 },
     worker: { level: 'medium', budget: 4096 },
     verifier: { level: 'low', budget: 2048 },
