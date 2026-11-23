@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, wrapUpTexts, type RunBudgets } from '../src/agent/run-agent.js';
-import { isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
+import { BLOCK_REASONS, isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
 import { describeServer, waitForServer } from '../src/server.js';
 import { FakeAgent, sleep } from './helpers/fake-agent.js';
@@ -168,8 +168,8 @@ test('waitForServer: returns true when it comes back, false after maxMs or abort
 });
 
 // ------------------------------------------------------------------------ guard
-function guardHarness(root: string) {
-  const g = makeGuard({ root, denyBash: DEFAULT_CONFIG.guard.denyBash });
+function guardHarness(root: string, finalizeTools?: string[]) {
+  const g = makeGuard({ root, denyBash: DEFAULT_CONFIG.guard.denyBash, finalizeTools });
   let handler: (e: any) => any = () => undefined;
   g.extension({ on: (_ev: string, h: any) => (handler = h) } as any);
   return { ...g, call: (toolName: string, input: Record<string, unknown>) => handler({ toolName, input }) };
@@ -211,6 +211,17 @@ test('guard: while finalizing only finish_task is allowed', () => {
   assert.equal(g.call('read', { path: 'x' }).block, true);
   assert.match(g.call('bash', { command: 'ls' }).reason, /finish_task/);
   assert.equal(g.call('finish_task', {}), undefined);
+});
+
+test('guard: an inspector being finalized is told to call its own result tool, never finish_task (which it does not have)', () => {
+  const g = guardHarness(fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')), ['report_dod']);
+  assert.match(g.call('bash', { command: 'git push origin main' }).reason, /report it in report_dod\.$/);
+  g.state.finalizing = true;
+  const r = g.call('bash', { command: 'ls' });
+  assert.match(r.reason, /call report_dod now/);
+  assert.doesNotMatch(r.reason, /finish_task/);
+  assert.ok(r.reason.startsWith(BLOCK_REASONS.budget), 'ira stats still classifies it as a budget block');
+  assert.equal(g.call('report_dod', {}), undefined);
 });
 
 test('isInside / resolveForWrite basics', () => {

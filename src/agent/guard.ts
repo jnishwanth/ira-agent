@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
 
 export interface GuardState {
-  /** Set by the watchdog when the budget is spent: only `finish_task` may run. */
+  /** Set by the watchdog when the budget is spent: only the session's result tool (`finalizeTools`) may run. */
   finalizing: boolean;
   /** Set by the watchdog once the session is told to stop (steered, wrap-up, or finalizing). report_dod accepts `unchecked` only then. */
   stopping?: boolean;
@@ -62,6 +62,9 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
   const root = real(opts.root);
   const deny = opts.denyBash.map((s) => new RegExp(s, 'i'));
   const finalizeTools = new Set(opts.finalizeTools ?? ['finish_task']);
+  // Name the session's own result tool: the final verifier, verifier and red team have no finish_task. Until wrap-up
+  // final verification got a real finalize step (Nov 24) this message never reached them; now it can, mid graceful stop.
+  const resultTool = [...finalizeTools][0];
 
   const block = (tool: string, detail: string, reason: string) => {
     state.blocked.push({ tool, detail: detail.slice(0, 200), reason });
@@ -74,14 +77,14 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
       const input = (event.input ?? {}) as Record<string, unknown>;
 
       if (state.finalizing && !finalizeTools.has(tool)) {
-        return block(tool, tool, `${BLOCK_REASONS.budget} Do not call any other tool: call finish_task now with what you have.`);
+        return block(tool, tool, `${BLOCK_REASONS.budget} Do not call any other tool: call ${resultTool} now with what you have.`);
       }
 
       if (tool === 'bash') {
         const cmd = String(input.command ?? '');
         const hit = deny.find((r) => r.test(cmd));
         if (hit) {
-          return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in finish_task.`);
+          return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in ${resultTool}.`);
         }
       }
 
