@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Command } from 'commander';
 import { Board } from './board.js';
-import { iraHome, loadConfig, resolveModel } from './config.js';
+import { iraHome, loadConfig, resolveModel, thinkingOverrides } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
 import { Journal, missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
@@ -77,6 +77,8 @@ interface StartOptions {
 async function startRun(objective: string, o: StartOptions): Promise<number> {
   const home = iraHome();
   const cfg = loadConfig(home);
+  const overrides = thinkingOverrides(cfg);
+  if (overrides.length) console.error(`note: thinking differs from the defaults (${path.join(home, 'config.json')}): ${overrides.join(', ')}`);
   const model = resolveModel(cfg);
   if (!(await isServerUp(model.serverUrl))) {
     console.error(`The model server is not ready at ${model.serverUrl}/ready.\nStart it first (e.g. \`splash serve --model ${model.id}\`) and retry.`);

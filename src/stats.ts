@@ -12,13 +12,14 @@ import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
 import { RunStore, runPaths } from './run.js';
+import { X509Certificate } from "node:crypto";
 
 export const ERROR_KINDS = ['validation', 'blocked', 'aborted', 'no-match', 'exit', 'other'] as const;
 /** validation/blocked/aborted/no-match are tool-use problems; `exit` (bash non-zero) is often the model doing its job (a failing test). */
 export type ErrorKind = (typeof ERROR_KINDS)[number];
 
 export const PAGE_OUTCOMES = ['ok', 'thin', 'not-found', 'blocked', 'server', 'no-response', 'other', 'unknown'] as const;
-/** Why a fetched page failed. `unknown`: saved before the web extension recorded HTTP codes. */
+/** How a fetched page turned out. `unknown`: not ok, but the reason was not recorded (older web extension versions). */
 export type PageOutcome = (typeof PAGE_OUTCOMES)[number];
 
 export type StatsRole = Role | 'unknown';
@@ -26,6 +27,25 @@ export const ROLE_ORDER: StatsRole[] = ['preflight', 'planner', 'worker', 'verif
 
 /** [start, end] in epoch ms. */
 export type Interval = [number, number];
+/** One assistant turn: when it ran (epoch ms) and how many tokens it generated. */
+export interface Span {
+  start: number;
+  end: number;
+  output: number;
+}
+/** One concurrency level: time with `k` requests in flight, and the output tokens produced meanwhile. */
+export interface Level {
+  k: number;
+  ms: number;
+  tokens: number;
+}
+
+/** What a daemon ran with, from its `daemon_start` event. Runs from before this was recorded have none. */
+export interface RunSetup {
+  thinking?: Partial<Record<Role, { level: string; budget: number }>>;
+  model?: { provider: string; id: string };
+  server?: { version?: string; efforts?: string[]; defaultEffort?: string };
+}
 
 export interface SessionStats {
   turns: number;
@@ -35,7 +55,7 @@ export interface SessionStats {
   /** Thinking tokens (counted inside `output`). Undefined when the provider never reported them: shown as n/a, not 0%. */
   reasoning?: number;
   thinkingLevel?: string;
-  intervals: Interval[];
+  spans: Span[];
   toolCalls: number;
   errors: Record<ErrorKind, number>;
   /** Same tool, same arguments AND same result as an earlier call in the session: nothing new was learned. */
@@ -43,7 +63,10 @@ export interface SessionStats {
   pages: Record<PageOutcome, number>;
 }
 
-export interface RoleStats extends Omit<SessionStats, 'intervals' | 'thinkingLevel'> {
+export interface RoleStats extends Omit<
+  SessionStats,
+  "spans" | "thinkingLevel"
+> {
   sessions: number;
   thinkingLevels: string[];
 }
@@ -59,11 +82,38 @@ export interface RunStats {
   tasks: { done: number; retry: number; failed: number; requeued: number };
   total: RoleStats;
   roles: Partial<Record<StatsRole, RoleStats>>;
+  /** Time and output per number of requests in flight (k = 1, 2, …): does more concurrency add throughput? */
+  concurrency: Level[];
+  /** The first daemon's setup. `setupChanged`: a resumed daemon ran with a different one. */
+  setup?: RunSetup;
+  setupChanged: boolean;
 }
 
-const zeros = <K extends string>(keys: readonly K[]) => Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
-const emptySession = (): SessionStats => ({ turns: 0, input: 0, output: 0, cacheRead: 0, intervals: [], toolCalls: 0, errors: zeros(ERROR_KINDS), wastedRepeats: 0, pages: zeros(PAGE_OUTCOMES) });
-const emptyRole = (): RoleStats => ({ sessions: 0, turns: 0, input: 0, output: 0, cacheRead: 0, toolCalls: 0, errors: zeros(ERROR_KINDS), wastedRepeats: 0, pages: zeros(PAGE_OUTCOMES), thinkingLevels: [] });
+const zeros = <K extends string>(keys: readonly K[]) =>
+  Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
+const emptySession = (): SessionStats => ({
+  turns: 0,
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  spans: [],
+  toolCalls: 0,
+  errors: zeros(ERROR_KINDS),
+  wastedRepeats: 0,
+  pages: zeros(PAGE_OUTCOMES),
+});
+const emptyRole = (): RoleStats => ({
+  sessions: 0,
+  turns: 0,
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  toolCalls: 0,
+  errors: zeros(ERROR_KINDS),
+  wastedRepeats: 0,
+  pages: zeros(PAGE_OUTCOMES),
+  thinkingLevels: [],
+});
 
 /** JSON with object keys sorted, so `{a,b}` and `{b,a}` arguments count as the same call. */
 const stable = (v: unknown): string =>
@@ -107,26 +157,74 @@ export function roleFromFolder(name: string): StatsRole {
 }
 
 /**
- * Total time covered by at least one interval. Overlapping intervals count once: with K sessions sharing one serial
- * model, a turn's duration includes time spent queued behind other sessions, so summing them overcounts.
+ * Total time covered by at least one interval. Overlapping intervals count once: K sessions share one model server,
+ * so summing their turns counts the shared time K times (3.5 h for a 1.9 h run). Empty, reversed and NaN intervals are ignored.
  */
 export function busyMs(intervals: Interval[]): number {
-  if (intervals.length === 0) {
-    return 0;
-  }
-  const sortedIntervals = [...intervals].sort((a, b) => a[0] - b[0]);
-  let ms = 0;
-  // Plain numbers, not a reference to an interval: merging must not write into the caller's tuples.
-  let [start, end] = sortedIntervals[0];
-  for (const i of sortedIntervals) {
-    if (end < i[0]) {
-      ms += end - start;
-      [start, end] = i;
-    } else {
-      end = Math.max(i[1], end);
+  // !(b > a) also drops NaN, which `b <= a` would let through. filter() returns a new array, so sorting it leaves
+  // the caller's order alone, and the tuples themselves are only read.
+  const valid = intervals.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let covered = -Infinity; // everything before this is already counted
+  for (const [a, b] of valid) {
+    const from = Math.max(a, covered); // only the part past what is already covered is new
+    if (b > from) {
+      total += b - from;
+      covered = b;
     }
   }
-  return ms + end - start;
+  return total;
+}
+
+/**
+ * Time spent with k = 1, 2, 3, … requests in flight (across all sessions), and the output tokens produced meanwhile;
+ * tokens / ms at a level is the net output rate at that concurrency. On the Splash used Nov 15-16 a turn decoded at
+ * ~33 tok/s alone and ~22 while another overlapped it, so it serves requests concurrently; this measures how much
+ * that adds, without thresholds. The logs give each turn's start, end and token count but not when its tokens arrived,
+ * so a turn's tokens are spread evenly over its duration (its prefill and any queueing really come first).
+ * Sorted by k; idle time (k = 0) is left out, and so are zero-length spans. Σ ms equals busyMs of the same spans.
+ */
+export function concurrency(spans: Span[]): Level[] {
+  // Each span adds its rate while in flight: +1 request and +rate at its start, -1 and -rate at its end.
+  const events: Array<{ time: number; dk: 1 | -1; rate: number }> = [];
+  for (const s of spans) {
+    if (!(s.end > s.start)) continue; // zero-length, reversed or NaN: no duration to spread tokens over
+    const rate = s.output / (s.end - s.start);
+    events.push({ time: s.start, dk: 1, rate }, { time: s.end, dk: -1, rate: -rate });
+  }
+  events.sort((a, b) => a.time - b.time); // our own array: sort in place
+
+  const levels = new Map<number, Level>();
+  let k = 0;
+  let rate = 0;
+  let prev = -Infinity; // nothing is in flight before the first event, so that stretch is never booked
+  for (const e of events) {
+    // Everything since the previous event ran at the current k and rate: book it before this event changes them.
+    const ms = e.time - prev;
+    if (k > 0 && ms > 0) {
+      const level = levels.get(k) ?? { k, ms: 0, tokens: 0 };
+      level.ms += ms;
+      level.tokens += rate * ms;
+      levels.set(k, level);
+    }
+    k += e.dk;
+    // Adding and subtracting float rates leaves residue; idle moments reset it so it cannot build up over a run.
+    rate = k === 0 ? 0 : rate + e.rate;
+    prev = e.time;
+  }
+  return [...levels.values()].sort((a, b) => a.k - b.k);
+}
+
+/** The part of a turn inside [from, to], keeping the same share of its tokens (they are spread evenly, see concurrency). */
+function clipSpan(t: Span, from: number, to: number): Span {
+  const start = Math.max(t.start, from);
+  const end = Math.min(t.end, to);
+  const len = t.end - t.start;
+  return {
+    start,
+    end,
+    output: len > 0 && end > start ? (t.output * (end - start)) / len : 0,
+  };
 }
 
 /** Parse one pi session file (JSONL lines). Unparsable lines are skipped: a live run's last line may be half-written. */
@@ -154,7 +252,8 @@ export function readSession(lines: string[]): SessionStats {
       // message.timestamp is when the request started; the entry's timestamp is when the message was written (its end).
       const start = Number(m.timestamp);
       const end = Date.parse(e.timestamp);
-      if (Number.isFinite(start) && Number.isFinite(end) && end >= start) s.intervals.push([start, end]);
+      if (Number.isFinite(start) && Number.isFinite(end) && end >= start)
+        s.spans.push({ start, end, output: u.output ?? 0 });
       for (const c of m.content ?? []) {
         if (c?.type !== 'toolCall') continue;
         s.toolCalls++;
@@ -169,7 +268,16 @@ export function readSession(lines: string[]): SessionStats {
         if (seen.has(key)) s.wastedRepeats++;
         else seen.add(key);
       }
-      if (m.toolName === 'web_fetch') for (const p of m.details?.pages ?? []) s.pages[pageOutcome(p)]++;
+      if (m.toolName === 'web_fetch') {
+        const d = m.details ?? {};
+        if (Array.isArray(d.pages)) for (const p of d.pages) s.pages[pageOutcome(p)]++;
+        else if (typeof d.total === 'number') {
+          // Before per-page statuses (Nov 15 13:55 and earlier) only the counts were saved: ok, and not ok for an unrecorded reason.
+          const ok = typeof d.ok === 'number' ? d.ok : 0;
+          s.pages.ok += ok;
+          s.pages.unknown += Math.max(0, d.total - ok);
+        }
+      }
     }
   }
   return s;
@@ -222,12 +330,12 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
 
   const total = emptyRole();
   const roles: Partial<Record<StatsRole, RoleStats>> = {};
-  const intervals: Interval[] = [];
+  const spans: Span[] = [];
   for (const folder of entries(p.sessions, true)) {
     const role = roleOf.get(folder) ?? roleFromFolder(folder);
     for (const file of entries(path.join(p.sessions, folder), false)) {
       const s = readSession(lines(path.join(p.sessions, folder, file)));
-      intervals.push(...s.intervals);
+      spans.push(...s.spans);
       addTo((roles[role] ??= emptyRole()), s);
       addTo(total, s);
     }
@@ -243,10 +351,34 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const wallMs = Number.isFinite(start) && Number.isFinite(end) ? end - start : undefined;
   // Busy time is measured over the wall-clock window, so busy ≤ wall. Preflight runs before daemon_start: counting it
   // made the Nov 16 run (1h54m wall) look 2h00m busy, though only 110.6 of its 121 busy minutes were inside the run.
-  const inWindow = (i: Interval): Interval => (wallMs === undefined ? [i[0], i[1]] : [Math.max(i[0], start), Math.min(i[1], end)]);
-  const busy = busyMs(intervals.map(inWindow).filter(([a, b]) => b > a));
+  const inWindow = spans
+    .map((t) => (wallMs === undefined ? t : clipSpan(t, start, end)))
+    .filter((t) => t.end > t.start);
+  const busy = busyMs(inWindow.map((t): Interval => [t.start, t.end]));
 
-  return { id: meta.id, objective: meta.objective, status: meta.status, wallMs, busyMs: busy, tasks, total, roles };
+  // Recorded on every daemon start (a resumed daemon reloads config.json and reconnects to the server).
+  const setups = events
+    .filter((e) => e.type === "daemon_start" && e.thinking)
+    .map((e): RunSetup => ({
+      thinking: e.thinking,
+      model: e.model,
+      server: e.server,
+    }));
+  const setupChanged = setups.some((x) => stable(x) !== stable(setups[0]));
+
+  return {
+    id: meta.id,
+    objective: meta.objective,
+    status: meta.status,
+    wallMs,
+    busyMs: busy,
+    tasks,
+    total,
+    roles,
+    concurrency: concurrency(inWindow),
+    setup: setups[0],
+    setupChanged,
+  };
 }
 
 // ------------------------------------------------------------------------------------------- rendering
@@ -254,7 +386,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
 const tok = (n: number) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 const pct = (a: number | undefined, b: number) => (a === undefined || b === 0 ? 'n/a' : `${Math.round((100 * a) / b)}%`);
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
-const failed = (pages: Record<PageOutcome, number>) => PAGE_OUTCOMES.filter((k) => k !== 'ok' && k !== 'thin').reduce((a, k) => a + pages[k], 0);
+const notOk = (pages: Record<PageOutcome, number>) => PAGE_OUTCOMES.filter((k) => k !== 'ok').reduce((a, k) => a + pages[k], 0);
 
 type Row = [label: string, ...values: string[]];
 
@@ -263,30 +395,91 @@ export function renderStats(runs: RunStats[]): string {
   const rows: Row[] = [];
   const row = (label: string, f: (r: RunStats) => string) => rows.push([label, ...runs.map(f)]);
 
-  row('', (r) => clip(r.id, 30));
-  row('objective', (r) => clip(r.objective.replace(/\s+/g, ' '), 30));
-  row('status', (r) => r.status);
-  row('wall clock', (r) => (r.wallMs === undefined ? 'n/a' : formatDuration(r.wallMs)));
-  row('model busy', (r) => `${formatDuration(r.busyMs)}${r.wallMs ? ` (${pct(r.busyMs, r.wallMs)} of wall)` : ''}`);
-  row('output tok/s while busy', (r) => (r.busyMs > 0 ? (r.total.output / (r.busyMs / 1000)).toFixed(1) : 'n/a'));
+  row("", (r) => clip(r.id, 30));
+  row("objective", (r) => clip(r.objective.replace(/\s+/g, " "), 30));
+  row("status", (r) => r.status);
+  row("server", (r) => r.setup?.server?.version ?? "n/a");
+  if (runs.some((r) => r.setupChanged))
+    row("setup changed on resume", (r) => (r.setupChanged ? "yes" : "no"));
+  row("wall clock", (r) =>
+    r.wallMs === undefined ? "n/a" : formatDuration(r.wallMs),
+  );
+  row(
+    "model busy",
+    (r) =>
+      `${formatDuration(r.busyMs)}${r.wallMs ? ` (${pct(r.busyMs, r.wallMs)} of wall)` : ""}`,
+  );
+  row("output tok/s while busy", (r) =>
+    r.busyMs > 0 ? (r.total.output / (r.busyMs / 1000)).toFixed(1) : "n/a",
+  );
+  const ks = [
+    ...new Set(runs.flatMap((r) => r.concurrency.map((l) => l.k))),
+  ].sort((a, b) => a - b);
+  for (const k of ks) {
+    row(`${k} in flight`, (r) => {
+      const l = r.concurrency.find((x) => x.k === k);
+      return l && l.ms > 0
+        ? `${(l.tokens / (l.ms / 1000)).toFixed(1)} tok/s · ${formatDuration(l.ms)}`
+        : "—";
+    });
+  }
+  row("mean in flight", (r) => {
+    const ms = r.concurrency.reduce((a, l) => a + l.ms, 0);
+    return ms > 0
+      ? (r.concurrency.reduce((a, l) => a + l.k * l.ms, 0) / ms).toFixed(2)
+      : "n/a";
+  });
   row('tasks done/retry/failed', (r) => `${r.tasks.done}/${r.tasks.retry}/${r.tasks.failed}${r.tasks.requeued ? ` +${r.tasks.requeued} requeued` : ''}`);
   row('output tokens', (r) => tok(r.total.output));
   row('thinking share', (r) => pct(r.total.reasoning, r.total.output));
   row('prompt cache hit', (r) => pct(r.total.cacheRead, r.total.cacheRead + r.total.input));
-  row('web pages ok/thin/failed', (r) => `${r.total.pages.ok}/${r.total.pages.thin}/${failed(r.total.pages)}`);
-  for (const k of PAGE_OUTCOMES.filter((k) => k !== 'ok' && k !== 'thin' && runs.some((r) => r.total.pages[k] > 0))) {
-    row(`  failed: ${k === 'unknown' ? 'reason n/a' : k}`, (r) => String(r.total.pages[k]));
+  // ok / not ok is the one split every run can make: older runs recorded only how many pages were ok.
+  row('web pages ok / not ok', (r) => `${r.total.pages.ok} / ${notOk(r.total.pages)}`);
+  for (const k of PAGE_OUTCOMES.filter((k) => k !== 'ok' && runs.some((r) => r.total.pages[k] > 0))) {
+    row(`  not ok: ${k === 'unknown' ? 'reason n/a' : k}`, (r) => String(r.total.pages[k]));
   }
 
-  for (const role of ROLE_ORDER.filter((role) => runs.some((r) => r.roles[role]))) {
-    const of = (f: (s: RoleStats) => string) => (r: RunStats) => (r.roles[role] ? f(r.roles[role]!) : '—');
-    rows.push([`── ${role}`, ...runs.map(() => '')]);
-    row('sessions / turns', of((s) => `${s.sessions} / ${s.turns}`));
-    row('output tokens', of((s) => tok(s.output)));
-    row('thinking', of((s) => `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.join('/')})` : ''}`));
-    row('tool calls', of((s) => String(s.toolCalls)));
-    for (const k of ERROR_KINDS.filter((k) => runs.some((r) => (r.roles[role]?.errors[k] ?? 0) > 0))) row(`errors: ${k}`, of((s) => String(s.errors[k])));
-    if (runs.some((r) => (r.roles[role]?.wastedRepeats ?? 0) > 0)) row('wasted repeats', of((s) => String(s.wastedRepeats)));
+  for (const role of ROLE_ORDER.filter((role) =>
+    runs.some((r) => r.roles[role]),
+  )) {
+    const of = (f: (s: RoleStats) => string) => (r: RunStats) =>
+      r.roles[role] ? f(r.roles[role]!) : "—";
+    rows.push([`── ${role}`, ...runs.map(() => "")]);
+    row(
+      "sessions / turns",
+      of((s) => `${s.sessions} / ${s.turns}`),
+    );
+    row(
+      "output tokens",
+      of((s) => tok(s.output)),
+    );
+    row(
+      "thinking",
+      of(
+        (s) =>
+          `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.join("/")})` : ""}`,
+      ),
+    );
+    if (role !== "unknown" && runs.some((r) => r.setup?.thinking?.[role]))
+      row("thinking budget", (r) =>
+        String(r.setup?.thinking?.[role as Role]?.budget ?? "n/a"),
+      );
+    row(
+      "tool calls",
+      of((s) => String(s.toolCalls)),
+    );
+    for (const k of ERROR_KINDS.filter((k) =>
+      runs.some((r) => (r.roles[role]?.errors[k] ?? 0) > 0),
+    ))
+      row(
+        `errors: ${k}`,
+        of((s) => String(s.errors[k])),
+      );
+    if (runs.some((r) => (r.roles[role]?.wastedRepeats ?? 0) > 0))
+      row(
+        "wasted repeats",
+        of((s) => String(s.wastedRepeats)),
+      );
   }
 
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));

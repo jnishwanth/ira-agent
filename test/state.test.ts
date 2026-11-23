@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, validateConfig, writeRunAgentDir } from '../src/config.js';
+import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, thinkingOverrides, validateConfig, writeRunAgentDir } from '../src/config.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths } from '../src/run.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
@@ -238,4 +238,11 @@ test('missingDeliverables checks only path-like deliverables against the workspa
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('thinkingOverrides: names each thinking setting that differs from the defaults (printed at start, so a leftover config.json is noticed)', () => {
+  assert.deepEqual(thinkingOverrides(structuredClone(DEFAULT_CONFIG)), [], 'defaults: nothing to say');
+  const cfg = deepMerge(structuredClone(DEFAULT_CONFIG), { thinking: { planner: { level: 'medium' }, verifier: { budget: 1024 } } });
+  assert.deepEqual(thinkingOverrides(cfg), ['planner level=medium (default high)', 'verifier budget=1024 (default 2048)']);
+  assert.equal(cfg.thinking.planner.budget, 8192, 'overriding the level keeps the default budget (deepMerge)');
 });

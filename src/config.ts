@@ -68,6 +68,10 @@ export const DEFAULT_CONFIG: IraConfig = {
   workers: 2,
   maxAttempts: 2,
   model: {},
+  // The level is one sentence the Qwen3.8 chat template adds to the system prompt. `high` IS its `xhigh` (the template
+  // aliases it; Splash 1.7.0 offers low/medium/xhigh, default xhigh): "think carefully, validate key assumptions,
+  // consider plausible alternatives". `medium` adds nothing; `low` asks for brief thinking. The budget is the hard cap
+  // (thinking_token_budget) and rarely binds: 3% of planner turns, 1% of worker turns, 10% of verifier turns (Nov 15-16).
   thinking: {
     preflight: { level: 'medium', budget: 4096 },
     planner: { level: 'high', budget: 8192 },
@@ -118,6 +122,21 @@ export function deepMerge<T>(base: T, over: unknown): T {
   const out: Plain = { ...base };
   for (const [k, v] of Object.entries(over)) out[k] = k in out ? deepMerge(out[k], v) : v;
   return out as T;
+}
+
+/**
+ * Thinking settings that differ from the defaults, e.g. "planner level=medium (default high)". Printed when a run
+ * starts: an experiment's config.json left behind would otherwise change every later run without a word.
+ */
+export function thinkingOverrides(cfg: IraConfig): string[] {
+  const out: string[] = [];
+  for (const role of Object.keys(DEFAULT_CONFIG.thinking) as Role[]) {
+    const d = DEFAULT_CONFIG.thinking[role];
+    const c = cfg.thinking[role];
+    if (c.level !== d.level) out.push(`${role} level=${c.level} (default ${d.level})`);
+    if (c.budget !== d.budget) out.push(`${role} budget=${c.budget} (default ${d.budget})`);
+  }
+  return out;
 }
 
 export function validateConfig(c: IraConfig): string[] {

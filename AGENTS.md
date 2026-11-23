@@ -9,7 +9,7 @@ IRA is a general-purpose, long-running, unattended agent. A planner keeps a task
 - `npm run typecheck`: `tsc --noEmit` over `src/`, `bin/`, `test/`.
 - `npm run build`: compiles `src/` and `bin/` to `dist/`.
 - `npm start -- "<objective>" [--repo P] [--max-time 2h] [--check "npm test"] [--foreground]`: a real run. Needs a Splash server (`/ready`) and pi configured in `~/.pi/agent`.
-- `npm start -- stats [run...] [--json]`: per-run numbers (model busy time, thinking share, tool errors by kind, web pages by outcome), one column per run. Reads logs only; no model needed. Use it to judge any change against a live run.
+- `npm start -- stats [run...] [--json]`: per-run numbers (model busy time, net tok/s per number of requests in flight, thinking share, tool errors by kind, web pages by outcome, the setup each daemon ran with), one column per run. Reads logs only; no model needed. Use it to judge any change against a live run.
 - `test/live/*.ts` (`npm run spike:session`, `spike:sandbox`, ...) are manual spikes and benchmarks against the real model. They are not part of `npm test`. Never make unit tests depend on them.
 
 ## Layout
@@ -22,7 +22,7 @@ IRA is a general-purpose, long-running, unattended agent. A planner keeps a task
 - `src/workspace.ts`: all git operations (run branch, per-task worktrees, patches, serialized `integrate`).
 - `src/verify.ts`: deterministic gate (files changed, check command; baseline-aware run-level check).
 - `src/run.ts`: `RunMeta`, `RunStore`, run-directory paths. `src/config.ts` holds defaults, deep-merges `~/.ira/config.json`, validates, and resolves the model from pi's settings.
-- `src/journal.ts` writes the event log, journal and assumptions, and renders the report. `src/evidence.ts` keeps web search/fetch counts. `src/preflight.ts` runs the interactive plan approval. `src/stats.ts` derives `ira stats` at read time from pi's session JSONL and `events.jsonl`; IRA records facts (each session's role in a `session` event), never computed metrics.
+- `src/journal.ts` writes the event log, journal and assumptions, and renders the report. `src/evidence.ts` keeps web search/fetch counts. `src/preflight.ts` runs the interactive plan approval. `src/stats.ts` derives `ira stats` at read time from pi's session JSONL and `events.jsonl`; IRA records facts (each session's role in a `session` event; each daemon's thinking settings, model and Splash version on `daemon_start`), never computed metrics.
 - `src/sandbox.ts`: Seatbelt profile. `src/server.ts`: Splash health and waiting. `src/sleep.ts`: wake lock.
 - `src/agent/`: `session.ts` builds pi sessions per role, `factory.ts` sets per-role tool allowlists, `tools.ts` defines IRA's custom tools (finish_task, planner tools, verdict, report_dod, report_findings, ask_user, propose_plan), `run-agent.ts` enforces budgets (steer, abort, finalize), `guard.ts` is the tool-call firewall, `prompts.ts` holds the role prompts and prompt builders.
 - `test/helpers/`: `FakeAgent` and `makeHarness` (scripted planner, worker, verifier, final verifier and red team against real git in a tmp dir).

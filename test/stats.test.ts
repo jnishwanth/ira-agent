@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { createRun, runPaths } from '../src/run.js';
-import { busyMs, classifyError, collectRunStats, pageOutcome, readSession, renderStats, roleFromFolder } from '../src/stats.js';
+import { busyMs, classifyError, collectRunStats, concurrency, pageOutcome, readSession, renderStats, roleFromFolder, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -52,6 +52,82 @@ test('busyMs: the union of intervals (overlaps count once)', () => {
   assert.deepEqual(overlapping, [[0, 10], [5, 15], [12, 30]], 'merging does not write into the caller’s intervals');
 });
 
+const span = (start: number, end: number, output: number): Span => ({ start, end, output });
+/** Levels with token counts rounded, so float sums from rate × duration compare cleanly. */
+const rounded = (levels: Level[]) => levels.map((l) => ({ ...l, tokens: Math.round(l.tokens * 1000) / 1000 }));
+
+test('concurrency: time and tokens per number of requests in flight', () => {
+  assert.deepEqual(concurrency([]), []);
+  assert.deepEqual(rounded(concurrency([span(0, 10_000, 100)])), [{ k: 1, ms: 10_000, tokens: 100 }]);
+  // A: 10 tok/s over 0-10 s. B: 20 tok/s over 5-15 s. Alone 0-5 (50 tokens) and 10-15 (100), together 5-10 (5 × 30 = 150).
+  assert.deepEqual(rounded(concurrency([span(0, 10_000, 100), span(5_000, 15_000, 200)])), [{ k: 1, ms: 10_000, tokens: 150 }, { k: 2, ms: 5_000, tokens: 150 }]);
+  assert.deepEqual(rounded(concurrency([span(10_000, 20_000, 10), span(0, 10_000, 10)])), [{ k: 1, ms: 20_000, tokens: 20 }], 'touching is not overlapping; input order does not matter');
+  // Three at once inside 4-6 s: [0,10] ⊃ [2,8] ⊃ [4,6].
+  assert.deepEqual(rounded(concurrency([span(0, 10_000, 100), span(2_000, 8_000, 60), span(4_000, 6_000, 20)])).map(({ k, ms }) => [k, ms]), [[1, 4_000], [2, 4_000], [3, 2_000]], 'nested');
+  assert.deepEqual(concurrency([span(5_000, 5_000, 30)]), [], 'a zero-length span is left out');
+  assert.deepEqual(
+    rounded(concurrency([span(0, 10_000, 100), span(5_000, 5_000, 30), span(20_000, 30_000, 100)])),
+    [{ k: 1, ms: 20_000, tokens: 200 }],
+    'a zero-length span among others is left out too (its rate would be output / 0)',
+  );
+  const gap = concurrency([span(0, 1_000, 10), span(5_000, 6_000, 10)]);
+  assert.deepEqual(rounded(gap), [{ k: 1, ms: 2_000, tokens: 20 }], 'idle time between turns is not a level');
+
+  const input = [span(5_000, 15_000, 200), span(0, 10_000, 100)];
+  concurrency(input);
+  assert.deepEqual(input, [span(5_000, 15_000, 200), span(0, 10_000, 100)], 'the caller’s spans are left alone');
+});
+
+test('concurrency: conserves time (Σ ms = busyMs) and tokens (Σ tokens = Σ output) on a messy mix', () => {
+  let seed = 7;
+  const rnd = (n: number) => ((seed = (seed * 48271) % 2147483647) % n); // deterministic
+  const spans = Array.from({ length: 60 }, () => {
+    const start = rnd(100_000);
+    return span(start, start + 1 + rnd(20_000), rnd(2_000));
+  });
+  const levels = concurrency(spans);
+  assert.equal(levels.reduce((a, l) => a + l.ms, 0), busyMs(spans.map((t): [number, number] => [t.start, t.end])), 'time');
+  assert.ok(Math.abs(levels.reduce((a, l) => a + l.tokens, 0) - spans.reduce((a, t) => a + t.output, 0)) < 1e-6, 'tokens');
+  assert.deepEqual(levels.map((l) => l.k), [...levels.map((l) => l.k)].sort((a, b) => a - b), 'sorted by k');
+  assert.ok(levels.every((l) => l.ms > 0), 'no empty levels');
+});
+
+test('busyMs and concurrency: ignore empty, reversed and NaN input instead of subtracting or poisoning', () => {
+  assert.equal(busyMs([[10, 5], [20, 30]]), 10, 'a reversed interval is ignored, not subtracted');
+  assert.equal(busyMs([[Number.NaN, 5], [0, 3]]), 3);
+  assert.deepEqual(rounded(concurrency([span(Number.NaN, 5, 1), span(0, 10_000, 100), span(9_000, 2_000, 50)])), [{ k: 1, ms: 10_000, tokens: 100 }]);
+});
+
+test('busyMs and concurrency agree with a brute-force count of every millisecond (500 random cases)', () => {
+  let seed = 42;
+  const rnd = (n: number) => ((seed = (seed * 48271) % 2147483647) % n);
+  for (let c = 0; c < 500; c++) {
+    const spans = Array.from({ length: 1 + rnd(10) }, () => {
+      const start = rnd(200);
+      return span(start, start + rnd(80), rnd(400)); // some zero-length
+    });
+    // The reference: walk an integer timeline and count which spans cover each 1 ms cell.
+    const levels = new Map<number, Level>();
+    let busy = 0;
+    for (let t = 0; t < 300; t++) {
+      const on = spans.filter((x) => x.start <= t && t < x.end);
+      if (on.length === 0) continue;
+      busy++;
+      const l = levels.get(on.length) ?? { k: on.length, ms: 0, tokens: 0 };
+      l.ms++;
+      l.tokens += on.reduce((a, x) => a + x.output / (x.end - x.start), 0);
+      levels.set(on.length, l);
+    }
+    const expected = [...levels.values()].sort((a, b) => a.k - b.k);
+    assert.equal(busyMs(spans.map((x): [number, number] => [x.start, x.end])), busy, `case ${c}: busy`);
+    // Tokens are float sums taken in a different order (per stretch vs per 1 ms cell): compare within a tolerance.
+    // Rounding both sides would flip at boundaries (case 181: 504.48750000001 vs 504.48749999999).
+    const got = concurrency(spans);
+    assert.deepEqual(got.map(({ k, ms }) => [k, ms]), expected.map(({ k, ms }) => [k, ms]), `case ${c}: levels`);
+    got.forEach((l, i) => assert.ok(Math.abs(l.tokens - expected[i].tokens) < 1e-6, `case ${c}: tokens at k=${l.k}`));
+  }
+});
+
 test('classifyError: every kind, with blocked reasons taken from the real guard', () => {
   assert.equal(classifyError('web_search', 'Validation failed for tool "web_search": - queries: expected at most 5 items'), 'validation');
   assert.equal(classifyError('read', guardReason('read', {}, true)), 'blocked', 'budget exhausted');
@@ -93,6 +169,7 @@ test('readSession: tokens, thinking, turn intervals, errors, wasted repeats and 
   const r3 = call('read', { path: 'a.md', limit: 5 }); // same arguments after an edit, new result: not wasted
   const bad = call('edit', { path: 'a.md', edits: [] });
   const fetch = call('web_fetch', { urls: ['https://x.test/a', 'https://x.test/b'] });
+  const oldFetch = call('web_fetch', { urls: ['https://x.test/c', 'https://x.test/d', 'https://x.test/e'] });
   const s = readSession([
     header(),
     level('medium'),
@@ -102,18 +179,23 @@ test('readSession: tokens, thinking, turn intervals, errors, wasted repeats and 
     assistant(12_000, 15_000, { output: 40, reasoning: 10, calls: [bad, fetch] }),
     result(15_100, bad, 'Could not find the exact text in a.md.', { isError: true }),
     result(16_000, fetch, '…', { details: { ok: 1, total: 2, links: false, pages: [{ url: 'https://x.test/a', status: 'ok', code: 200, notFound: false }, { url: 'https://x.test/b', status: 'error', code: 404, notFound: true }] } }),
-    assistant(17_000, 18_000, { output: 10, calls: [r3] }),
+    assistant(17_000, 18_000, { output: 10, calls: [r3, oldFetch] }),
     result(18_100, r3, 'line 1 (edited)'),
+    result(18_200, oldFetch, '…', { details: { ok: 2, total: 3 } }), // before per-page statuses: counts only
     '{"type":"message","id":"half-writ', // a live run's last line
   ]);
   assert.equal(s.turns, 3);
   assert.deepEqual([s.input, s.output, s.cacheRead, s.reasoning], [700, 150, 1500, 70]);
   assert.equal(s.thinkingLevel, 'medium');
-  assert.deepEqual(s.intervals, [[T0 + 1_000, T0 + 11_000], [T0 + 12_000, T0 + 15_000], [T0 + 17_000, T0 + 18_000]], 'a turn runs from message.timestamp to its entry timestamp');
-  assert.equal(s.toolCalls, 5);
+  assert.deepEqual(
+    s.spans,
+    [{ start: T0 + 1_000, end: T0 + 11_000, output: 100 }, { start: T0 + 12_000, end: T0 + 15_000, output: 40 }, { start: T0 + 17_000, end: T0 + 18_000, output: 10 }],
+    'a turn runs from message.timestamp to its entry timestamp',
+  );
+  assert.equal(s.toolCalls, 6);
   assert.equal(s.errors['no-match'], 1);
   assert.equal(s.wastedRepeats, 1);
-  assert.deepEqual([s.pages.ok, s.pages['not-found']], [1, 1]);
+  assert.deepEqual([s.pages.ok, s.pages['not-found'], s.pages.unknown], [3, 1, 1], 'per-page details, plus counts-only details (2 ok of 3)');
 
   const quiet = readSession([header(), assistant(0, 1000, { output: 20 })]);
   assert.equal(quiet.reasoning, undefined, 'no reasoning reported → n/a, not 0');
@@ -136,7 +218,7 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
     session('preflight', [header(), assistant(-60_000, -30_000, { output: 30 })]); // before daemon_start: the user was still there
     const moved = '/somewhere/else/.ira/sessions'; // events keep absolute paths; the run folder has moved since
     const events = [
-      { ts: iso(0), type: 'daemon_start' },
+      { ts: iso(0), type: 'daemon_start', thinking: { planner: { level: 'medium', budget: 8192 } }, model: { provider: 'splash', id: 'm' }, server: { version: 'Splash 1.7.0', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' } },
       { ts: iso(1), type: 'session', role: 'planner', file: `${moved}/planner-1/x.jsonl` },
       { ts: iso(2), type: 'session', role: 'worker', id: 't1', attempt: 1, file: `${moved}/t1-a1/x.jsonl` },
       { ts: iso(3), type: 'session', id: 't2', file: `${moved}/t2-a1/x.jsonl` }, // an older run's event: workers only, no role
@@ -155,6 +237,8 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
     assert.deepEqual(s.roles.planner!.thinkingLevels, ['high']);
     assert.equal(s.wallMs, 3_600_000, 'daemon_start → run_end');
     assert.equal(s.busyMs, 20_000 + 10_000 + 5_000 + 1_000, 'planner and t1 overlap: counted once; preflight is outside the window');
+    assert.deepEqual(s.concurrency.map(({ k, ms }) => [k, ms]), [[1, 31_000], [2, 5_000]], 'planner and t1 were both in flight for 5 s');
+    assert.equal(s.concurrency.reduce((a, l) => a + l.ms, 0), s.busyMs, 'the levels add up to busy time');
     assert.ok(s.busyMs <= s.wallMs!, 'busy never exceeds wall');
     assert.equal(s.roles.preflight!.output, 30, 'preflight tokens still count; only its time is outside the run');
     assert.deepEqual(s.tasks, { done: 1, retry: 1, failed: 0, requeued: 1 });
@@ -166,6 +250,12 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
     assert.equal(live.wallMs, 3_600_000, 'a recorded run_end wins');
     fs.writeFileSync(p.events, events.slice(0, -1).map((e) => JSON.stringify(e)).join('\n') + '\n');
     assert.equal(collectRunStats(meta.runDir, T0 + 120_000).wallMs, 120_000, 'while running, wall clock runs to now');
+
+    assert.equal(s.setup?.server?.version, 'Splash 1.7.0', 'the setup comes from daemon_start');
+    assert.equal(s.setup?.thinking?.planner?.level, 'medium');
+    assert.equal(s.setupChanged, false);
+    fs.appendFileSync(p.events, JSON.stringify({ ts: iso(3_600_001), type: 'daemon_start', thinking: { planner: { level: 'high', budget: 8192 } } }) + '\n');
+    assert.equal(collectRunStats(meta.runDir).setupChanged, true, 'a resumed daemon with other settings is flagged');
 
     const json = JSON.parse(JSON.stringify(s));
     assert.equal(json.roles.worker.sessions, 2, '--json carries plain data');
@@ -196,9 +286,15 @@ test('renderStats: one column per run; a role missing from a run shows —; fail
     assert.ok(lines[0].includes(a.id.slice(0, 20)) && lines[0].includes(b.id.slice(0, 20)), 'a column per run');
     assert.match(out, /── verifier/);
     assert.match(lines.find((l) => l.startsWith('sessions / turns') && l.includes('—'))!, /1 \/ 1\s+—/, 'B has no verifier');
-    assert.match(out, /failed: not-found\s+1\s+0/);
-    assert.doesNotMatch(out, /failed: server/, 'no run had one');
+    assert.match(out, /not ok: not-found\s+1\s+0/);
+    assert.doesNotMatch(out, /not ok: server/, 'no run had one');
+    assert.match(lines.find((l) => l.startsWith('web pages'))!, /0 \/ 1\s+1 \/ 0/);
     assert.match(lines.find((l) => l.startsWith('thinking share'))!, /\d+%\s+n\/a/, 'B reported no reasoning');
+    assert.match(lines.find((l) => l.startsWith('server'))!, /^server\s+n\/a\s+n\/a$/, 'runs without a daemon_start record: n/a');
+    assert.match(lines.find((l) => l.startsWith('1 in flight'))!, /tok\/s.*tok\/s/, 'a value for each run');
+    assert.doesNotMatch(out, /2 in flight/, 'only levels some run reached');
+    assert.match(lines.find((l) => l.startsWith('mean in flight'))!, /1\.00\s+1\.00/);
+    assert.doesNotMatch(out, /setup changed on resume/, 'only shown when a run changed');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

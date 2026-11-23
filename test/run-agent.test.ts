@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, wrapUpTexts, type RunBudgets } from '../src/agent/run-agent.js';
 import { isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
-import { waitForServer } from '../src/server.js';
+import { describeServer, waitForServer } from '../src/server.js';
 import { FakeAgent, sleep } from './helpers/fake-agent.js';
 
 const budgets = (o: Partial<RunBudgets> = {}): RunBudgets => ({ outputTokens: 250, toolCalls: 100, wallClockMs: 60_000, steerAt: 0.75, finalizeGraceMs: 150, ...o });
@@ -364,4 +365,23 @@ test('the save grace is bounded, and the hard stop never waits for a save', asyn
   const r2 = await runAgent(b, { prompt: 'go', budgets: budgets(), isDone: () => false, guard: { finalizing: false }, tickMs: 5, signal: hard.signal });
   assert.equal(r2.reason, 'stopped');
   assert.ok(Date.now() - t1 < 500);
+});
+
+test('describeServer: the model’s advertised efforts and the server version; whatever cannot be read stays undefined', async () => {
+  const models = { object: 'list', data: [{ id: 'other' }, { id: 'qwen', reasoning: { thinks: true, efforts: ['low', 'medium', 'xhigh'], default: 'xhigh' } }] };
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/v1/models') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(models));
+    else res.writeHead(500).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    assert.deepEqual(await describeServer(url, 'qwen', { version: async () => 'Splash 9.9.9' }), { version: 'Splash 9.9.9', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' });
+    assert.deepEqual(await describeServer(url, 'missing', { version: async () => undefined }), { version: undefined, efforts: undefined, defaultEffort: undefined }, 'model not listed');
+    const broken = await describeServer(url, 'qwen', { version: async () => { throw new Error('no splash on PATH'); } });
+    assert.equal(broken.version, undefined, 'a failing version command does not throw');
+  } finally {
+    srv.close();
+  }
+  assert.deepEqual(await describeServer('http://127.0.0.1:1', 'qwen', { timeoutMs: 500, version: async () => undefined }), { version: undefined, efforts: undefined, defaultEffort: undefined }, 'server down');
 });
