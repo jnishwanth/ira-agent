@@ -207,7 +207,11 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       else if (m.stopReason !== 'aborted') lastError = undefined;
       const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
       savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && saves(c.name)).map((c: any) => String(c.id)) : []);
-      if (savesRunning.size) savingSince ??= Date.now(); // they run next; hold any abort until they end
+      // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
+      // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
+      // the budget abort landed between generation and execution: run 2026-11-24-1045 lost an 88k-char REPORT.md twice
+      // (17.6 and 13.5 min of generation, 29k tokens each). saveGraceMs still bounds the generation itself.
+      if (savesRunning.size) savingSince = Date.now();
       else savingSince = undefined;
     } else if (e.type === 'turn_end') {
       savingSince = undefined;

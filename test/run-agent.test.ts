@@ -518,3 +518,21 @@ test('finalize step: a save still being written when the grace ends gets the res
   assert.deepEqual(await run(), { added: true, reason: 'finished' }, 'the tasks being written landed');
   assert.equal((await run(250)).added, false, 'the hard stop never waits');
 });
+
+test('a save that took longer than saveGraceMs to generate still runs: the abort never lands between generation and execution', async () => {
+  const { guard } = setup();
+  const log: string[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t !== 'go') return;
+    ag.startToolCall('write'); // the whole report in one call
+    await sleep(300); // generated for longer than saveGraceMs (run 2026-11-24-1045: 17.6 min against 10)
+    ag.callTool('write', 1000); // message_end: 1000 tokens puts the task over its 250-token budget
+    log.push(ag.aborted ? 'aborted before the write ran' : 'write ran');
+    if (ag.aborted) return;
+    ag.toolEnd('write');
+    ag.turnEnd();
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ wallClockMs: 60_000 }), isDone: () => false, guard, tickMs: 5, saveGraceMs: 100 });
+  assert.deepEqual(log, ['write ran'], 'the finished file lands');
+  assert.equal(r.reason, 'budget', 'then the budget is enforced as usual');
+});
