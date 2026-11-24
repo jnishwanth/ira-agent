@@ -10,7 +10,7 @@ import { RunStore, createRun } from '../../src/run.js';
 import { Workspace } from '../../src/workspace.js';
 import { FakeAgent } from './fake-agent.js';
 
-export type WorkerOutcome = TaskResult | 'server-error' | 'no-result' | undefined;
+export type WorkerOutcome = TaskResult | 'server-error' | 'context-overflow' | 'no-result' | undefined;
 
 export interface PlannerCtx {
   board: Board;
@@ -105,6 +105,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           const out = await o.worker(task, cwd, { attempt: task.attempts, prompt, agent: ag });
           ag.tool();
           if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
+          else if (out === 'context-overflow') ag.turn(0, { stopReason: 'error', errorMessage: '400: {"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}' });
           else {
             ag.turn(50);
             if (out && out !== 'no-result') result = out;

@@ -672,7 +672,14 @@ export class Orchestrator {
     let finalResult = result;
     const noResult = !finalResult;
     if (finalResult?.status === 'failed') return this.failTask(task, `worker reported failure: ${finalResult.summary}`, [`The worker reported failure: ${finalResult.summary}`], end);
-    if (noResult && run.reason === 'error') return this.failTask(task, `agent error: ${run.error}`, [`The session failed with an error: ${run.error}. Try again.`], end);
+    if (noResult && run.reason === 'error') {
+      // "Try again" made run 2026-11-24-0443's t14 repeat the 3.2 MB fetch that had filled its context: say what to avoid.
+      const overflow = /context window|context_length_exceeded/i.test(run.error ?? '');
+      const feedback = overflow
+        ? [`Your previous attempt ended when its conversation outgrew the model's context window (${run.error}). A tool result was too big: do not fetch raw data files (JSON, CSV) or whole long pages (use web_fetch with find, or a narrower URL), read large files in line ranges, and keep findings in files as you go.`]
+        : [`The session failed with an error: ${run.error}. Try again.`];
+      return this.failTask(task, `agent error: ${run.error}`, feedback, end);
+    }
 
     const changed = await ws.changedFiles(task.id);
     const gate = await gateTask(task, changed, cwd, store.meta.check, this.d.check, ws.wsDir);

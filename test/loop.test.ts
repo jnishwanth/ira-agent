@@ -1026,3 +1026,31 @@ test('endgame: a writer stranded behind a failed writer does not count, so the p
     h.cleanup();
   }
 });
+
+test('a context overflow is retried with feedback that names the cause, not a bare "try again"', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd, { attempt }) => {
+      if (attempt === 1) return 'context-overflow'; // run D's t14: a 3.2 MB web_fetch filled the context
+      write(cwd, 'notes.md', 'findings');
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const retry = h.workerPrompts.get('t1')![1];
+    assert.match(retry, /outgrew the model's context window/);
+    assert.match(retry, /do not fetch raw data files/);
+    assert.doesNotMatch(retry, /Try again\./);
+  } finally {
+    h.cleanup();
+  }
+});
