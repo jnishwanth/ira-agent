@@ -93,6 +93,8 @@ export interface SessionStats {
   contextOverflows: number;
   /** Pages web_fetch opened successfully (normalized URLs): what a citation can rest on. */
   openedUrls: string[];
+  /** Tasks this session's add_tasks calls created (from their "Added: …" replies). */
+  tasksAdded: number;
 }
 
 export interface RoleStats extends Omit<
@@ -223,6 +225,7 @@ const emptySession = (): SessionStats => ({
   bigResults: 0,
   contextOverflows: 0,
   openedUrls: [],
+  tasksAdded: 0,
 });
 const emptyRole = (): RoleStats => ({
   sessions: 0,
@@ -241,6 +244,7 @@ const emptyRole = (): RoleStats => ({
   bigWrites: 0,
   bigResults: 0,
   contextOverflows: 0,
+  tasksAdded: 0,
   thinkingLevels: [],
 });
 
@@ -391,7 +395,7 @@ export function readSession(lines: string[]): SessionStats {
       }
       if (m.stopReason === 'error' && /context window|context_length_exceeded/i.test(String(m.errorMessage ?? ''))) s.contextOverflows++;
       const turn = { output: u.output ?? 0, counted: false };
-      for (const c of m.content ?? []) {
+      for (const c of Array.isArray(m.content) ? m.content : []) {
         if (c?.type !== 'toolCall') continue;
         s.toolCalls++;
         calls.set(c.id, `${c.name}\0${stable(c.arguments)}`);
@@ -403,8 +407,13 @@ export function readSession(lines: string[]): SessionStats {
         }
       }
     } else if (m.role === 'toolResult') {
-      const text = (m.content ?? []).filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('');
+      const text = (Array.isArray(m.content) ? m.content : []).filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('');
       if (text.length > BIG_RESULT_CHARS) s.bigResults++;
+      if (m.toolName === 'add_tasks' && !m.isError) {
+        // "Added: t1, t2." or "Added: tasks[0]→t1, tasks[1]→not added, …": each task id that was created.
+        const added = /^Added: (.*)$/m.exec(text)?.[1] ?? '';
+        s.tasksAdded += (added.match(/\bt\d+\b/g) ?? []).length;
+      }
       const kind = m.isError ? classifyError(m.toolName, text) : undefined;
       if (kind) s.errors[kind]++;
       if (kind === 'aborted' && SAVE_LIKE.has(m.toolName)) {
@@ -460,7 +469,8 @@ export function citationKey(u: string): string {
  * URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. A deliverable
  * line may describe the file ("REPORT.md — the final report"): the path is taken from it the way the endgame does.
  */
-const DOC_FILE = /\.(md|markdown|txt|html?|rst|adoc|org)$/i;
+const DOC_FILE = /\.(md|markdown|txt|html?|rst|adoc|org|tex|bib)$/i;
+const CODE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sh|zsh|bash|sql|lua|scala)$/i;
 
 export function citedUrls(wsDir: string, deliverables: string[]): string[] {
   return [...citedLinks(wsDir, deliverables).keys()];
@@ -478,7 +488,8 @@ export function citedLinks(wsDir: string, deliverables: string[]): Map<string, s
       try {
         const st = fs.statSync(q);
         if (st.isFile()) {
-          if (DOC_FILE.test(q)) files.push(q);
+          // A declared file is read unless it is code; inside a declared directory, documents only.
+          if (depth === 0 ? !CODE_FILE.test(q) : DOC_FILE.test(q)) files.push(q);
         } else if (st.isDirectory() && depth < 4)
           for (const f of fs.readdirSync(q)) if (!f.startsWith('.') && f !== 'node_modules') walk(path.join(q, f), depth + 1);
       } catch {
@@ -491,7 +502,7 @@ export function citedLinks(wsDir: string, deliverables: string[]): Map<string, s
   for (const f of files) {
     try {
       if (fs.statSync(f).size > 5_000_000) continue;
-      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) {
+      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`{}<|]+/g)) { // stops at LaTeX braces (\url{…}) and table bars too
         const key = citationKey(m[0]);
         if (!urls.has(key)) urls.set(key, m[0].replace(/[.,;:)\]>*_`'"]+$/, ''));
       }
@@ -549,6 +560,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.bigWrites += s.bigWrites;
   r.bigResults += s.bigResults;
   r.contextOverflows += s.contextOverflows;
+  r.tasksAdded += s.tasksAdded;
   r.turns += s.turns;
   r.input += s.input;
   r.output += s.output;
@@ -678,16 +690,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     } else if (e.type === 'final_verify_error') finalVerify.rounds++;
     else if (e.type === 'final_verify_skipped') finalVerify.skipped++;
   }
-  // Tasks the planner planned: the board's tasks minus the red team's fix tasks (IRA adds those itself).
-  const boardTasks = (() => {
-    try {
-      const raw = JSON.parse(fs.readFileSync(p.board, 'utf8'));
-      return raw?.tasks ? Object.keys(raw.tasks).length : 0;
-    } catch {
-      return 0;
-    }
-  })();
-  planner.tasks = Math.max(0, boardTasks - (meta.redTeam?.taskIds?.length ?? 0));
+  // Tasks the planner itself created, from its add_tasks replies (not pre-flight's plan, not the red team's fix tasks).
+  planner.tasks = roles.planner?.tasksAdded ?? 0;
   const primaryPath = deliverablePath(meta.deliverables?.[0] ?? '');
   let primary: RunStats['primary'];
   if (primaryPath && firstStart) {
@@ -699,11 +703,14 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
       }
     })();
     const list: any[] = raw?.tasks ? (Array.isArray(raw.tasks) ? raw.tasks : Object.values(raw.tasks)) : [];
-    const writes = new Set(list.filter((t) => Array.isArray(t?.touches) && mayTouch({ kind: t.kind, touches: t.touches }, [primaryPath])).map((t) => t.id));
+    // Only tasks that name the deliverable: a task with no touches "may touch" anything, which is not the same as writing it.
+    const writes = new Set(list.filter((t) => Array.isArray(t?.touches) && t.touches.length > 0 && mayTouch({ kind: t.kind, touches: t.touches }, [primaryPath])).map((t) => t.id));
     const since = (e: any) => ts(e) - ts(firstStart);
     const started = events.find((e) => e.type === 'task_start' && writes.has(e.id));
     const landed = events.find((e) => e.type === 'task_end' && e.outcome === 'done' && writes.has(e.id));
-    primary = { path: primaryPath, runMs: Date.parse(meta.deadline) - Date.parse(meta.startedAt), writerStartMs: started ? since(started) : undefined, landedMs: landed ? since(landed) : undefined };
+    // The base is the run the daemon had (first start → deadline): startedAt is before pre-flight, and --max-time sets the
+    // deadline after it.
+    primary = { path: primaryPath, runMs: Date.parse(meta.deadline) - ts(firstStart), writerStartMs: started ? since(started) : undefined, landedMs: landed ? since(landed) : undefined };
   }
   const cited = citedUrls(p.ws, meta.deliverables ?? []);
   const citations = cited.length ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length } : undefined;
@@ -921,29 +928,53 @@ export function collectTaskStats(runDir: string): TaskAttempt[] {
   const t0 = ts(events.find((e) => e.type === 'daemon_start'));
   const out: TaskAttempt[] = [];
   const open = new Map<string, TaskAttempt>();
+  const read = (a: TaskAttempt, files: string[]) => {
+    for (const file of files) {
+      const s = readSession(lines(file));
+      a.output += s.output;
+      a.toolCalls += s.toolCalls;
+      a.largestWrite = Math.max(a.largestWrite, s.largestWrite);
+      a.lostSaves += s.lostSaves;
+    }
+  };
+  // Each attempt's own session file comes from its `session` event: a requeued or recovered attempt keeps its number, so
+  // the `<id>-a<n>` folder can hold several sessions, and reading the folder counted them all twice.
+  const ownSession = new Set<TaskAttempt>();
+  const eventTokens = new Map<TaskAttempt, number>();
+  const close = (a: TaskAttempt, outcome: string, e: any) => {
+    a.outcome = outcome;
+    if (a.startMs !== undefined && Number.isFinite(t0)) a.durationMs = ts(e) - t0 - a.startMs;
+    open.delete(a.id);
+  };
   for (const e of events) {
     if (e.type === 'task_start' && typeof e.id === 'string') {
       const a: TaskAttempt = { id: e.id, attempt: Number(e.attempt) || 1, title: String(e.title ?? ''), startMs: Number.isFinite(t0) ? ts(e) - t0 : undefined, outcome: 'running', output: 0, toolCalls: 0, largestWrite: 0, lostSaves: 0 };
-      const folder = path.join(p.sessions, `${a.id}-a${a.attempt}`);
-      for (const file of entries(folder, false)) {
-        const s = readSession(lines(path.join(folder, file)));
-        a.output += s.output;
-        a.toolCalls += s.toolCalls;
-        a.largestWrite = Math.max(a.largestWrite, s.largestWrite);
-        a.lostSaves += s.lostSaves;
-      }
       open.set(a.id, a);
       out.push(a);
+    } else if (e.type === 'session' && open.has(e.id) && (e.role ?? 'worker') === 'worker' && typeof e.file === 'string') {
+      const a = open.get(e.id)!;
+      read(a, [path.join(p.sessions, path.basename(path.dirname(e.file)), path.basename(e.file))]);
+      ownSession.add(a);
     } else if (e.type === 'verify' && open.has(e.id) && typeof e.pass === 'boolean') {
       open.get(e.id)!.verified = e.pass ? 'pass' : 'fail';
     } else if (e.type === 'task_end' && open.has(e.id)) {
       const a = open.get(e.id)!;
-      a.outcome = String(e.outcome ?? 'ended');
-      if (a.startMs !== undefined && Number.isFinite(t0)) a.durationMs = ts(e) - t0 - a.startMs;
+      close(a, String(e.outcome ?? 'ended'), e);
       if (a.outcome === 'retry' || a.outcome === 'failed') a.failKind = failKind(String(e.reason ?? ''));
-      if (!a.output && typeof e.tokens === 'number') a.output = e.tokens; // no session file (moved or pruned): the event's count
-      open.delete(e.id);
+      if (typeof e.tokens === 'number') eventTokens.set(a, e.tokens);
+    } else if (e.type === 'task_crash' && open.has(e.id)) {
+      close(open.get(e.id)!, 'crashed', e);
+    } else if (e.type === 'daemon_start' && ts(e) > t0) {
+      for (const a of [...open.values()]) close(a, 'interrupted', e); // the daemon died with it running; a new one recovers it
     }
+  }
+  // Older runs recorded no session event per attempt: fall back to the attempt's folder.
+  for (const a of out) {
+    if (!ownSession.has(a)) {
+      const folder = path.join(p.sessions, `${a.id}-a${a.attempt}`);
+      read(a, entries(folder, false).map((f) => path.join(folder, f)));
+    }
+    if (!a.output && eventTokens.has(a)) a.output = eventTokens.get(a)!; // no session file (moved or pruned): the event's count
   }
   return out;
 }

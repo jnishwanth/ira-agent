@@ -545,10 +545,19 @@ test('collectRunStats: when the first deliverable’s writer started and when it
     ];
     fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     assert.deepEqual(collectRunStats(meta.runDir).primary, { path: 'REPORT.md', runMs: 1_000_000, writerStartMs: 500_000, landedMs: 700_000 });
-    assert.equal(collectRunStats(meta.runDir).planner.tasks, 3, 'the planned tasks: everything on the board but red-team fixes');
-    store.update((m) => void (m.redTeam.taskIds = ['t3']));
-    assert.equal(collectRunStats(meta.runDir).planner.tasks, 2);
+
+    assert.equal(collectRunStats(meta.runDir).planner.tasks, 0, 'no planner session: it created nothing (pre-flight or red-team tasks do not count)');
+    // The planner's own add_tasks replies, in both formats.
+    const a1 = call('add_tasks', { tasks: [] });
+    const a2 = call('add_tasks', { tasks: [] });
+    fs.mkdirSync(path.join(p.sessions, 'planner-1'), { recursive: true });
+    fs.writeFileSync(path.join(p.sessions, 'planner-1', 'x.jsonl'), [header(), assistant(0, 1_000, { calls: [a1, a2] }), result(1_100, a1, 'Added: t1, t2.'), result(1_200, a2, 'Added: tasks[0]→t3, tasks[1]→not added.\nNOT ADDED (1; …): tasks[2] "x".')].join('\n') + '\n');
+    assert.equal(collectRunStats(meta.runDir).planner.tasks, 3);
     assert.match(renderStats([collectRunStats(meta.runDir)]), /deliverable writer started\s+REPORT\.md \+8m20s \(50%\)[\s\S]*deliverable landed\s+\+11m40s \(70%\)/);
+    // Pre-flight took the first 200 s: the daemon's run is deadline − its first start, not deadline − startedAt.
+    const pre = events.map((e) => ({ ...e, ts: iso(Date.parse(e.ts) - T0 + 200_000) }));
+    fs.writeFileSync(p.events, pre.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    assert.equal(collectRunStats(meta.runDir).primary!.runMs, 800_000);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -589,6 +598,62 @@ test('citedUrls: documents only (a URL in code is not a citation), and deliverab
     fs.writeFileSync(path.join(ws, 'docs', 'deep', 'notes.md'), 'See https://paper.example.org/x.\n');
     assert.deepEqual(citedUrls(ws, ['src/client.ts']), [], 'a coding run cites nothing');
     assert.deepEqual(citedUrls(ws, ['docs/']), ['paper.example.org/x']);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('readSession tolerates a malformed message: string content on a tool result or an assistant turn', () => {
+  const bad = [
+    header(),
+    entry(1_000, { type: 'message', message: { role: 'assistant', content: 'plain text, not blocks', usage: { output: 5 }, timestamp: T0 } }),
+    entry(2_000, { type: 'message', message: { role: 'toolResult', toolName: 'web_fetch', content: 'not an array', isError: true } }),
+  ];
+  const s = readSession(bad);
+  assert.equal(s.turns, 1);
+  assert.equal(s.output, 5);
+});
+
+test('collectTaskStats: a requeued attempt keeps its number but reads only its own session; dead daemons and crashes close rows', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    const dir = path.join(p.sessions, 't1-a1');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'first.jsonl'), [header(), assistant(0, 1_000, { output: 100 })].join('\n') + '\n');
+    fs.writeFileSync(path.join(dir, 'second.jsonl'), [header(), assistant(0, 1_000, { output: 40 })].join('\n') + '\n');
+    const moved = '/elsewhere/.ira/sessions/t1-a1';
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking: {} },
+      { ts: iso(1_000), type: 'task_start', id: 't1', title: 'a', attempt: 1 },
+      { ts: iso(1_001), type: 'session', role: 'worker', id: 't1', attempt: 1, file: `${moved}/first.jsonl` },
+      { ts: iso(5_000), type: 'task_end', id: 't1', outcome: 'requeued' },
+      { ts: iso(6_000), type: 'task_start', id: 't1', title: 'a', attempt: 1 }, // same number after a requeue
+      { ts: iso(6_001), type: 'session', role: 'worker', id: 't1', attempt: 1, file: `${moved}/second.jsonl` },
+      { ts: iso(9_000), type: 'daemon_start', thinking: {} }, // the daemon died with it running
+      { ts: iso(10_000), type: 'task_start', id: 't2', title: 'b', attempt: 1 },
+      { ts: iso(12_000), type: 'task_crash', id: 't2', error: 'boom' },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const t = collectTaskStats(meta.runDir);
+    assert.deepEqual(t.map((a) => [a.id, a.outcome, a.output, a.durationMs]), [
+      ['t1', 'requeued', 100, 4_000],
+      ['t1', 'interrupted', 40, 3_000],
+      ['t2', 'crashed', 0, 2_000],
+    ]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('citedUrls: a declared document of any kind (paper.tex, refs.bib) is read; a declared code file is not', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-cite-'));
+  try {
+    fs.writeFileSync(path.join(ws, 'paper.tex'), '\\url{https://t.example/a}\n');
+    fs.writeFileSync(path.join(ws, 'data.csv'), 'source,https://c.example/b\n');
+    fs.writeFileSync(path.join(ws, 'app.py'), "URL = 'https://api.example/x'\n");
+    assert.deepEqual(citedUrls(ws, ['paper.tex', 'data.csv', 'app.py']).sort(), ['c.example/b', 't.example/a']);
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }

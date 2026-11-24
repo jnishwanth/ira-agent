@@ -607,6 +607,21 @@ test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapit
   } finally {
     maker.close();
   }
+  // An unknown engine that names itself beats the pi provider's label; a generic web server's name does not.
+  const named = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json', server: 'llama-server' }).end(JSON.stringify({ data: [{ id: 'q', owned_by: 'llamacpp' }] })));
+  await new Promise<void>((r) => named.listen(0, '127.0.0.1', () => r()));
+  try {
+    assert.equal((await describeServer(`http://127.0.0.1:${(named.address() as any).port}`, 'q', { engineHint: 'splash', version: async () => undefined })).engine, 'llama-server');
+  } finally {
+    named.close();
+  }
+  const generic = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json', server: 'uvicorn' }).end(JSON.stringify({ data: [{ id: 'q', owned_by: 'someone' }] })));
+  await new Promise<void>((r) => generic.listen(0, '127.0.0.1', () => r()));
+  try {
+    assert.equal((await describeServer(`http://127.0.0.1:${(generic.address() as any).port}`, 'q', { engineHint: 'kapitsa', version: async () => undefined })).engine, 'kapitsa');
+  } finally {
+    generic.close();
+  }
   // Behind a proxy: a generic Server header does not hide a known owned_by.
   const proxy = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json', server: 'nginx/1.27' }).end(JSON.stringify({ data: [{ id: 'q', owned_by: 'nace' }] })));
   await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));

@@ -45,8 +45,9 @@ export async function waitForServer(serverUrl: string, o: WaitOptions): Promise<
 
 export interface ServerSetup {
   /**
-   * Which inference engine answered, as it names itself (HTTP `Server` header, else the model's `owned_by`), lowercased:
-   * "splash", "kapitsa". Both serve on port 8000, so the pi provider's name alone could be wrong.
+   * Which inference engine answered, lowercased ("splash", "kapitsa"): a known engine from the HTTP `Server` header or the
+   * model's `owned_by`, else a non-generic `Server` header, else the pi provider's name. Splash and Kapitsa share port 8000,
+   * so the provider name is the last resort.
    */
   engine?: string;
   /** e.g. "Splash 1.7.0"; undefined when the version command is unavailable. Splash reports it only through its CLI. */
@@ -74,12 +75,13 @@ export async function describeServer(
   // The server names itself in its `Server` header. `owned_by` names the engine only for some engines (Splash "splash",
   // Kapitsa "nace"); for others it may be the model's maker, so it counts only when it is a known engine. Otherwise the pi
   // provider's name (the daemon passes it), which also covers a server that is still loading.
-  // A known engine wins from either field (a proxy's "Server: nginx" must not hide owned_by "nace"); only then the hint,
-  // and only then whatever unknown name was given.
+  // A known engine wins from either field (a proxy's "Server: nginx" must not hide owned_by "nace"). Then a header that
+  // names some other engine ("llama-server": the server knows itself better than the pi provider's label does), then the
+  // hint, and only then a generic web server's name or the model's owner.
   const header = engineName(res?.headers.get('server'));
   const owner = engineName(model?.owned_by);
   const known = (n?: string) => (n && ENGINE_CLIS.has(n) ? n : undefined);
-  const engine = known(header) ?? known(owner) ?? engineName(o.engineHint) ?? header ?? owner;
+  const engine = known(header) ?? known(owner) ?? (header && !GENERIC_SERVERS.has(header) ? header : undefined) ?? engineName(o.engineHint) ?? owner ?? header;
   // Kapitsa reports its version over HTTP (no exec needed); otherwise ask the engine's CLI.
   const httpVersion = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : undefined;
   const version = httpVersion ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
@@ -113,6 +115,9 @@ async function kapitsaVersion(serverUrl: string, timeoutMs: number): Promise<str
     return undefined;
   }
 }
+
+/** Web servers and frameworks whose `Server` header says nothing about the inference engine behind them. */
+const GENERIC_SERVERS = new Set(['nginx', 'apache', 'caddy', 'envoy', 'traefik', 'uvicorn', 'gunicorn', 'hypercorn', 'werkzeug', 'python', 'basehttp', 'cpp-httplib', 'node', 'express']);
 
 /** Engines whose CLI reports the version. Only these are ever executed: the name comes from a server's reply. */
 const ENGINE_CLIS = new Set(['splash', 'kapitsa']);
