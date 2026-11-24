@@ -66,6 +66,8 @@ test('prompts carry the research-depth rules: opposing mandates, evidence-based 
   }
   assert.match(WORKER_SYSTEM, /Search snippets are for discovery, not evidence: open \(web_fetch\) every source you rely on/);
   assert.match(WORKER_SYSTEM, /at least 6 pages actually opened/);
+  // Run 2026-11-24-1045: one 88k-char write took 17.6 min, longer than the whole task budget, and was lost.
+  assert.match(WORKER_SYSTEM, /Write a long document .* in parts: .* Keep every write or edit under about 10,000 characters/);
 });
 
 test('planner prompt shows time left and the web evidence so far; the run report states the evidence', async () => {
