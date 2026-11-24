@@ -484,3 +484,36 @@ test('a round that delivers no report clears the previous round’s leftovers (t
     h.cleanup();
   }
 });
+
+test('final verification is told which cited URLs no web_fetch in the run opened, and RUN_REPORT.md counts them', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['REPORT.md — the answer, with citations'] });
+        board.add([task('make report', { touches: ['REPORT.md'] })]);
+        return;
+      }
+      return { declare: 'REPORT.md written' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'REPORT.md', 'Claim A [1]. Claim B [2].\n\n[1] https://www.a.example/paper/\n[2] https://b.example/blog.\n');
+      // The worker's session log: one web_fetch that opened only the first source.
+      const dir = path.join(h.store.paths.sessions, 't1-a1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 's.jsonl'), JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message: { role: 'toolResult', toolCallId: 'c1', toolName: 'web_fetch', content: [{ type: 'text', text: 'page' }], details: { pages: [{ url: 'https://a.example/paper', status: 'ok', code: 200 }] }, isError: false } }) + '\n');
+      return done();
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.match(h.finalPrompts[0], /Of 2 URLs cited in the deliverables, 1 were never opened with web_fetch during this run/);
+    assert.match(h.finalPrompts[0], /- https:\/\/b\.example\/blog\n/);
+    assert.doesNotMatch(h.finalPrompts[0], /- https:\/\/www\.a\.example/, 'the opened one (www and slash aside) is not listed');
+    assert.deepEqual(h.store.meta.citations, { cited: 2, unopened: ['https://b.example/blog'] });
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\*\*Citations:\*\* 1 of 2 cited URLs were opened during the run\. Never opened \(check these claims first\):\n- https:\/\/b\.example\/blog/);
+  } finally {
+    h.cleanup();
+  }
+});

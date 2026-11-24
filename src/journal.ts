@@ -137,6 +137,12 @@ export function renderReport(input: ReportInput): string {
   for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - ${d.status === 'unknown' ? 'note' : 'evidence'}: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
   // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
   notChecked(out, meta.finalVerify?.notChecked, 'Not checked before verification had to stop');
+  if (meta.citations?.cited) {
+    const n = meta.citations.unopened.length;
+    out.push('', `**Citations:** ${meta.citations.cited - n} of ${meta.citations.cited} cited URLs were opened during the run${n ? '. Never opened (check these claims first):' : '.'}`);
+    for (const u of meta.citations.unopened.slice(0, 10)) out.push(`- ${u}`);
+    if (n > 10) out.push(`- (+${n - 10} more)`);
+  }
 
   // 3. Deliverables and how to review
   h('What was produced');

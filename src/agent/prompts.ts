@@ -190,7 +190,30 @@ export function buildVerifierPrompt(
     .join('\n');
 }
 
-export function buildFinalVerifierPrompt(ctx: PromptContext, board: Board, evidence: string | undefined, check: { cmd: string; ok: boolean; output: string } | undefined, web?: string): string {
+/** Shown to the final verifier: of the URLs the deliverables cite, the ones web_fetch never opened in this run. */
+export function renderCitationGaps(c: { cited: number; unopened: string[] }): string {
+  if (c.cited === 0) return '';
+  if (c.unopened.length === 0) return `\n# Citations (IRA's fetch log)\nAll ${c.cited} URLs cited in the deliverables were opened with web_fetch during this run.`;
+  const shown = c.unopened.slice(0, 20);
+  return [
+    `\n# Citations IRA could not match to an opened page`,
+    `Of ${c.cited} URLs cited in the deliverables, ${c.unopened.length} were never opened with web_fetch during this run (IRA's own fetch log):`,
+    ...shown.map((u) => `- ${u}`),
+    c.unopened.length > shown.length ? `- (+${c.unopened.length - shown.length} more)` : '',
+    'A claim resting only on these rests on a page nobody opened. Weigh this in any criterion about opened sources; open the most important ones yourself if there is time.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function buildFinalVerifierPrompt(
+  ctx: PromptContext,
+  board: Board,
+  evidence: string | undefined,
+  check: { cmd: string; ok: boolean; output: string } | undefined,
+  web?: string,
+  citations?: { cited: number; unopened: string[] },
+): string {
   return [
     renderRunContext(ctx),
     '\n# What the planner claims',
@@ -200,6 +223,7 @@ export function buildFinalVerifierPrompt(ctx: PromptContext, board: Board, evide
     check
       ? `\n# Run-level check (already executed for you at the final branch head)\n\`${check.cmd}\` ${check.ok ? 'PASSED' : 'FAILED'}\n\`\`\`\n${check.output.slice(-1500)}\n\`\`\``
       : '',
+    citations ? renderCitationGaps(citations) : '',
     '\nVerify every done-criterion listed in the run context, then call report_dod.',
   ]
     .filter(Boolean)

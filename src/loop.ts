@@ -17,6 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
+import { citationGaps } from './stats.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
@@ -435,7 +436,10 @@ export class Orchestrator {
         signal = AbortSignal.timeout(times.hardMs);
         wallClockMs = times.budgetMs;
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined);
+      // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened.
+      const citations = citationGaps(store.paths.runDir, ws.wsDir, store.meta.deliverables);
+      if (citations.cited) store.update((m) => void (m.citations = { cited: citations.cited, unopened: citations.unopened.slice(0, 30) }));
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations);
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;

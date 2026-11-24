@@ -120,3 +120,12 @@ test('tool guidance comes from the tools: the enabled tools\' own guidelines are
   assert.equal(withToolNotes('ROLE PROMPT', ['finish_task'], defs), 'ROLE PROMPT', 'no guidelines, no section');
   assert.doesNotMatch(WORKER_SYSTEM, /links: true|search-engine result pages/, 'IRA\'s prompt does not restate tool usage');
 });
+
+test('renderCitationGaps: nothing for a run that cites nothing, a plain line when every cited page was opened, the list when not', async () => {
+  const { renderCitationGaps } = await import('../src/agent/prompts.js');
+  assert.equal(renderCitationGaps({ cited: 0, unopened: [] }), '');
+  assert.match(renderCitationGaps({ cited: 5, unopened: [] }), /All 5 URLs cited in the deliverables were opened/);
+  const many = renderCitationGaps({ cited: 40, unopened: Array.from({ length: 25 }, (_, i) => `https://x.example/${i}`) });
+  assert.match(many, /Of 40 URLs cited in the deliverables, 25 were never opened/);
+  assert.match(many, /- https:\/\/x\.example\/19\n- \(\+5 more\)/, 'at most 20 listed');
+});

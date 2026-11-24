@@ -463,6 +463,11 @@ export function citationKey(u: string): string {
 const DOC_FILE = /\.(md|markdown|txt|html?|rst|adoc|org)$/i;
 
 export function citedUrls(wsDir: string, deliverables: string[]): string[] {
+  return [...citedLinks(wsDir, deliverables).keys()];
+}
+
+/** Like citedUrls, keeping the first way each URL was written (for showing it): citation key → URL as cited. */
+export function citedLinks(wsDir: string, deliverables: string[]): Map<string, string> {
   const files: string[] = [];
   for (const line of deliverables) {
     const d = deliverablePath(line);
@@ -482,16 +487,38 @@ export function citedUrls(wsDir: string, deliverables: string[]): string[] {
     };
     walk(p, 0);
   }
-  const urls = new Set<string>();
+  const urls = new Map<string, string>();
   for (const f of files) {
     try {
       if (fs.statSync(f).size > 5_000_000) continue;
-      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) urls.add(citationKey(m[0]));
+      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) {
+        const key = citationKey(m[0]);
+        if (!urls.has(key)) urls.set(key, m[0].replace(/[.,;:)\]>*_`'"]+$/, ''));
+      }
     } catch {
       // unreadable: skip
     }
   }
-  return [...urls];
+  return urls;
+}
+
+/** Every page web_fetch opened in a run (citation keys), from the session logs: they survive a daemon restart. */
+export function openedPages(runDir: string): Set<string> {
+  const p = runPaths(runDir);
+  const opened = new Set<string>();
+  for (const folder of entries(p.sessions, true))
+    for (const file of entries(path.join(p.sessions, folder), false)) for (const u of readSession(lines(path.join(p.sessions, folder, file))).openedUrls) opened.add(u);
+  return opened;
+}
+
+/**
+ * The URLs a run's deliverables cite that web_fetch never opened during the run: what a research objective's "cited to a
+ * page that was actually opened" criterion turns on. D and E cited 13 and 16 such URLs, and nothing told the final verifier.
+ */
+export function citationGaps(runDir: string, wsDir: string, deliverables: string[]): { cited: number; unopened: string[] } {
+  const links = citedLinks(wsDir, deliverables);
+  const opened = openedPages(runDir);
+  return { cited: links.size, unopened: [...links].filter(([k]) => !opened.has(k)).map(([, url]) => url) };
 }
 
 /** Characters a write/edit call puts in the file: write's content, or every newText of an edit. */
