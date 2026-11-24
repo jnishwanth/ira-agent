@@ -316,7 +316,9 @@ export class Orchestrator {
     if (workLeft > this.endgameMs()) return undefined;
     const missing = this.missingDeliverables();
     if (missing.length === 0) return undefined;
-    const writes = (t: Task) => mayTouch(t, missing);
+    // A review only inspects: it cannot create a missing deliverable, even if it may fix one (both Nov 24 research runs
+    // had a QA review touching REPORT.md, which counted as "a writer" and kept the planner from being asked).
+    const writes = (t: Task) => t.kind !== 'review' && mayTouch(t, missing);
     // Pending writers stop waiting for unfinished tasks that don't write a missing deliverable (failed ones included).
     for (const t of board.byStatus('pending').filter(writes)) {
       const dropped = t.deps.filter((id) => {
@@ -382,6 +384,9 @@ export class Orchestrator {
 
   private reopen(note: string) {
     this.declared = undefined;
+    // The branch will change: if the deadline comes before the next declaration, wrap-up must verify it again (the
+    // report would otherwise keep this round's verdicts for work that has since been fixed).
+    this.finalVerifyAttempted = false;
     this.plannerDirty = true;
     this.emptyPlans = 0;
     this.plannerNotes.push(note);
@@ -697,6 +702,7 @@ export class Orchestrator {
 
     let finalResult = result;
     const noResult = !finalResult;
+    let errorFail: (() => Promise<void>) | undefined;
     if (finalResult?.status === 'failed') return this.failTask(task, `worker reported failure: ${finalResult.summary}`, [`The worker reported failure: ${finalResult.summary}`], end);
     if (noResult && run.reason === 'error') {
       // "Try again" made run 2026-11-24-0443's t14 repeat the 3.2 MB fetch that had filled its context: say what to avoid.
@@ -704,17 +710,21 @@ export class Orchestrator {
       const feedback = overflow
         ? [`Your previous attempt ended when its conversation outgrew the model's context window (${run.error}). A tool result was too big: do not fetch raw data files (JSON, CSV) or whole long pages (use web_fetch with find, or a narrower URL), read large files in line ranges, and keep findings in files as you go.`]
         : [`The session failed with an error: ${run.error}. Try again.`];
-      return this.failTask(task, `agent error: ${run.error}`, feedback, end);
+      errorFail = () => this.failTask(task, `agent error: ${run.error}`, feedback, end);
+      // Before the last attempt, retry (its patch carries forward). On the last one, keep whatever passes the gate, like
+      // any session that ends without a result: run 2026-11-24-0443's t14 errored on its last attempt with 15k chars of
+      // REPORT.md fixes in its worktree, and they never landed.
+      if (task.attempts < task.maxAttempts) return errorFail();
     }
 
     const changed = await ws.changedFiles(task.id);
     const gate = await gateTask(task, changed, cwd, store.meta.check, this.d.check, ws.wsDir);
     for (const w of gate.warnings) journal.event('warning', { id: task.id, warning: w });
-    if (!gate.ok) return this.failTask(task, gate.feedback[0].split('\n')[0], gate.feedback, end);
+    if (!gate.ok) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], gate.feedback, end);
 
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
-      if (changed.length === 0) return this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
+      if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
       finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`] };
     }
 

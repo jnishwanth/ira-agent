@@ -1090,3 +1090,103 @@ test('endgame: a writer behind a failed NON-writer is relaxed and starts (it is 
     h.cleanup();
   }
 });
+
+test('a session error on the LAST attempt keeps work that passes the gate as partial (before it, the task retries)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd, { attempt }) => {
+      write(cwd, 'notes.md', `findings from attempt ${attempt}`);
+      return 'context-overflow'; // both attempts overflow, like run D's t14
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const t = h.board.get('t1')!;
+    assert.equal(t.attempts, 2, 'the first error retried');
+    assert.equal(t.status, 'done');
+    assert.equal(t.result!.status, 'partial', 'the last attempt kept its work');
+    assert.match(fs.readFileSync(path.join(h.ws.wsDir, 'notes.md'), 'utf8'), /findings/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+const dod2 = () => [
+  { id: 'd1', text: 'out.txt exists', status: 'unknown' as const },
+  { id: 'd2', text: 'out.txt says ready', status: 'unknown' as const },
+];
+test('after a reopen, wrap-up verifies again: the report must not keep the reopened round’s verdicts', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt)) return void board.add([task('fix d2', { touches: ['fixed.txt'] })]);
+      if (!board.all().some((t) => t.title === 'fix d2')) return { declare: 'done' };
+      // after the fix: never declares again, so the run ends as stalled and wrap-up has to verify the fixed branch
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title === 'fix d2' ? 'fixed.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) =>
+      c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'fail', evidence: 'not ready yet' }] } : { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }, { id: 'd2', status: 'pass', evidence: 'fixed' }] },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.match(String(h.store.meta.stopReason), /stalled/);
+    assert.equal(h.finalPrompts.length, 2, 'wrap-up verified the fixed branch');
+    assert.match(h.finalPrompts[1], /\(no claim: verifying at wrap-up\)/);
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass'], 'not round 1\'s fail');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('endgame: a review task touching the missing deliverable is not its writer, so the planner is asked for one', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 4000,
+    cfg: { maxAttempts: 1, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame from ~2.5 s
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('synth', { touches: ['REPORT.md'] }), task('qa', { kind: 'review', touches: ['REPORT.md'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+      if (/ENDGAME/.test(prompt) && !board.all().some((t) => t.title === 'write report again')) board.add([task('write report again', { touches: ['REPORT.md'] })]);
+    },
+    worker: async (t, cwd) => {
+      if (t.title === 'synth') {
+        await sleep(2550); // fails for good inside the endgame
+        return done('nothing');
+      }
+      if (t.title === 'qa') {
+        await sleep(1500); // a long review: as "the writer" it would hold the only slot past the deadline
+        return done('reviewed');
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.ok(h.plannerPrompts.some((p) => /ENDGAME/.test(p)), 'the planner was asked for a writer');
+    // Not asserted: that the new writer runs. The review still takes the free slot while the planner adds the writer (non-writers may start when no writer exists yet): a separate gap, logged in SESSION.md.
+  } finally {
+    h.cleanup();
+  }
+});
