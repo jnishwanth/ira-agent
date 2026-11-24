@@ -33,7 +33,7 @@ export async function runDaemon(runDir: string): Promise<number> {
   const setup = await (async () => {
     try {
       const model = resolveModel(cfg);
-      return { thinking: cfg.thinking, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id) };
+      return { thinking: cfg.thinking, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id, { engineHint: model.provider }) };
     } catch {
       return { thinking: cfg.thinking };
     }

@@ -379,22 +379,44 @@ test('the save grace is bounded, and the hard stop never waits for a save', asyn
 });
 
 test('describeServer: the model’s advertised efforts and the server version; whatever cannot be read stays undefined', async () => {
-  const models = { object: 'list', data: [{ id: 'other' }, { id: 'qwen', reasoning: { thinks: true, efforts: ['low', 'medium', 'xhigh'], default: 'xhigh' } }] };
+  const models = { object: 'list', data: [{ id: 'other' }, { id: 'qwen', owned_by: 'splash', max_model_len: 262144, reasoning: { thinks: true, efforts: ['low', 'medium', 'xhigh'], default: 'xhigh' } }] };
   const srv = http.createServer((req, res) => {
-    if (req.url === '/v1/models') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(models));
+    if (req.url === '/v1/models') res.writeHead(200, { 'content-type': 'application/json', server: 'Splash' }).end(JSON.stringify(models));
     else res.writeHead(500).end();
   });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
   const url = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
   try {
-    assert.deepEqual(await describeServer(url, 'qwen', { version: async () => 'Splash 9.9.9' }), { version: 'Splash 9.9.9', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' });
-    assert.deepEqual(await describeServer(url, 'missing', { version: async () => undefined }), { version: undefined, efforts: undefined, defaultEffort: undefined }, 'model not listed');
+    const asked: string[] = [];
+    const version = async (e: string) => (asked.push(e), 'Splash 9.9.9');
+    assert.deepEqual(await describeServer(url, 'qwen', { version }), { engine: 'splash', version: 'Splash 9.9.9', contextLength: 262144, efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' });
+    assert.deepEqual(asked, ['splash'], 'the version comes from the engine that answered');
+    assert.deepEqual(await describeServer(url, 'missing', { version: async () => undefined }), { engine: 'splash', version: undefined, contextLength: undefined, efforts: undefined, defaultEffort: undefined }, 'model not listed: the engine still comes from the header');
     const broken = await describeServer(url, 'qwen', { version: async () => { throw new Error('no splash on PATH'); } });
     assert.equal(broken.version, undefined, 'a failing version command does not throw');
   } finally {
     srv.close();
   }
-  assert.deepEqual(await describeServer('http://127.0.0.1:1', 'qwen', { timeoutMs: 500, version: async () => undefined }), { version: undefined, efforts: undefined, defaultEffort: undefined }, 'server down');
+  assert.deepEqual(await describeServer('http://127.0.0.1:1', 'qwen', { timeoutMs: 500, version: async () => undefined }), { engine: undefined, version: undefined, contextLength: undefined, efforts: undefined, defaultEffort: undefined }, 'server down');
+  const loading = await describeServer('http://127.0.0.1:1', 'qwen', { timeoutMs: 500, engineHint: 'Kapitsa', version: async (e) => `${e} 0.2.40` });
+  assert.deepEqual([loading.engine, loading.version], ['kapitsa', 'kapitsa 0.2.40'], 'still loading: the pi provider name is the hint');
+
+  // A Kapitsa-style server: no reasoning field, identified by owned_by only.
+  const k = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'qwen3.8-27b:6bit', owned_by: 'Kapitsa' }] })));
+  await new Promise<void>((r) => k.listen(0, '127.0.0.1', () => r()));
+  try {
+    const kurl = `http://127.0.0.1:${(k.address() as any).port}`;
+    const ks = await describeServer(kurl, 'qwen3.8-27b:6bit', { version: async (e) => e });
+    assert.deepEqual([ks.engine, ks.version, ks.efforts], ['kapitsa', 'kapitsa', undefined]);
+  } finally {
+    k.close();
+  }
+});
+
+test('engineVersion runs only known engine CLIs: the name comes from a server reply', async () => {
+  const { engineVersion } = await import('../src/server.js');
+  assert.equal(await engineVersion('rm'), undefined);
+  assert.equal(await engineVersion('../../bin/sh'), undefined);
 });
 
 test('a budget abort waits while the result tool is being written; without the hold the verdict is lost', async () => {

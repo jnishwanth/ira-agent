@@ -46,7 +46,7 @@ export interface Level {
 export interface RunSetup {
   thinking?: Partial<Record<Role, { level: string; budget: number }>>;
   model?: { provider: string; id: string };
-  server?: { version?: string; efforts?: string[]; defaultEffort?: string };
+  server?: { engine?: string; version?: string; contextLength?: number; efforts?: string[]; defaultEffort?: string };
 }
 
 export interface SessionStats {
@@ -352,7 +352,7 @@ function daemonWindows(events: any[], alive: boolean, now: number): Interval[] {
  */
 function sameSetup(a: RunSetup, b: RunSetup): boolean {
   if (stable(a.thinking) !== stable(b.thinking) || stable(a.model) !== stable(b.model)) return false;
-  for (const key of ['version', 'efforts', 'defaultEffort'] as const) {
+  for (const key of ['engine', 'version', 'contextLength', 'efforts', 'defaultEffort'] as const) {
     const x = a.server?.[key];
     const y = b.server?.[key];
     if (x !== undefined && y !== undefined && stable(x) !== stable(y)) return false;
@@ -445,7 +445,9 @@ export function renderStats(runs: RunStats[]): string {
   row('', (r) => clip(r.id, 30));
   row('objective', (r) => clip(r.objective.replace(/\s+/g, ' '), 30));
   row('status', (r) => r.status);
-  row('server', (r) => r.setup?.server?.version ?? 'n/a');
+  row('server', (r) => r.setup?.server?.version ?? r.setup?.server?.engine ?? 'n/a');
+  row('model', (r) => (r.setup?.model?.id ? clip(r.setup.model.id.replace(/^.*\//, ''), 30) : 'n/a'));
+  row('context window', (r) => (r.setup?.server?.contextLength ? `${Math.round(r.setup.server.contextLength / 1024)}k` : 'n/a'));
   if (runs.some((r) => r.setupChanged))
     row('setup changed on resume', (r) => (r.setupChanged ? 'yes' : 'no'));
   row('wall clock', (r) =>
