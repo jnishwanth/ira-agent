@@ -25,6 +25,19 @@ export const PAGE_OUTCOMES = ['ok', 'thin', 'not-found', 'blocked', 'server', 'n
 export type PageOutcome = (typeof PAGE_OUTCOMES)[number];
 
 export type StatsRole = Role | 'unknown';
+/** Why a task attempt did not succeed (task_end with outcome retry/failed), from IRA's own reason prefixes. */
+export const FAIL_KINDS = ['no-changes', 'check', 'verifier', 'merge-conflict', 'context-overflow', 'agent-error', 'other'] as const;
+export type FailKind = (typeof FAIL_KINDS)[number];
+/** A tool call whose result is the session's work: aborting it loses that work (run-agent's save hold covers these). */
+const SAVE_LIKE = new Set(['write', 'edit', 'finish_task', 'verdict', 'report_dod', 'report_findings', 'add_tasks', 'update_task', 'cancel_task', 'set_plan', 'declare_objective_complete']);
+/** One write/edit call bigger than this outlasts a steer (the worker rule says "under about 10,000 characters"). */
+export const BIG_WRITE_CHARS = 10_000;
+/**
+ * Above pi's 50 KB cap on its own tools' results (read/grep/bash land at 45-50k when cut), so only a result nothing cut
+ * counts: an extension's, like run D's 3.2 MB web_fetch that overflowed the context window twice.
+ */
+export const BIG_RESULT_CHARS = 52_000;
+
 export const ROLE_ORDER: StatsRole[] = ['preflight', 'planner', 'worker', 'verifier', 'finalverify', 'redteam', 'unknown'];
 
 /** [start, end] in epoch ms. */
@@ -63,6 +76,20 @@ export interface SessionStats {
   /** Same tool, same arguments AND same result as an earlier call in the session: nothing new was learned. */
   wastedRepeats: number;
   pages: Record<PageOutcome, number>;
+  /** Time spent generating (sum of turn durations): output / genMs is the role's speed per turn. */
+  genMs: number;
+  /** Save-like calls (write/edit, result tools, board edits) whose result was "Operation aborted": work thrown away. */
+  lostSaves: number;
+  /** Output tokens of the messages that generated those calls. */
+  lostTokens: number;
+  /** Characters in the largest single write/edit call (all of an edit's newText). */
+  largestWrite: number;
+  /** write/edit calls over BIG_WRITE_CHARS. */
+  bigWrites: number;
+  /** Tool results over BIG_RESULT_CHARS. */
+  bigResults: number;
+  /** Requests the server refused because the prompt exceeded the context window. */
+  contextOverflows: number;
 }
 
 export interface RoleStats extends Omit<
@@ -89,6 +116,27 @@ export interface RunStats {
   /** The first daemon's setup. `setupChanged`: a resumed daemon ran with a different one. */
   setup?: RunSetup;
   setupChanged: boolean;
+  /** First daemon start → first task start: how long planning kept the workers idle (run D: 18.3 min). */
+  firstTaskMs?: number;
+  /** Planner calls, their total time, and how many ended on a budget instead of finishing. */
+  planner: { calls: number; ms: number; budgetEnded: number };
+  /** Failed task attempts (retry or failed) by reason. */
+  failures: Record<FailKind, number>;
+  /** Done-criteria as the run ended. */
+  dod: { pass: number; fail: number; unknown: number };
+  /** Final verification rounds, how many delivered a verdict, and how many were skipped for lack of time. */
+  finalVerify: { rounds: number; verdicts: number; skipped: number };
+}
+
+/** Which failure an attempt's reason describes. The prefixes are IRA's own (verify.ts, loop.ts). */
+export function failKind(reason: string): FailKind {
+  const r = reason.trimStart();
+  if (r.startsWith('No files were changed')) return 'no-changes';
+  if (r.startsWith('Check command')) return 'check';
+  if (r.startsWith('verifier rejected')) return 'verifier';
+  if (r.startsWith('merge conflict')) return 'merge-conflict';
+  if (r.startsWith('agent error')) return /context window|context_length_exceeded/i.test(r) ? 'context-overflow' : 'agent-error';
+  return 'other';
 }
 
 const zeros = <K extends string>(keys: readonly K[]) =>
@@ -103,6 +151,13 @@ const emptySession = (): SessionStats => ({
   errors: zeros(ERROR_KINDS),
   wastedRepeats: 0,
   pages: zeros(PAGE_OUTCOMES),
+  genMs: 0,
+  lostSaves: 0,
+  lostTokens: 0,
+  largestWrite: 0,
+  bigWrites: 0,
+  bigResults: 0,
+  contextOverflows: 0,
 });
 const emptyRole = (): RoleStats => ({
   sessions: 0,
@@ -114,6 +169,13 @@ const emptyRole = (): RoleStats => ({
   errors: zeros(ERROR_KINDS),
   wastedRepeats: 0,
   pages: zeros(PAGE_OUTCOMES),
+  genMs: 0,
+  lostSaves: 0,
+  lostTokens: 0,
+  largestWrite: 0,
+  bigWrites: 0,
+  bigResults: 0,
+  contextOverflows: 0,
   thinkingLevels: [],
 });
 
@@ -237,6 +299,7 @@ export function readSession(lines: string[]): SessionStats {
   const s = emptySession();
   const calls = new Map<string, string>();
   const seen = new Set<string>();
+  const callTurn = new Map<string, { output: number; counted: boolean }>(); // call id -> the message that generated it
   for (const line of lines) {
     let e: any;
     try {
@@ -257,16 +320,36 @@ export function readSession(lines: string[]): SessionStats {
       // message.timestamp is when the request started; the entry's timestamp is when the message was written (its end).
       const start = Number(m.timestamp);
       const end = Date.parse(e.timestamp);
-      if (Number.isFinite(start) && Number.isFinite(end) && end >= start)
+      if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
         s.spans.push({ start, end, output: u.output ?? 0 });
+        s.genMs += end - start;
+      }
+      if (m.stopReason === 'error' && /context window|context_length_exceeded/i.test(String(m.errorMessage ?? ''))) s.contextOverflows++;
+      const turn = { output: u.output ?? 0, counted: false };
       for (const c of m.content ?? []) {
         if (c?.type !== 'toolCall') continue;
         s.toolCalls++;
         calls.set(c.id, `${c.name}\0${stable(c.arguments)}`);
+        callTurn.set(c.id, turn);
+        if (c.name === 'write' || c.name === 'edit') {
+          const n = writtenChars(c.arguments);
+          s.largestWrite = Math.max(s.largestWrite, n);
+          if (n > BIG_WRITE_CHARS) s.bigWrites++;
+        }
       }
     } else if (m.role === 'toolResult') {
       const text = (m.content ?? []).filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('');
-      if (m.isError) s.errors[classifyError(m.toolName, text)]++;
+      if (text.length > BIG_RESULT_CHARS) s.bigResults++;
+      const kind = m.isError ? classifyError(m.toolName, text) : undefined;
+      if (kind) s.errors[kind]++;
+      if (kind === 'aborted' && SAVE_LIKE.has(m.toolName)) {
+        s.lostSaves++;
+        const turn = callTurn.get(m.toolCallId);
+        if (turn && !turn.counted) {
+          turn.counted = true; // two aborted saves from one message lost that message's tokens once
+          s.lostTokens += turn.output;
+        }
+      }
       const call = calls.get(m.toolCallId);
       if (call !== undefined) {
         const key = `${call}\0${text}`;
@@ -289,8 +372,23 @@ export function readSession(lines: string[]): SessionStats {
   return s;
 }
 
+/** Characters a write/edit call puts in the file: write's content, or every newText of an edit. */
+function writtenChars(args: any): number {
+  if (!args || typeof args !== 'object') return 0;
+  if (typeof args.content === 'string') return args.content.length;
+  const edits = Array.isArray(args.edits) ? args.edits : [args];
+  return edits.reduce((a: number, e: any) => a + (typeof e?.newText === 'string' ? e.newText.length : 0), 0);
+}
+
 function addTo(r: RoleStats, s: SessionStats): void {
   r.sessions++;
+  r.genMs += s.genMs;
+  r.lostSaves += s.lostSaves;
+  r.lostTokens += s.lostTokens;
+  r.largestWrite = Math.max(r.largestWrite, s.largestWrite);
+  r.bigWrites += s.bigWrites;
+  r.bigResults += s.bigResults;
+  r.contextOverflows += s.contextOverflows;
   r.turns += s.turns;
   r.input += s.input;
   r.output += s.output;
@@ -391,6 +489,34 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
 
   const tasks = { done: 0, retry: 0, failed: 0, requeued: 0 };
   for (const e of events) if (e.type === 'task_end' && e.outcome in tasks) tasks[e.outcome as keyof typeof tasks]++;
+  const failures = zeros(FAIL_KINDS);
+  for (const e of events) if (e.type === 'task_end' && (e.outcome === 'retry' || e.outcome === 'failed')) failures[failKind(String(e.reason ?? ''))]++;
+
+  const ts = (e: any) => Date.parse(e?.ts);
+  const firstStart = events.find((e) => e.type === 'daemon_start');
+  const firstTask = events.find((e) => e.type === 'task_start');
+  const firstTaskMs = firstStart && firstTask && ts(firstTask) >= ts(firstStart) ? ts(firstTask) - ts(firstStart) : undefined;
+  const planner = { calls: 0, ms: 0, budgetEnded: 0 };
+  let plannerFrom: number | undefined;
+  for (const e of events) {
+    if (e.type === 'planner_start') plannerFrom = ts(e);
+    else if (e.type === 'planner_end') {
+      planner.calls++;
+      if (plannerFrom !== undefined && ts(e) >= plannerFrom) planner.ms += ts(e) - plannerFrom;
+      if (e.reason === 'budget' || e.reason === 'wallclock') planner.budgetEnded++;
+      plannerFrom = undefined;
+    }
+  }
+  const finalVerify = { rounds: 0, verdicts: 0, skipped: 0 };
+  for (const e of events) {
+    if (e.type === 'final_verify') {
+      finalVerify.rounds++;
+      if (Array.isArray(e.items) && e.items.length) finalVerify.verdicts++;
+    } else if (e.type === 'final_verify_error') finalVerify.rounds++;
+    else if (e.type === 'final_verify_skipped') finalVerify.skipped++;
+  }
+  const dod = { pass: 0, fail: 0, unknown: 0 };
+  for (const d of meta.dod ?? []) dod[d.status === 'pass' || d.status === 'fail' ? d.status : 'unknown']++;
 
   // Busy time is measured inside the daemons' windows, so busy ≤ wall. Preflight runs before daemon_start: counting it
   // made the Nov 16 run (1h54m wall) look 2h00m busy, though only 110.6 of its 121 busy minutes were inside the run.
@@ -425,6 +551,11 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     concurrency: concurrency(inWindow),
     setup: setups[0],
     setupChanged,
+    firstTaskMs,
+    planner,
+    failures,
+    dod,
+    finalVerify,
   };
 }
 
@@ -478,6 +609,17 @@ export function renderStats(runs: RunStats[]): string {
       : 'n/a';
   });
   row('tasks done/retry/failed', (r) => `${r.tasks.done}/${r.tasks.retry}/${r.tasks.failed}${r.tasks.requeued ? ` +${r.tasks.requeued} requeued` : ''}`);
+  for (const k of FAIL_KINDS.filter((k) => runs.some((r) => r.failures[k] > 0))) row(`  failed attempt: ${k}`, (r) => String(r.failures[k]));
+  row('first task after', (r) => (r.firstTaskMs === undefined ? 'n/a' : formatDuration(r.firstTaskMs)));
+  row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
+  row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
+  row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);
+  // Work safety: each of these lost a deliverable or a task in a live run (E's report, D's context overflow).
+  row('lost saves (tokens)', (r) => (r.total.lostSaves ? `${r.total.lostSaves} (${tok(r.total.lostTokens)})` : '0'));
+  row('largest write', (r) => (r.total.largestWrite ? `${tok(r.total.largestWrite)} chars` : '—'));
+  row(`writes > ${tok(BIG_WRITE_CHARS)} chars`, (r) => String(r.total.bigWrites));
+  row(`tool results > ${tok(BIG_RESULT_CHARS)} chars`, (r) => String(r.total.bigResults));
+  row('context overflows', (r) => String(r.total.contextOverflows));
   row('output tokens', (r) => tok(r.total.output));
   row('thinking share', (r) => pct(r.total.reasoning, r.total.output));
   row('prompt cache hit', (r) => pct(r.total.cacheRead, r.total.cacheRead + r.total.input));
@@ -501,6 +643,9 @@ export function renderStats(runs: RunStats[]): string {
       'output tokens',
       of((s) => tok(s.output)),
     );
+    // Output per second of a turn, request start to message end: prompt processing + decode, as the role experiences it.
+    // With requests in flight it shares the server, so compare runs at similar 'mean in flight'.
+    row('tok/s per turn', of((s) => (s.genMs > 0 ? (s.output / (s.genMs / 1000)).toFixed(1) : 'n/a')));
     row(
       'thinking',
       of(
@@ -522,6 +667,7 @@ export function renderStats(runs: RunStats[]): string {
         `errors: ${k}`,
         of((s) => String(s.errors[k])),
       );
+    if (runs.some((r) => (r.roles[role]?.lostSaves ?? 0) > 0)) row('lost saves', of((s) => String(s.lostSaves)));
     if (runs.some((r) => (r.roles[role]?.wastedRepeats ?? 0) > 0))
       row(
         'wasted repeats',

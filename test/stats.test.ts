@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, classifyError, collectRunStats, concurrency, pageOutcome, readSession, renderStats, roleFromFolder, type Level, type Span } from '../src/stats.js';
+import { busyMs, classifyError, collectRunStats, concurrency, failKind, pageOutcome, readSession, renderStats, roleFromFolder, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -362,6 +362,87 @@ test('renderStats: one column per run; a role missing from a run shows —; fail
     assert.doesNotMatch(out, /2 in flight/, 'only levels some run reached');
     assert.match(lines.find((l) => l.startsWith('mean in flight'))!, /1\.00\s+1\.00/);
     assert.doesNotMatch(out, /setup changed on resume/, 'only shown when a run changed');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('readSession: lost saves (and their tokens once per message), write sizes, oversized results, context overflows, generation time', () => {
+  const big = call('write', { path: 'REPORT.md', content: 'x'.repeat(12_000) });
+  const small = call('edit', { path: 'a.md', edits: [{ oldText: 'a', newText: 'y'.repeat(300) }, { oldText: 'b', newText: 'z'.repeat(200) }] });
+  const lostA = call('write', { path: 'b.md', content: 'w'.repeat(5_000) });
+  const lostB = call('finish_task', { status: 'partial' });
+  const killedBash = call('bash', { command: 'sleep 999' });
+  const fetch = call('web_fetch', { urls: ['https://example.com/r.json'] });
+  const read = call('read', { path: 'big.md' });
+  const overflow = entry(9_000, { type: 'message', message: { role: 'assistant', content: [], usage: { input: 0, output: 0, cacheRead: 0 }, stopReason: 'error', errorMessage: '400: {"message":"prompt exceeds the context window","code":"context_length_exceeded"}', timestamp: T0 + 9_000 } });
+  const s = readSession([
+    header(),
+    assistant(0, 1_000, { output: 3_000, calls: [big, small] }),
+    result(1_100, big, 'Successfully wrote 12000 bytes'),
+    result(1_100, small, 'Successfully replaced 2 blocks'),
+    assistant(2_000, 4_000, { output: 1_500, calls: [lostA, lostB] }), // E's case: the whole message's work thrown away
+    result(4_100, lostA, 'Operation aborted', { isError: true }),
+    result(4_100, lostB, 'Operation aborted', { isError: true }),
+    assistant(5_000, 6_000, { output: 40, calls: [killedBash, fetch, read] }),
+    result(6_100, killedBash, 'partial output\n\nCommand aborted', { isError: true }),
+    result(6_100, fetch, 'j'.repeat(3_000_000)), // D's uncapped web_fetch
+    result(6_100, read, 'r'.repeat(50_000)), // pi cuts its own tools at 50 KB: normal, not oversized
+    overflow,
+  ]);
+  assert.equal(s.largestWrite, 12_000);
+  assert.equal(s.bigWrites, 1, 'only the 12k write is over 10k (the edit puts 500 chars)');
+  assert.equal(s.lostSaves, 2);
+  assert.equal(s.lostTokens, 1_500, 'two aborted saves from one message lost its tokens once');
+  assert.equal(s.errors.aborted, 3, 'the aborted bash is an error, but not lost work');
+  assert.equal(s.bigResults, 1, 'the 3 MB fetch, not the 50k read');
+  assert.equal(s.contextOverflows, 1);
+  assert.equal(s.genMs, 1_000 + 2_000 + 1_000 + 0);
+});
+
+test('failKind: IRA’s own attempt-failure reasons', () => {
+  assert.equal(failKind('No files were changed. A work task must leave its result in files in the workspace (not only in chat).'), 'no-changes');
+  assert.equal(failKind('Check command `python3 -m unittest -q` exited 1. Fix the problem so it passes.'), 'check');
+  assert.equal(failKind('verifier rejected the work: deadlines are missing'), 'verifier');
+  assert.equal(failKind('merge conflict with work already on the branch (REPORT.md)'), 'merge-conflict');
+  assert.equal(failKind('agent error: 400: {"message":"prompt exceeds the context window","code":"context_length_exceeded"}'), 'context-overflow');
+  assert.equal(failKind('agent error: socket hang up'), 'agent-error');
+  assert.equal(failKind('something new'), 'other');
+});
+
+test('collectRunStats: time to first task, planner time and budget ends, failure kinds, done-criteria, final-verify verdicts', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 7_200_000), workers: 2, now: new Date(T0) });
+    const store = RunStore.open(meta.runDir);
+    store.update({ dod: [{ id: 'd1', text: 'a', status: 'pass' }, { id: 'd2', text: 'b', status: 'fail' }, { id: 'd3', text: 'c', status: 'unknown' }] });
+    const p = runPaths(meta.runDir);
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking: {} },
+      { ts: iso(1_000), type: 'planner_start' },
+      { ts: iso(61_000), type: 'planner_end', reason: 'budget' }, // D's first call
+      { ts: iso(62_000), type: 'planner_start' },
+      { ts: iso(92_000), type: 'planner_end', reason: 'finished' },
+      { ts: iso(93_000), type: 'task_start', id: 't1' },
+      { ts: iso(200_000), type: 'task_end', id: 't1', outcome: 'retry', reason: 'No files were changed. A work task must leave its result in files.' },
+      { ts: iso(300_000), type: 'task_end', id: 't1', outcome: 'failed', reason: 'agent error: 400: prompt exceeds the context window' },
+      { ts: iso(400_000), type: 'final_verify', reason: 'finished', items: ['d1:pass', 'd2:fail'] },
+      { ts: iso(401_000), type: 'final_verify_error', error: 'boom' },
+      { ts: iso(402_000), type: 'final_verify_skipped', reason: 'too little time left for a graceful stop' },
+      { ts: iso(500_000), type: 'run_end', status: 'stopped' },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const s = collectRunStats(meta.runDir);
+    assert.equal(s.firstTaskMs, 93_000);
+    assert.deepEqual(s.planner, { calls: 2, ms: 90_000, budgetEnded: 1 });
+    assert.equal(s.failures['no-changes'], 1);
+    assert.equal(s.failures['context-overflow'], 1);
+    assert.deepEqual(s.dod, { pass: 1, fail: 1, unknown: 1 });
+    assert.deepEqual(s.finalVerify, { rounds: 2, verdicts: 1, skipped: 1 });
+    const out = renderStats([s]);
+    for (const label of ['first task after', 'planner calls / time', 'failed attempt: no-changes', 'done-criteria pass/fail/?', 'final verify verdicts', 'lost saves (tokens)', 'context overflows'])
+      assert.match(out, new RegExp(label.replace(/[?/()]/g, '\\$&')));
+    assert.match(out, /planner calls \/ time\s+2 \/ 1m30s \(1 hit budget\)/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
