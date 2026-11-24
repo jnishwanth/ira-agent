@@ -157,10 +157,12 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
     name: 'set_plan',
     label: 'Set plan',
     description: 'Record the definition of done, deliverables and approach for this run. Only allowed before any task has completed.',
+    // approach first: in 5 of 13 runs the first set_plan wrote the two long arrays and closed the object before reaching
+    // approach (then third), costing a validation round trip on the way to the first task.
     parameters: Type.Object({
+      approach: Type.String({ description: 'The plan in a few sentences (write this first).' }),
       definitionOfDone: Type.Array(Type.String(), { minItems: 1, maxItems: 8, description: 'Concrete, independently checkable criteria. Each states how it can be verified.' }),
       deliverables: Type.Array(Type.String(), { description: 'Files/directories that hold the result (e.g. REPORT.md, src/ratelimit.ts).' }),
-      approach: Type.String({ description: 'The plan in a few sentences.' }),
       check: Type.Optional(Type.String({ description: 'A shell command that must exit 0 for work to be accepted (e.g. "npm test"). Omit if there is none.' })),
     }),
     async execute(_id, p) {
