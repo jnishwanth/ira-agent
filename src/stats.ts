@@ -126,6 +126,43 @@ export interface RunStats {
   dod: { pass: number; fail: number; unknown: number };
   /** Final verification rounds, how many delivered a verdict, and how many were skipped for lack of time. */
   finalVerify: { rounds: number; verdicts: number; skipped: number };
+  /**
+   * Worker capacity left unused in the work phase (daemon windows, before wrap-up): slot-time with no task running, out of
+   * workers × work time, and how much of it fell while the planner ran. Runs D and E: 22-29% idle, mostly while planning.
+   */
+  slots: { workers: number; workMs: number; idleMs: number; idleWhilePlanningMs: number };
+}
+
+/** Idle worker slot-time between `from` and `to`, inside the daemon windows, from task and planner start/end events. */
+export function slotIdle(events: any[], workers: number, windows: Interval[], to: number): { workMs: number; idleMs: number; idleWhilePlanningMs: number } {
+  const marks = events
+    .map((e) => ({ t: Date.parse(e.ts), d: e.type === 'task_start' ? 1 : e.type === 'task_end' ? -1 : 0, p: e.type === 'planner_start' ? 1 : e.type === 'planner_end' ? -1 : 0 }))
+    .filter((m) => Number.isFinite(m.t) && (m.d || m.p))
+    .sort((a, b) => a.t - b.t);
+  let running = 0;
+  let planning = 0;
+  let workMs = 0;
+  let idleMs = 0;
+  let idleWhilePlanningMs = 0;
+  const account = (a: number, b: number) => {
+    for (const [wa, wb] of windows) {
+      const ms = Math.min(b, wb, to) - Math.max(a, wa);
+      if (ms <= 0) continue;
+      const free = Math.max(0, workers - running) * ms;
+      workMs += ms;
+      idleMs += free;
+      if (planning > 0) idleWhilePlanningMs += free;
+    }
+  };
+  let prev = -Infinity;
+  for (const m of marks) {
+    account(prev, m.t);
+    running = Math.max(0, running + m.d);
+    planning = Math.max(0, planning + m.p);
+    prev = m.t;
+  }
+  account(prev, Infinity);
+  return { workMs, idleMs, idleWhilePlanningMs };
 }
 
 /** Which failure an attempt's reason describes. The prefixes are IRA's own (verify.ts, loop.ts). */
@@ -528,6 +565,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     ? windows.flatMap(([from, to]) => spans.map((t) => clipSpan(t, from, to))).filter((t) => t.end > t.start)
     : spans.filter((t) => t.end > t.start && t.role !== 'preflight');
   const busy = busyMs(inWindow.map((t): Interval => [t.start, t.end]));
+  const wrapAt = events.find((e) => e.type === 'wrap_up_started');
+  const slots = { workers: meta.workers, ...slotIdle(events, meta.workers, windows, wrapAt ? ts(wrapAt) : Infinity) };
 
   // Recorded on every daemon start (a resumed daemon reloads config.json and reconnects to the server).
   const setups = events
@@ -556,6 +595,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     failures,
     dod,
     finalVerify,
+    slots,
   };
 }
 
@@ -611,6 +651,8 @@ export function renderStats(runs: RunStats[]): string {
   row('tasks done/retry/failed', (r) => `${r.tasks.done}/${r.tasks.retry}/${r.tasks.failed}${r.tasks.requeued ? ` +${r.tasks.requeued} requeued` : ''}`);
   for (const k of FAIL_KINDS.filter((k) => runs.some((r) => r.failures[k] > 0))) row(`  failed attempt: ${k}`, (r) => String(r.failures[k]));
   row('first task after', (r) => (r.firstTaskMs === undefined ? 'n/a' : formatDuration(r.firstTaskMs)));
+  row('worker slots idle', (r) => (r.slots.workMs > 0 ? `${pct(r.slots.idleMs, r.slots.workers * r.slots.workMs)} (${formatDuration(r.slots.idleWhilePlanningMs)} while planning)` : 'n/a'));
+  row('planner share of output', (r) => pct(r.roles.planner?.output, r.total.output));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
   row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);

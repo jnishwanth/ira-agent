@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, classifyError, collectRunStats, concurrency, failKind, pageOutcome, readSession, renderStats, roleFromFolder, type Level, type Span } from '../src/stats.js';
+import { busyMs, classifyError, collectRunStats, concurrency, failKind, pageOutcome, readSession, renderStats, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -446,4 +446,15 @@ test('collectRunStats: time to first task, planner time and budget ends, failure
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('slotIdle: idle worker slot-time in the work phase, how much while planning; daemon gaps and wrap-up are not work', () => {
+  const ev = (s: number, type: string) => ({ ts: iso(s * 1000), type });
+  const events = [ev(0, 'task_start'), ev(10, 'task_start'), ev(50, 'task_end'), ev(50, 'planner_start'), ev(70, 'planner_end'), ev(100, 'task_end')];
+  const s = (n: number) => n * 1000;
+  // 2 workers over 0-100 s: one running 0-10 (1 free), two 10-50 (0), one 50-100 (1 free); the planner ran 50-70.
+  assert.deepEqual(slotIdle(events, 2, [[T0, T0 + s(100)]], Infinity), { workMs: s(100), idleMs: s(10 + 50), idleWhilePlanningMs: s(20) });
+  assert.deepEqual(slotIdle(events, 2, [[T0, T0 + s(100)]], T0 + s(80)), { workMs: s(80), idleMs: s(10 + 30), idleWhilePlanningMs: s(20) }, 'wrap-up at 80 s ends the work phase');
+  assert.deepEqual(slotIdle(events, 2, [[T0, T0 + s(30)], [T0 + s(60), T0 + s(100)]], Infinity), { workMs: s(70), idleMs: s(10 + 40), idleWhilePlanningMs: s(10) }, 'the 30-60 s gap between daemons is not work time');
+  assert.deepEqual(slotIdle([], 2, [[T0, T0 + s(10)]], Infinity), { workMs: s(10), idleMs: s(20), idleWhilePlanningMs: 0 }, 'nothing ran: all idle');
 });
