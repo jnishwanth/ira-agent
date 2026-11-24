@@ -597,4 +597,14 @@ test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapit
   } finally {
     srv.close();
   }
+  // A model whose owned_by is its maker, not the engine: the pi provider's name wins; with no hint, the raw owner is kept.
+  const maker = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'inkling-2-mini', owned_by: 'thinkingmachines' }] })));
+  await new Promise<void>((r) => maker.listen(0, '127.0.0.1', () => r()));
+  try {
+    const murl = `http://127.0.0.1:${(maker.address() as any).port}`;
+    assert.equal((await describeServer(murl, 'inkling-2-mini', { engineHint: 'kapitsa', version: async () => undefined })).engine, 'kapitsa');
+    assert.equal((await describeServer(murl, 'inkling-2-mini', { version: async () => undefined })).engine, 'thinkingmachines');
+  } finally {
+    maker.close();
+  }
 });

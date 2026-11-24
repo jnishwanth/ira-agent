@@ -71,8 +71,11 @@ export async function describeServer(
   const res = await fetch(`${serverUrl}/v1/models`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => undefined);
   const models = res?.ok ? await res.json().catch(() => undefined) : undefined;
   const model = (models as any)?.data?.find((m: any) => m?.id === modelId);
-  // The server names itself; while it is still loading, fall back to the pi provider's name (the daemon passes it).
-  const engine = engineName(res?.headers.get('server')) ?? engineName(model?.owned_by) ?? engineName(o.engineHint);
+  // The server names itself in its `Server` header. `owned_by` names the engine only for some engines (Splash "splash",
+  // Kapitsa "nace"); for others it may be the model's maker, so it counts only when it is a known engine. Otherwise the pi
+  // provider's name (the daemon passes it), which also covers a server that is still loading.
+  const owner = engineName(model?.owned_by);
+  const engine = engineName(res?.headers.get('server')) ?? (owner && ENGINE_CLIS.has(owner) ? owner : undefined) ?? engineName(o.engineHint) ?? owner;
   // Kapitsa reports its version over HTTP (no exec needed); otherwise ask the engine's CLI.
   const httpVersion = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : undefined;
   const version = httpVersion ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
