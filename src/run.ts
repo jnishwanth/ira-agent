@@ -36,8 +36,8 @@ export interface RunMeta {
   redTeam: { ran?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
   finalVerify?: { notChecked: string[] };
-  /** At the last final verification: URLs cited in the deliverables, and the ones no web_fetch in the run opened (first 30). */
-  citations?: { cited: number; unopened: string[] };
+  /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */
+  citations?: { cited: number; unopenedCount: number; unopened: string[] };
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

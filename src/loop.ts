@@ -411,7 +411,11 @@ export class Orchestrator {
   private async finalVerify(evidence: string | undefined, o: { signal?: AbortSignal; endsAt?: number }): Promise<{ ok: boolean; problems: string[] }> {
     const { ws, store, board, cfg, factory } = this.d;
     this.finalVerifyAttempted = true;
-    store.update((m) => void delete m.finalVerify); // leftovers belong to the round that wrote them, not to a later branch state
+    store.update((m) => {
+      // Leftovers and citation gaps belong to the round that wrote them, not to a later branch state.
+      delete m.finalVerify;
+      delete m.citations;
+    });
     const problems: string[] = [];
     let handle: FinalVerifierHandle | undefined;
     let created = false;
@@ -423,6 +427,17 @@ export class Orchestrator {
         const r = await (this.d.check ?? runCheck)(store.meta.check, cwd);
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
+      }
+      // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened. Before the
+      // window is split: the scan reads every session log, and its time must not come out of the graceful stop.
+      // It fails open: a malformed log line must not cost the run its verification.
+      let citations: { cited: number; unopened: string[] } | undefined;
+      try {
+        citations = citationGaps(store.paths.runDir, ws.wsDir, store.meta.deliverables);
+        const c = citations;
+        store.update((m) => void (m.citations = { cited: c.cited, unopenedCount: c.unopened.length, unopened: c.unopened.slice(0, 30) }));
+      } catch (err: any) {
+        this.event('citation_scan_error', { error: String(err?.message ?? err) });
       }
       let signal = o.signal;
       let wallClockMs: number | undefined;
@@ -436,9 +451,6 @@ export class Orchestrator {
         signal = AbortSignal.timeout(times.hardMs);
         wallClockMs = times.budgetMs;
       }
-      // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened.
-      const citations = citationGaps(store.paths.runDir, ws.wsDir, store.meta.deliverables);
-      if (citations.cited) store.update((m) => void (m.citations = { cited: citations.cited, unopened: citations.unopened.slice(0, 30) }));
       const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations);
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);

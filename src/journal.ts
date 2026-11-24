@@ -138,7 +138,7 @@ export function renderReport(input: ReportInput): string {
   // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
   notChecked(out, meta.finalVerify?.notChecked, 'Not checked before verification had to stop');
   if (meta.citations?.cited) {
-    const n = meta.citations.unopened.length;
+    const n = meta.citations.unopenedCount ?? meta.citations.unopened.length; // run.json keeps only the first 30
     out.push('', `**Citations:** ${meta.citations.cited - n} of ${meta.citations.cited} cited URLs were opened during the run${n ? '. Never opened (check these claims first):' : '.'}`);
     for (const u of meta.citations.unopened.slice(0, 10)) out.push(`- ${u}`);
     if (n > 10) out.push(`- (+${n - 10} more)`);
