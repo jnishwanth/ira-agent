@@ -316,17 +316,7 @@ export class Orchestrator {
     const missing = this.missingDeliverables();
     if (missing.length === 0) return undefined;
     const writes = (t: Task) => mayTouch(t, missing);
-    // A writer whose dependency failed can never start, so it doesn't count: run 2026-11-24-1045's synthesis failed and
-    // its QA task (which also touched REPORT.md) waited on it forever, so the planner was never asked for a new writer
-    // and the run "stalled" with 12 min of work time left and no report.
-    const doomed = new Set(board.cannotStart().map((t) => t.id));
-    const writers = [...board.byStatus('pending').filter((t) => !doomed.has(t.id)), ...board.running()].filter(writes);
-    if (writers.length === 0) {
-      if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
-      return {
-        planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
-      };
-    }
+    // Pending writers stop waiting for unfinished tasks that don't write a missing deliverable (failed ones included).
     for (const t of board.byStatus('pending').filter(writes)) {
       const dropped = t.deps.filter((id) => {
         const dep = board.get(id);
@@ -339,6 +329,17 @@ export class Orchestrator {
       });
       this.event('endgame_relaxed', { id: t.id, dropped });
       this.persist();
+    }
+    // Only then: a writer still behind a failed task (a failed WRITER, which the step above keeps) can never start, so it
+    // doesn't count. Run 2026-11-24-1045's synthesis failed and its QA task (which also touched REPORT.md) waited on it
+    // forever, so the planner was never asked for a new writer and the run "stalled" with 12 min left and no report.
+    const doomed = new Set(board.cannotStart().map((t) => t.id));
+    const writers = [...board.byStatus('pending').filter((t) => !doomed.has(t.id)), ...board.running()].filter(writes);
+    if (writers.length === 0) {
+      if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
+      return {
+        planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
+      };
     }
     for (const [id, ctl] of this.taskSoft) {
       const t = board.get(id);

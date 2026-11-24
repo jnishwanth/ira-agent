@@ -1054,3 +1054,39 @@ test('a context overflow is retried with feedback that names the cause, not a ba
     h.cleanup();
   }
 });
+
+test('endgame: a writer behind a failed NON-writer is relaxed and starts (it is not counted as stranded)', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 4000,
+    // reserve 300 ms, endgame = the last 1200 ms of work time: it begins at ~2.5 s
+    cfg: { maxAttempts: 1, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } },
+    planner: async (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        board.add([task('write report', { touches: ['REPORT.md'], deps: ['t1'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+      if (/blocked by failed dependencies/.test(prompt)) await sleep(800); // still thinking when the endgame begins
+    },
+    worker: async (t, cwd) => {
+      if (t.title === 'research') {
+        await sleep(1950); // fails for good BEFORE the endgame: the writer is left behind a failed non-writer
+        return done('nothing');
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.board.get('t1')!.status, 'failed');
+    assert.ok(h.events().some((e) => e.type === 'endgame_relaxed' && e.id === 't2'), 'the failed research dependency was dropped');
+    assert.equal(h.board.get('t2')!.status, 'done', 'the writer started and delivered');
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')));
+  } finally {
+    h.cleanup();
+  }
+});
