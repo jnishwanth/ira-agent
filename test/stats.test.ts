@@ -458,3 +458,33 @@ test('slotIdle: idle worker slot-time in the work phase, how much while planning
   assert.deepEqual(slotIdle(events, 2, [[T0, T0 + s(30)], [T0 + s(60), T0 + s(100)]], Infinity), { workMs: s(70), idleMs: s(10 + 40), idleWhilePlanningMs: s(10) }, 'the 30-60 s gap between daemons is not work time');
   assert.deepEqual(slotIdle([], 2, [[T0, T0 + s(10)]], Infinity), { workMs: s(10), idleMs: s(20), idleWhilePlanningMs: 0 }, 'nothing ran: all idle');
 });
+
+test('collectRunStats: cited URLs in the deliverables that web_fetch actually opened (normalized: www, slash, punctuation, fragment)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    RunStore.open(meta.runDir).update({ deliverables: ['REPORT.md', 'notes/'] });
+    const p = runPaths(meta.runDir);
+    fs.mkdirSync(path.join(p.ws, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(p.ws, 'REPORT.md'), 'See [a](https://www.example.com/a/) and https://example.com/b. Also (https://never.example/x#frag).\n');
+    fs.writeFileSync(path.join(p.ws, 'notes', 'n.md'), 'Source: https://docs.example.org/page\n');
+    const f = call('web_fetch', { urls: ['x'] });
+    fs.mkdirSync(path.join(p.sessions, 't1-a1'), { recursive: true });
+    fs.writeFileSync(path.join(p.sessions, 't1-a1', 'x.jsonl'), [
+      header(),
+      assistant(0, 1_000, { calls: [f] }),
+      result(1_100, f, 'pages', { details: { pages: [
+        { url: 'https://example.com/a', status: 'ok', code: 200 },
+        { url: 'http://example.com/b/', status: 'ok', code: 200 },
+        { url: 'https://never.example/x', status: 'error', code: 404, notFound: true }, // cited, but the fetch failed
+        { url: 'https://docs.example.org/page#top', status: 'ok', code: 200 },
+      ] } }),
+    ].join('\n') + '\n');
+    fs.writeFileSync(p.events, JSON.stringify({ ts: iso(0), type: 'daemon_start', thinking: {} }) + '\n');
+    assert.deepEqual(collectRunStats(meta.runDir).citations, { cited: 4, opened: 3 });
+    RunStore.open(meta.runDir).update({ deliverables: ['MISSING.md'] });
+    assert.equal(collectRunStats(meta.runDir).citations, undefined, 'nothing written, nothing cited: no row value');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

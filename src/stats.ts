@@ -90,11 +90,13 @@ export interface SessionStats {
   bigResults: number;
   /** Requests the server refused because the prompt exceeded the context window. */
   contextOverflows: number;
+  /** Pages web_fetch opened successfully (normalized URLs): what a citation can rest on. */
+  openedUrls: string[];
 }
 
 export interface RoleStats extends Omit<
   SessionStats,
-  'spans' | 'thinkingLevel'
+  'spans' | 'thinkingLevel' | 'openedUrls'
 > {
   sessions: number;
   thinkingLevels: string[];
@@ -126,6 +128,11 @@ export interface RunStats {
   dod: { pass: number; fail: number; unknown: number };
   /** Final verification rounds, how many delivered a verdict, and how many were skipped for lack of time. */
   finalVerify: { rounds: number; verdicts: number; skipped: number };
+  /**
+   * URLs cited in the deliverables, and how many of them web_fetch actually opened during the run (A: 43/44, B: 49/51,
+   * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
+   */
+  citations?: { cited: number; opened: number };
   /**
    * Worker capacity left unused in the work phase (daemon windows, before wrap-up): slot-time with no task running, out of
    * workers × work time, and how much of it fell while the planner ran. Runs D and E: 22-29% idle, mostly while planning.
@@ -195,6 +202,7 @@ const emptySession = (): SessionStats => ({
   bigWrites: 0,
   bigResults: 0,
   contextOverflows: 0,
+  openedUrls: [],
 });
 const emptyRole = (): RoleStats => ({
   sessions: 0,
@@ -396,7 +404,12 @@ export function readSession(lines: string[]): SessionStats {
       if (m.toolName === 'web_fetch') {
         const d = m.details ?? {};
         // The web extension lives outside this repo: an entry that is not an object counts as unknown instead of crashing.
-        if (Array.isArray(d.pages)) for (const p of d.pages) s.pages[p && typeof p === 'object' ? pageOutcome(p) : 'unknown']++;
+        if (Array.isArray(d.pages))
+          for (const p of d.pages) {
+            const outcome = p && typeof p === 'object' ? pageOutcome(p) : 'unknown';
+            s.pages[outcome]++;
+            if (outcome === 'ok' && typeof p.url === 'string') s.openedUrls.push(normUrl(p.url));
+          }
         else if (typeof d.total === 'number') {
           // Before per-page statuses (Nov 15 13:55 and earlier) only the counts were saved: ok, and not ok for an unrecorded reason.
           const ok = typeof d.ok === 'number' ? d.ok : 0;
@@ -407,6 +420,42 @@ export function readSession(lines: string[]): SessionStats {
     }
   }
   return s;
+}
+
+/** A URL as a citation and a fetch log both see it: no scheme, www, fragment, trailing slash or punctuation, lowercased. */
+export function normUrl(u: string): string {
+  return u
+    .trim()
+    .replace(/[.,;:)\]>*_`'"]+$/, '')
+    .split('#')[0]
+    .replace(/^https?:\/\/(www\.)?/i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+/** URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. */
+export function citedUrls(wsDir: string, deliverables: string[]): string[] {
+  const files: string[] = [];
+  for (const d of deliverables) {
+    const p = path.join(wsDir, d);
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile()) files.push(p);
+      else if (st.isDirectory()) for (const f of fs.readdirSync(p)) if (/\.(md|txt|html?)$/i.test(f)) files.push(path.join(p, f));
+    } catch {
+      // a declared deliverable that was never written: nothing cited
+    }
+  }
+  const urls = new Set<string>();
+  for (const f of files) {
+    try {
+      if (fs.statSync(f).size > 5_000_000) continue;
+      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) urls.add(normUrl(m[0]));
+    } catch {
+      // unreadable: skip
+    }
+  }
+  return [...urls];
 }
 
 /** Characters a write/edit call puts in the file: write's content, or every newText of an edit. */
@@ -514,11 +563,13 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const total = emptyRole();
   const roles: Partial<Record<StatsRole, RoleStats>> = {};
   const spans: Array<Span & { role: StatsRole }> = [];
+  const opened = new Set<string>();
   for (const folder of entries(p.sessions, true)) {
     const role = roleOf.get(folder) ?? roleFromFolder(folder);
     for (const file of entries(path.join(p.sessions, folder), false)) {
       const s = readSession(lines(path.join(p.sessions, folder, file)));
       spans.push(...s.spans.map((t) => ({ ...t, role })));
+      for (const u of s.openedUrls) opened.add(u);
       addTo((roles[role] ??= emptyRole()), s);
       addTo(total, s);
     }
@@ -552,6 +603,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     } else if (e.type === 'final_verify_error') finalVerify.rounds++;
     else if (e.type === 'final_verify_skipped') finalVerify.skipped++;
   }
+  const cited = citedUrls(p.ws, meta.deliverables ?? []);
+  const citations = cited.length ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length } : undefined;
   const dod = { pass: 0, fail: 0, unknown: 0 };
   for (const d of meta.dod ?? []) dod[d.status === 'pass' || d.status === 'fail' ? d.status : 'unknown']++;
 
@@ -596,6 +649,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     dod,
     finalVerify,
     slots,
+    citations,
   };
 }
 
@@ -655,6 +709,7 @@ export function renderStats(runs: RunStats[]): string {
   row('planner share of output', (r) => pct(r.roles.planner?.output, r.total.output));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
+  row('cited URLs opened', (r) => (r.citations ? `${r.citations.opened}/${r.citations.cited} (${pct(r.citations.opened, r.citations.cited)})` : '—'));
   row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);
   // Work safety: each of these lost a deliverable or a task in a live run (E's report, D's context overflow).
   row('lost saves (tokens)', (r) => (r.total.lostSaves ? `${r.total.lostSaves} (${tok(r.total.lostTokens)})` : '0'));
