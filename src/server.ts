@@ -1,13 +1,21 @@
 import { execFile } from 'node:child_process';
 
-/** Health of the local model server (Splash `/ready`). No stderr regex guessing: ask the server. */
+/**
+ * Health of the local model server. No stderr regex guessing: ask the server. Splash answers `/ready` (503 while the
+ * model loads); Kapitsa has no `/ready` but answers `/health`. Only a missing route (404) moves on to the next one: a
+ * server that has the route and says "not ready" is not up.
+ */
 export async function isServerUp(serverUrl: string, timeoutMs = 3000): Promise<boolean> {
-  try {
-    const r = await fetch(`${serverUrl}/ready`, { signal: AbortSignal.timeout(timeoutMs) });
-    return r.ok;
-  } catch {
-    return false;
+  for (const route of ['/ready', '/health']) {
+    try {
+      const r = await fetch(`${serverUrl}${route}`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (r.ok) return true;
+      if (r.status !== 404) return false;
+    } catch {
+      return false;
+    }
   }
+  return false;
 }
 
 export interface WaitOptions {
@@ -65,7 +73,9 @@ export async function describeServer(
   const model = (models as any)?.data?.find((m: any) => m?.id === modelId);
   // The server names itself; while it is still loading, fall back to the pi provider's name (the daemon passes it).
   const engine = engineName(res?.headers.get('server')) ?? engineName(model?.owned_by) ?? engineName(o.engineHint);
-  const version = engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined;
+  // Kapitsa reports its version over HTTP (no exec needed); otherwise ask the engine's CLI.
+  const httpVersion = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : undefined;
+  const version = httpVersion ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
   const reasoning = model?.reasoning;
   const ctx = Number(model?.max_model_len ?? model?.context_length);
   return {
@@ -77,10 +87,24 @@ export async function describeServer(
   };
 }
 
+/** Names an engine gives itself in `owned_by` that differ from its CLI: Kapitsa's models say "nace" (its quantizer). */
+const ENGINE_ALIASES: Record<string, string> = { nace: 'kapitsa' };
+
 /** The engine's own name, lowercased, from a header like "Splash" or "Kapitsa/0.2.40". */
 function engineName(v: unknown): string | undefined {
   const m = typeof v === 'string' ? /^[A-Za-z][\w-]*/.exec(v.trim()) : null;
-  return m ? m[0].toLowerCase() : undefined;
+  const name = m?.[0].toLowerCase();
+  return name ? (ENGINE_ALIASES[name] ?? name) : undefined;
+}
+
+async function kapitsaVersion(serverUrl: string, timeoutMs: number): Promise<string | undefined> {
+  try {
+    const r = await fetch(`${serverUrl}/api/version`, { signal: AbortSignal.timeout(timeoutMs) });
+    const v = r.ok ? ((await r.json()) as any)?.version : undefined;
+    return typeof v === 'string' && v ? `Kapitsa ${v}` : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Engines whose CLI reports the version. Only these are ever executed: the name comes from a server's reply. */

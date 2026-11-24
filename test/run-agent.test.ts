@@ -558,3 +558,43 @@ test('a save that took longer than saveGraceMs to generate still runs: the abort
   assert.deepEqual(log, ['write ran'], 'the finished file lands');
   assert.equal(r.reason, 'budget', 'then the budget is enforced as usual');
 });
+
+test('isServerUp: Splash /ready (503 while loading is down), Kapitsa /health (no /ready); a missing route moves on, nothing else does', async () => {
+  const { isServerUp } = await import('../src/server.js');
+  const serve = async (routes: Record<string, number>) => {
+    const srv = http.createServer((req, res) => res.writeHead(routes[req.url ?? ''] ?? 404).end());
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    return { url: `http://127.0.0.1:${(srv.address() as any).port}`, close: () => srv.close() };
+  };
+  const cases: Array<[Record<string, number>, boolean, string]> = [
+    [{ '/ready': 200 }, true, 'Splash ready'],
+    [{ '/ready': 503, '/health': 200 }, false, 'Splash still loading: its own /ready says no, /health must not override it'],
+    [{ '/health': 200 }, true, 'Kapitsa: no /ready, /health answers'],
+    [{ '/health': 503 }, false, 'Kapitsa unhealthy'],
+    [{}, false, 'neither route'],
+  ];
+  for (const [routes, up, why] of cases) {
+    const s = await serve(routes);
+    try {
+      assert.equal(await isServerUp(s.url, 1000), up, why);
+    } finally {
+      s.close();
+    }
+  }
+  assert.equal(await isServerUp('http://127.0.0.1:1', 500), false, 'down');
+});
+
+test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapitsa, its version read over HTTP', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/v1/models') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'qwen3.8-27b:6bit', owned_by: 'nace', context_length: 262144 }] }));
+    if (req.url === '/api/version') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"version":"0.2.40"}');
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  try {
+    const s = await describeServer(`http://127.0.0.1:${(srv.address() as any).port}`, 'qwen3.8-27b:6bit');
+    assert.deepEqual([s.engine, s.version, s.contextLength], ['kapitsa', 'Kapitsa 0.2.40', 262144]);
+  } finally {
+    srv.close();
+  }
+});
