@@ -287,3 +287,18 @@ test('worker prompt names whole-tree touches instead of printing a blank list', 
   assert.match(buildWorkerPrompt(ctx, b.get('t1')!, budget), /Expected to touch: anything \(this task runs alone\)/);
   assert.match(buildWorkerPrompt(ctx, b.get('t2')!, budget), /Expected to touch: a\.md/);
 });
+
+test('cannotStart: pending tasks behind a failed or cancelled dependency, transitively', () => {
+  const b = new Board();
+  b.add([
+    { title: 'synth', instructions: 'i', doneWhen: 'd', touches: ['R.md'], maxAttempts: 1 },
+    { title: 'qa', instructions: 'i', doneWhen: 'd', touches: ['R.md'], deps: ['t1'] },
+    { title: 'polish', instructions: 'i', doneWhen: 'd', touches: ['R.md'], deps: ['t2'] },
+    { title: 'other', instructions: 'i', doneWhen: 'd', touches: ['o.md'] },
+  ]);
+  assert.deepEqual(b.cannotStart(), [], 'nothing failed yet');
+  b.start('t1');
+  assert.equal(b.fail('t1', 'No files were changed').status, 'failed');
+  assert.deepEqual(b.cannotStart().map((t) => t.id), ['t2', 't3'], 'qa directly, polish through qa');
+  assert.deepEqual(b.blocked().map((t) => t.id), ['t2'], 'blocked() stays direct');
+});

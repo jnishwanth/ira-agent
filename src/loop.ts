@@ -316,7 +316,11 @@ export class Orchestrator {
     const missing = this.missingDeliverables();
     if (missing.length === 0) return undefined;
     const writes = (t: Task) => mayTouch(t, missing);
-    const writers = [...board.byStatus('pending'), ...board.running()].filter(writes);
+    // A writer whose dependency failed can never start, so it doesn't count: run 2026-11-24-1045's synthesis failed and
+    // its QA task (which also touched REPORT.md) waited on it forever, so the planner was never asked for a new writer
+    // and the run "stalled" with 12 min of work time left and no report.
+    const doomed = new Set(board.cannotStart().map((t) => t.id));
+    const writers = [...board.byStatus('pending').filter((t) => !doomed.has(t.id)), ...board.running()].filter(writes);
     if (writers.length === 0) {
       if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
       return {

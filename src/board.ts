@@ -160,6 +160,22 @@ export class Board {
   blocked(): Task[] {
     return this.byStatus('pending').filter((t) => t.deps.some((d) => ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled')));
   }
+  /** Pending tasks that can never start: a dependency failed or was cancelled, directly or further up the chain. */
+  cannotStart(): Task[] {
+    const doomed = new Set<string>();
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const t of this.byStatus('pending')) {
+        if (doomed.has(t.id)) continue;
+        const bad = t.deps.some((d) => doomed.has(d) || ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled'));
+        if (bad) {
+          doomed.add(t.id);
+          grew = true;
+        }
+      }
+    }
+    return this.byStatus('pending').filter((t) => doomed.has(t.id));
+  }
   isIdle(): boolean {
     return this.byStatus('running').length === 0 && !this.canStartAny();
   }

@@ -991,3 +991,38 @@ test('splitFinalVerify: the hard timeout comes after the budget, leaving the gra
     if (t) assert.ok(t.budgetMs > 0 && t.budgetMs < t.hardMs && t.hardMs <= w, `window ${w} ms: ${JSON.stringify(t)}`);
   }
 });
+
+test('endgame: a writer stranded behind a failed writer does not count, so the planner is asked for a new one instead of a stall', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 3000,
+    cfg: { maxAttempts: 1, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame: last 900 ms of work time
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('synth', { touches: ['REPORT.md'] })]);
+        board.add([task('qa', { touches: ['REPORT.md'], deps: ['t1'] })]); // run E's t7: a review that may fix REPORT.md
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+      if (/ENDGAME/.test(prompt) && !board.all().some((t) => t.title === 'write report again')) board.add([task('write report again', { touches: ['REPORT.md'] })]);
+    },
+    worker: async (t, cwd) => {
+      if (t.title === 'synth') {
+        await sleep(1900); // into the endgame, then fails like E's lost write: no file
+        return done('wrote nothing');
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.doesNotMatch(String(h.store.meta.stopReason ?? ''), /stalled/, 'not a stall while time was left');
+    assert.ok(h.plannerPrompts.some((p) => /ENDGAME/.test(p)), 'the planner was asked for a writer');
+    assert.equal(h.board.get('t1')!.status, 'failed');
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')), 'the new writer delivered the report');
+  } finally {
+    h.cleanup();
+  }
+});
