@@ -17,7 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
-import { citationGaps } from './stats.js';
+import { citationGaps, collectRunStats, healthLines } from './stats.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
@@ -359,6 +359,15 @@ export class Orchestrator {
       this.d.journal.entry(`Endgame: ${formatDuration(Math.max(0, workLeft))} of work time left and ${missing.join(', ')} not written yet. Only ${writers.map((t) => t.id).join(', ')} may start now.`);
     }
     return { only: writes };
+  }
+
+  /** Health lines for the report, from the run's own logs. Never blocks the report: on any error, none. */
+  private health(): string[] | undefined {
+    try {
+      return healthLines(collectRunStats(this.d.store.paths.runDir));
+    } catch {
+      return undefined;
+    }
   }
 
   private reserveMs(): number {
@@ -838,7 +847,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables() }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: this.health() }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

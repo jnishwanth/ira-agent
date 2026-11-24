@@ -45,6 +45,8 @@ export interface ReportInput {
   evidence?: string;
   /** Declared deliverable files that do not exist in the workspace. When given, deliverables are marked ✅/❌. */
   missingDeliverables?: string[];
+  /** Run-health lines from the logs (stats.healthLines), rendered under Stats. */
+  health?: string[];
   now?: Date;
 }
 
@@ -214,6 +216,7 @@ export function renderReport(input: ReportInput): string {
   out.push(`- Tasks: ${counts.done} done, ${counts.failed} failed, ${counts.cancelled} cancelled, ${counts.pending + counts.running} unfinished (${attempts} attempts)`);
   out.push(`- Tokens: ${meta.tokens.input.toLocaleString('en-US')} in / ${meta.tokens.output.toLocaleString('en-US')} out (${tokPerSec.toFixed(1)} output tok/s averaged over the run)`);
   if (input.evidence) out.push(`- ${input.evidence}`);
+  for (const l of input.health ?? []) out.push(`- ${l}`);
   out.push(`- Started ${meta.startedAt}${meta.endedAt ? `, ended ${meta.endedAt}` : ''}`);
   out.push('');
   return out.join('\n');

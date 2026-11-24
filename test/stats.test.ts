@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, citedUrls, classifyError, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
+import { busyMs, citedUrls, classifyError, healthLines, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -657,4 +657,17 @@ test('citedUrls: a declared document of any kind (paper.tex, refs.bib) is read; 
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('healthLines: time, deliverable timing, citations and trouble for RUN_REPORT.md; "none" when nothing went wrong', () => {
+  const base = { id: 'r', objective: 'o', status: 'completed', busyMs: 60_000, wallMs: 120_000, tasks: { done: 1, retry: 0, failed: 0, requeued: 0 }, total: { output: 1000, lostSaves: 0, lostTokens: 0, contextOverflows: 0 }, roles: { planner: { output: 250 } }, concurrency: [], setupChanged: false, firstTaskMs: 30_000, planner: { calls: 1, ms: 30_000, budgetEnded: 0, tasks: 2 }, failures: { 'no-changes': 0, check: 0, verifier: 0, 'merge-conflict': 0, 'context-overflow': 0, 'agent-error': 0, other: 0 }, dod: { pass: 1, fail: 0, unknown: 0 }, finalVerify: { rounds: 1, verdicts: 1, skipped: 0 }, slots: { workers: 1, workMs: 1, idleMs: 0, idleWhilePlanningMs: 0 } } as any;
+  const ok = healthLines({ ...base, citations: { cited: 10, opened: 9 }, primary: { path: 'REPORT.md', runMs: 120_000, writerStartMs: 60_000, landedMs: 90_000 } });
+  assert.deepEqual(ok.slice(0, 4), [
+    'Time: model busy 1m00s of 2m00s; first task after 30s; planner 25% of output (1 call)',
+    'REPORT.md: writer started at 50% of the run, landed at 75%',
+    'Cited URLs opened during the run: 9/10 (90%)',
+    'Trouble: none (no lost saves, context overflows or failed attempts)',
+  ]);
+  const bad = healthLines({ ...base, total: { ...base.total, lostSaves: 2, lostTokens: 57_000, contextOverflows: 1 }, failures: { ...base.failures, 'no-changes': 2 } });
+  assert.match(bad.join('\n'), /Trouble: 2 saves aborted \(57k tokens\); 1 context overflow; failed attempts: 2 no-changes/);
 });

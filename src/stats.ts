@@ -998,3 +998,31 @@ export function renderTasks(runId: string, attempts: TaskAttempt[]): string {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
   return rows.map((r) => r.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd()).join('\n');
 }
+
+// ------------------------------------------------------------------------------------------- for RUN_REPORT.md
+
+/**
+ * A few lines of run health for RUN_REPORT.md, the file the user reads first: where the model's time went, whether the
+ * citations rest on opened pages, and whether any work was lost. The full numbers are in `ira stats`.
+ */
+export function healthLines(s: RunStats): string[] {
+  const out: string[] = [];
+  const parts: string[] = [];
+  if (s.wallMs) parts.push(`model busy ${formatDuration(s.busyMs)} of ${formatDuration(s.wallMs)}`);
+  if (s.firstTaskMs !== undefined) parts.push(`first task after ${formatDuration(s.firstTaskMs)}`);
+  if (s.roles.planner) parts.push(`planner ${pct(s.roles.planner.output, s.total.output)} of output (${s.planner.calls} call${s.planner.calls === 1 ? '' : 's'})`);
+  if (parts.length) out.push(`Time: ${parts.join('; ')}`);
+  if (s.primary?.writerStartMs !== undefined) {
+    const of = (ms?: number) => (ms === undefined ? 'never' : pct(ms, s.primary!.runMs));
+    out.push(`${s.primary.path}: writer started at ${of(s.primary.writerStartMs)} of the run, landed at ${of(s.primary.landedMs)}`);
+  }
+  if (s.citations) out.push(`Cited URLs opened during the run: ${s.citations.opened}/${s.citations.cited} (${pct(s.citations.opened, s.citations.cited)})`);
+  const lost: string[] = [];
+  if (s.total.lostSaves) lost.push(`${s.total.lostSaves} save${s.total.lostSaves === 1 ? '' : 's'} aborted (${tok(s.total.lostTokens)} tokens)`);
+  if (s.total.contextOverflows) lost.push(`${s.total.contextOverflows} context overflow${s.total.contextOverflows === 1 ? '' : 's'}`);
+  const failed = FAIL_KINDS.filter((k) => s.failures[k] > 0).map((k) => `${s.failures[k]} ${k}`);
+  if (failed.length) lost.push(`failed attempts: ${failed.join(', ')}`);
+  out.push(lost.length ? `Trouble: ${lost.join('; ')}` : 'Trouble: none (no lost saves, context overflows or failed attempts)');
+  out.push(`More: \`ira stats ${s.id}\` and \`ira stats ${s.id} --tasks\``);
+  return out;
+}

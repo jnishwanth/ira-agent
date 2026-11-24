@@ -13,7 +13,7 @@ import { createAgentEnv } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
-import { collectRunStats, collectTaskStats, renderStats, renderTasks } from './stats.js';
+import { collectRunStats, collectTaskStats, healthLines, renderStats, renderTasks } from './stats.js';
 import { isServerUp } from './server.js';
 import { Workspace } from './workspace.js';
 
@@ -229,7 +229,14 @@ export async function runCli(argv: string[]): Promise<void> {
     if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
     // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined }));
+    const health = (() => {
+      try {
+        return healthLines(collectRunStats(meta.runDir));
+      } catch {
+        return undefined;
+      }
+    })();
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, health }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
   program

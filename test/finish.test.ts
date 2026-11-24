@@ -513,6 +513,9 @@ test('final verification is told which cited URLs no web_fetch in the run opened
     assert.doesNotMatch(h.finalPrompts[0], /- https:\/\/www\.a\.example/, 'the opened one (www and slash aside) is not listed');
     assert.deepEqual(h.store.meta.citations, { cited: 2, unopenedCount: 1, unopened: ['https://b.example/blog'] });
     assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\*\*Citations:\*\* 1 of 2 cited URLs were opened during the run\. Never opened \(check these claims first\):\n- https:\/\/b\.example\/blog/);
+    const stats = fs.readFileSync(h.store.paths.report, 'utf8').split('## Stats')[1];
+    assert.match(stats, /- Cited URLs opened during the run: 1\/2 \(50%\)/, 'the health lines are written at wrap-up');
+    assert.match(stats, /- Trouble: none/);
   } finally {
     h.cleanup();
   }
