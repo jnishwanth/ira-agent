@@ -2,6 +2,7 @@ import type { Board } from '../board.js';
 import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
 import { makeGuard } from './guard.js';
+import { PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT } from './run-agent.js';
 import type { PreflightFactory } from '../preflight.js';
 import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, WORKER_SYSTEM } from './prompts.js';
 import { createRoleSession, type AgentEnv } from './session.js';
@@ -89,7 +90,8 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 
     async planner({ cwd }) {
       const ctx: PlannerCtx = { board: run.board, store: run.store, persist: run.persist, declared: {}, actions: { count: 0 } };
-      const guard = makeGuard({ root: cwd, denyBash });
+      // While finalizing, the planner may still make its board edits: with the default (finish_task) it could add nothing.
+      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT });
       const session = await createRoleSession(env, {
         role: 'planner',
         cwd,

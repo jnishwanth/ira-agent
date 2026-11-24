@@ -32,7 +32,7 @@ const PLANNING_RULES = `How to plan
 - Use the budget. The prompt shows how much time and how many tokens are left. If much remains and the evidence is thin (few pages opened, key claims resting on one source or on search snippets) add corroboration tasks BEFORE declaring completion. Do not stop early just because the files exist. But if the deliverable is not written yet and less than about 40% of the time is left, writing it comes before any further research.
 - Use kind "review" for pure verification or inspection tasks that change no files; a "work" task must leave changes in files.
 - Never invent filler work. When every definition-of-done criterion is satisfied by completed tasks, call declare_objective_complete with evidence (files, commit ids, test output). It is refused while tasks are still pending or running.
-- Be efficient: make ONE add_tasks call with all the tasks (up to 8). Every tool result tells you exactly what happened; never repeat a call that succeeded.
+- Be efficient: add the tasks in as few add_tasks calls as possible (up to 8 per call). Every tool result tells you exactly what happened; never repeat a call that succeeded.
 - Nobody can answer questions. Resolve ambiguity with a sensible default and say so in the task instructions.
 - Use read/grep/find/ls to inspect the workspace when planning needs facts about it.`;
 

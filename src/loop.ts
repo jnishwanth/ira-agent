@@ -12,7 +12,7 @@ import { Journal, journalEntryForTask, missingDeliverables, renderReport } from 
 import type { RunStore } from './run.js';
 import { gateTask, runCheck } from './verify.js';
 import { Workspace } from './workspace.js';
-import { runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
+import { PLANNER_BOARD_TOOLS, PLANNER_TEXTS, runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
@@ -562,7 +562,7 @@ export class Orchestrator {
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
         handle = await factory.planner({ prompt, cwd: ws.wsDir });
         this.recordSession('planner', handle);
-        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
         const evidence = handle.declared();

@@ -18,6 +18,8 @@ export interface GuardOptions {
   denyBash: string[];
   /** Tools that stay allowed while finalizing. */
   finalizeTools?: string[];
+  /** What a finalizing session that calls another tool is told to do instead. Default: call its first finalize tool. */
+  finalizeHint?: string;
 }
 
 const real = (p: string): string => {
@@ -77,7 +79,7 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
       const input = (event.input ?? {}) as Record<string, unknown>;
 
       if (state.finalizing && !finalizeTools.has(tool)) {
-        return block(tool, tool, `${BLOCK_REASONS.budget} Do not call any other tool: call ${resultTool} now with what you have.`);
+        return block(tool, tool, `${BLOCK_REASONS.budget} Do not call any other tool: ${opts.finalizeHint ?? `call ${resultTool} now with what you have.`}`);
       }
 
       if (tool === 'bash') {

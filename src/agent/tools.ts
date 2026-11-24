@@ -145,6 +145,9 @@ export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array
 }
 
 const LIVE_CAP = 20;
+/** Tasks one add_tasks call adds; the rest of a bigger call are named in the reply, not rejected with it. */
+const TASKS_PER_CALL = 8;
+
 
 export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   const { board, store } = ctx;
@@ -177,7 +180,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   const addTasks = defineTool({
     name: 'add_tasks',
     label: 'Add tasks',
-    description: 'Add tasks to the board. Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after). A task whose title matches a pending, running or done task is rejected as a duplicate.',
+    description: `Add tasks to the board, up to ${TASKS_PER_CALL} per call (the reply names any that were not added). Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after). A task whose title matches a pending, running or done task is rejected as a duplicate.`,
     parameters: Type.Object({
       tasks: Type.Array(
         Type.Object({
@@ -190,16 +193,31 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
           deps: Type.Optional(Type.Array(Type.String(), { description: 'Ids of EXISTING tasks that must finish first.' })),
           after: Type.Optional(Type.Array(Type.Integer(), { description: '0-based indexes of EARLIER tasks in this same call that must finish first.' })),
         }),
-        { minItems: 1, maxItems: 8 },
+        { minItems: 1 }, // the per-call limit is applied in execute, so a bigger call is not wasted
       ),
     }),
     async execute(_id, p) {
-      if (live() + p.tasks.length > LIVE_CAP) return text(`Refused: ${live()} tasks are already pending/running (cap ${LIVE_CAP}). Wait for some to finish.`);
-      const { created, errors } = addTaskBatch(board, p.tasks as BatchTask[]);
+      const room = LIVE_CAP - live();
+      if (room <= 0) return text(`Refused: ${live()} tasks are already pending/running (cap ${LIVE_CAP}). Wait for some to finish.`);
+      // A bigger call adds what fits and names the rest, instead of being rejected whole: a 3 h run's first add_tasks
+      // (30k chars) was refused by the schema's limit, and its retry was then lost to the budget (run 2026-11-24-0443).
+      // `after` points only at earlier tasks of the call, so the first ones stand on their own.
+      const take = Math.min(TASKS_PER_CALL, room);
+      const rest = p.tasks.slice(take);
+      const { created, errors } = addTaskBatch(board, p.tasks.slice(0, take) as BatchTask[]);
       ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
       if (ok.length) ctx.actions.count++;
-      return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      // The skipped tasks are re-sent in a new call, where `after` can no longer point at these: give each position its id.
+      const left = LIVE_CAP - live();
+      const why = left <= 0 ? `the board is full (${LIVE_CAP} pending/running); add them once some finish` : `at most ${TASKS_PER_CALL} per call; add them in another call now (room for ${left} more)`;
+      const ids = created.map((c, i) => `tasks[${i}]→${c ? c.id : 'not added'}`).join(', ');
+      return text([
+        ok.length ? `Added: ${ids}.` : 'Nothing was added.',
+        ...errors.map((e) => `ERROR ${e}`),
+        `NOT ADDED (${rest.length}; ${why}): ${rest.map((t, i) => `tasks[${take + i}] "${t.title}"`).join('; ')}. When you re-send them, point at the tasks above with deps (their ids), and number "after" within the new call.`,
+      ].join('\n'));
     },
   });
 

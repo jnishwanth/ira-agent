@@ -178,3 +178,48 @@ test('report_dod accepts unchecked criteria (only once told to stop) and a notCh
   await (makeFindingsTool(red) as any).execute('1', { findings: [], notChecked: ['fuzz the parser'] });
   assert.deepEqual([red.findings, red.notChecked], [[], ['fuzz the parser']]);
 });
+
+test('add_tasks: a call with more than 8 tasks adds the first 8 and names the rest; near the live cap it adds what fits', async () => {
+  const { makePlannerTools } = await import('../src/agent/tools.js');
+  const { PLANNER_BOARD_TOOLS } = await import('../src/agent/run-agent.js');
+  const { createRun, RunStore } = await import('../src/run.js');
+  const tmp = fs.mkdtempSync(path.join((await import('node:os')).tmpdir(), 'ira-tools-'));
+  try {
+    const store = RunStore.open(createRun({ home: tmp, objective: 'x', deadline: new Date(Date.now() + 3600_000), workers: 1 }).runDir);
+    const mk = (board: Board) => makePlannerTools({ board, store, persist: () => {}, declared: {}, actions: { count: 0 } });
+    const tasks = (n: number, from = 1) => Array.from({ length: n }, (_, i) => ({ title: `task ${from + i}`, instructions: 'i', doneWhen: 'd', touches: [`f${from + i}.md`] }));
+
+    const tools = mk(new Board());
+    for (const name of PLANNER_BOARD_TOOLS) assert.ok(tools.some((t) => t.name === name), `${name} is a planner tool`);
+    const add = tools.find((t) => t.name === 'add_tasks')! as any;
+    assert.equal(add.parameters.properties.tasks.maxItems, undefined, 'no schema limit: the model would lose the whole call to it');
+
+    const board = new Board();
+    const r = await mk(board).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(10) } as any, undefined, undefined, undefined as any);
+    const reply = (r as any).content[0].text;
+    assert.equal(board.byStatus('pending').length, 8);
+    assert.match(reply, /^Added: tasks\[0\]→t1, tasks\[1\]→t2, .*tasks\[7\]→t8\./, 'each position gets its id, for deps in the next call');
+    assert.match(reply, /NOT ADDED \(2; at most 8 per call; add them in another call now \(room for 12 more\)\): tasks\[8\] "task 9"; tasks\[9\] "task 10"\. When you re-send them/);
+
+    const dup = new Board();
+    dup.add(tasks(1, 2)); // "task 2" already exists: tasks[1] of the call is a duplicate
+    const r2 = await mk(dup).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(9) } as any, undefined, undefined, undefined as any);
+    assert.match((r2 as any).content[0].text, /tasks\[0\]→t2, tasks\[1\]→not added, tasks\[2\]→t3,/, 'a failed position stays visible, so ids are not shifted');
+
+    const twelve = new Board();
+    twelve.add(tasks(12, 100));
+    const filled = await mk(twelve).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(10) } as any, undefined, undefined, undefined as any);
+    assert.equal(twelve.byStatus('pending').length, 20);
+    assert.match((filled as any).content[0].text, /NOT ADDED \(2; the board is full \(20 pending\/running\); add them once some finish\)/, 'not "another call now", which would be refused');
+
+    const full = new Board();
+    full.add(tasks(18, 100));
+    const near = await mk(full).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(5) } as any, undefined, undefined, undefined as any);
+    assert.equal(full.byStatus('pending').length, 20, 'only what fits under the cap of 20');
+    assert.match((near as any).content[0].text, /NOT ADDED \(3; the board is full/);
+    const none = await mk(full).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(1, 50) } as any, undefined, undefined, undefined as any);
+    assert.match((none as any).content[0].text, /^Refused: 20 tasks are already pending\/running/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

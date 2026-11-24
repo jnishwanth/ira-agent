@@ -67,6 +67,10 @@ export interface RunOptions {
   serverUp?: () => Promise<boolean>;
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
   resultTool?: string;
+  /** More tools whose call holds a budget abort while it is being generated or executed, like write/edit (the planner's board edits). */
+  saveTools?: string[];
+  /** Wrap-up texts for a session that has no result tool (the planner); defaults follow `resultTool`. */
+  texts?: Partial<ReturnType<typeof wrapUpTexts>>;
   /** For roles without a result tool (the planner): a normal end of the run counts as finished, no nudge. */
   completeOnIdle?: boolean;
   /** How often wall-clock budgets are checked while the agent is quiet (e.g. inside a long tool). */
@@ -104,6 +108,26 @@ export function wrapUpTexts(resultTool: string) {
         : `You stopped without calling ${resultTool}. Call it now with your judgment.`,
   };
 }
+/**
+ * The planner's board edits: its output, the way files are a worker's. A budget abort waits while one is being written, and
+ * they stay allowed while it is finalizing. add_tasks first: the guard names it in its finalize message. (Here, not in
+ * tools.ts, because the loop must not import pi.)
+ */
+export const PLANNER_BOARD_TOOLS = ['add_tasks', 'update_task', 'cancel_task', 'set_plan', 'declare_objective_complete'];
+
+/**
+ * The planner has no result tool: its output is its board edits. It used to get finish_task's texts, for a tool it does
+ * not have (run 2026-11-24-0443).
+ */
+const PLANNER_STOP = 'make the board changes you have already decided on now (set_plan if there is no plan yet, then add_tasks, update_task, cancel_task or declare_objective_complete), then stop.';
+export const PLANNER_TEXTS: ReturnType<typeof wrapUpTexts> = {
+  steer: `You are close to your budget. Stop reading: ${PLANNER_STOP}`,
+  deadline: `The run is ending soon. Stop reading: ${PLANNER_STOP}`,
+  finalize: 'Your budget is exhausted. Do not read anything more. Make only the board changes you have already decided on, now, then stop.',
+  nudge: 'You stopped without changing the board. If there is work left to plan, make those board changes now; otherwise stop.',
+};
+/** What the guard tells a finalizing planner that tries any other tool. */
+export const PLANNER_FINALIZE_HINT = 'make only the board changes you have already decided on, or stop.';
 export const FINALIZE_TEXT = wrapUpTexts('finish_task').finalize;
 export const NUDGE_TEXT = wrapUpTexts('finish_task').nudge;
 
@@ -121,9 +145,9 @@ const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: b
 export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRunResult> {
   const b = o.budgets;
   const resultTool = o.resultTool ?? 'finish_task';
-  const texts = wrapUpTexts(resultTool);
+  const texts = { ...wrapUpTexts(resultTool), ...Object.fromEntries(Object.entries(o.texts ?? {}).filter(([, v]) => v !== undefined)) };
   // A result is work too: while the result tool is being written, a budget/wrap-up abort waits like it does for write/edit.
-  const saves = (name: string) => SAVE_TOOLS.has(name) || name === resultTool;
+  const saves = (name: string) => SAVE_TOOLS.has(name) || name === resultTool || !!o.saveTools?.includes(name);
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
@@ -228,7 +252,11 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
         const reason = pending;
         o.guard.finalizing = true;
         o.guard.stopping = true;
-        const fin = await withTimeout(prompt(texts.finalize), b.finalizeGraceMs);
+        const answer = prompt(texts.finalize);
+        let fin = await withTimeout(answer, b.finalizeGraceMs);
+        // A save still being written when the grace ends (a file, the result, the planner's tasks: often what the finalize
+        // prompt asked for) gets the rest of saveGraceMs to land. The hard stop aborts the agent itself and ends this wait.
+        while (fin.timedOut && saving() && !hardStopped) fin = await withTimeout(answer, o.tickMs ?? 2000);
         if (fin.timedOut) await agent.abort().catch(() => {});
         return o.isDone() ? result('finished', { finalized: true }) : result(reason);
       }

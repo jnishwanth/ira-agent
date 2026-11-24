@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { FINALIZE_TEXT, NUDGE_TEXT, STEER_TEXT, runAgent, wrapUpTexts, type RunBudgets } from '../src/agent/run-agent.js';
+import { FINALIZE_TEXT, NUDGE_TEXT, PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT, PLANNER_TEXTS, STEER_TEXT, runAgent, wrapUpTexts, type RunBudgets } from '../src/agent/run-agent.js';
 import { BLOCK_REASONS, isInside, makeGuard, resolveForWrite } from '../src/agent/guard.js';
 import { DEFAULT_CONFIG } from '../src/config.js';
 import { describeServer, waitForServer } from '../src/server.js';
@@ -459,4 +459,62 @@ test('the guard learns when the session is told to stop: a steer, the wrap-up st
     soft.sink.calls++;
   });
   await runAgent(b, { prompt: 'go', budgets: budgets(), isDone: () => soft.sink.calls > 0, guard: soft.guard, tickMs: 5, softStop: stop.signal, softGraceMs: 1000 });
+});
+
+test('planner: a budget abort waits while a board edit is being written, and its wrap-up texts never mention finish_task', async () => {
+  const { guard } = setup();
+  const log: string[] = [];
+  const heard: string[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    heard.push(t);
+    if (t !== 'go') return;
+    ag.turn(200); // past the 75% steer
+    await sleep(10);
+    ag.startToolCall('add_tasks'); // writes a big batch (run D: aborted mid-write, 6.8k tokens lost)
+    await sleep(150); // well past the 40 ms budget
+    log.push(ag.aborted ? 'aborted mid-add_tasks' : 'add_tasks written');
+    ag.callTool('add_tasks', 50);
+    ag.toolEnd('add_tasks');
+    ag.turnEnd();
+  });
+  const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 250, wallClockMs: 40 }), isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard, tickMs: 5 });
+  assert.deepEqual(log, ['add_tasks written']);
+  assert.ok(r.steered);
+  assert.match(a.steers.join(' '), /make the board changes you have already decided on/);
+  for (const t of [...a.steers, ...heard, PLANNER_TEXTS.steer, PLANNER_TEXTS.finalize]) assert.doesNotMatch(t, /finish_task/);
+});
+
+test('guard: the planner may still make its board edits while finalizing, and is told only to make what it decided', () => {
+  const g = makeGuard({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'ira-guard-')), denyBash: [], finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT });
+  let handler: (e: any) => any = () => undefined;
+  g.extension({ on: (_ev: string, h: any) => (handler = h) } as any);
+  g.state.finalizing = true;
+  for (const t of PLANNER_BOARD_TOOLS) assert.equal(handler({ toolName: t, input: {} }), undefined, `${t} allowed`);
+  const r = handler({ toolName: 'read', input: { path: 'x' } });
+  assert.equal(r.block, true);
+  assert.match(r.reason, /make only the board changes you have already decided on, or stop/);
+  assert.doesNotMatch(r.reason, /call add_tasks now with what you have/, 'not pushed to add half-made tasks');
+});
+
+test('finalize step: a save still being written when the grace ends gets the rest of saveGraceMs; the hard stop still cuts it', async () => {
+  const run = async (hardAfterMs?: number) => {
+    const { guard } = setup();
+    let added = false;
+    const a = new FakeAgent(async (t, ag) => {
+      if (t === 'go') return void ag.turn(300); // over the 250-token budget: finalize next
+      ag.startToolCall('add_tasks'); // the finalize prompt asked for exactly this
+      await sleep(400); // longer than the 150 ms finalize grace
+      if (ag.aborted) return;
+      ag.callTool('add_tasks', 50);
+      added = true;
+      ag.toolEnd('add_tasks');
+      ag.turnEnd();
+    });
+    const hard = new AbortController();
+    if (hardAfterMs !== undefined) setTimeout(() => hard.abort(), hardAfterMs);
+    const r = await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => added, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard, tickMs: 5, signal: hard.signal });
+    return { added, reason: r.reason };
+  };
+  assert.deepEqual(await run(), { added: true, reason: 'finished' }, 'the tasks being written landed');
+  assert.equal((await run(250)).added, false, 'the hard stop never waits');
 });
