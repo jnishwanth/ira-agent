@@ -13,7 +13,7 @@ import { createAgentEnv } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
-import { collectRunStats, renderStats } from './stats.js';
+import { collectRunStats, collectTaskStats, renderStats, renderTasks } from './stats.js';
 import { isServerUp } from './server.js';
 import { Workspace } from './workspace.js';
 
@@ -236,8 +236,15 @@ export async function runCli(argv: string[]): Promise<void> {
     .command('stats [runs...]')
     .description('tokens, thinking share, model busy time, tool errors and web pages, one column per run (default: the latest)')
     .option('--json', 'print the raw numbers as JSON')
-    .action((refs: string[], o: { json?: boolean }) => {
-      const stats = (refs.length ? refs : [undefined]).map((r) => collectRunStats(ref(r).runDir));
+    .option('--tasks', 'one row per task attempt instead: start, duration, outcome, tokens, largest write, lost saves')
+    .action((refs: string[], o: { json?: boolean; tasks?: boolean }) => {
+      const dirs = (refs.length ? refs : [undefined]).map((r) => ref(r).runDir);
+      if (o.tasks) {
+        const per = dirs.map((d) => ({ id: path.basename(d), tasks: collectTaskStats(d) }));
+        console.log(o.json ? JSON.stringify(per, null, 2) : per.map((r) => renderTasks(r.id, r.tasks)).join('\n\n'));
+        return;
+      }
+      const stats = dirs.map((d) => collectRunStats(d));
       console.log(o.json ? JSON.stringify(stats, null, 2) : renderStats(stats));
     });
   program.command('morning [run]', { hidden: true }).action(printReport); // old name, kept so habits keep working

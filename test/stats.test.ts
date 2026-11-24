@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, classifyError, collectRunStats, concurrency, failKind, pageOutcome, readSession, renderStats, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
+import { busyMs, classifyError, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -484,6 +484,40 @@ test('collectRunStats: cited URLs in the deliverables that web_fetch actually op
     assert.deepEqual(collectRunStats(meta.runDir).citations, { cited: 4, opened: 3 });
     RunStore.open(meta.runDir).update({ deliverables: ['MISSING.md'] });
     assert.equal(collectRunStats(meta.runDir).citations, undefined, 'nothing written, nothing cited: no row value');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('collectTaskStats: one row per attempt with timing, outcome, failure kind, verdict and its session’s numbers', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    const big = call('write', { path: 'REPORT.md', content: 'x'.repeat(20_000) });
+    fs.mkdirSync(path.join(p.sessions, 't1-a1'), { recursive: true });
+    fs.writeFileSync(path.join(p.sessions, 't1-a1', 'x.jsonl'), [header(), assistant(0, 1_000, { output: 900, calls: [big] }), result(1_100, big, 'Operation aborted', { isError: true })].join('\n') + '\n');
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking: {} },
+      { ts: iso(60_000), type: 'task_start', id: 't1', title: 'synth', attempt: 1 },
+      { ts: iso(660_000), type: 'task_end', id: 't1', outcome: 'retry', reason: 'No files were changed. A work task must leave its result in files.', tokens: 900 },
+      { ts: iso(660_000), type: 'task_start', id: 't1', title: 'synth', attempt: 2 },
+      { ts: iso(700_000), type: 'verify', id: 't1', pass: true },
+      { ts: iso(720_000), type: 'task_end', id: 't1', outcome: 'done', tokens: 300 },
+      { ts: iso(800_000), type: 'task_start', id: 't2', title: 'still going', attempt: 1 },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const t = collectTaskStats(meta.runDir);
+    assert.deepEqual(t.map((a) => [a.id, a.attempt, a.startMs, a.durationMs, a.outcome, a.failKind, a.verified]), [
+      ['t1', 1, 60_000, 600_000, 'retry', 'no-changes', undefined],
+      ['t1', 2, 660_000, 60_000, 'done', undefined, 'pass'],
+      ['t2', 1, 800_000, undefined, 'running', undefined, undefined],
+    ]);
+    assert.deepEqual([t[0].output, t[0].largestWrite, t[0].lostSaves], [900, 20_000, 1], 'from the attempt’s session');
+    assert.equal(t[1].output, 300, 'no session folder: the event’s token count');
+    const out = renderTasks('run', t);
+    assert.match(out, /t1 \(a2\)\s+\+11m00s\s+1m00s\s+done\s+pass/);
+    assert.match(out, /retry: no-changes/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

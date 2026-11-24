@@ -775,3 +775,85 @@ export function renderStats(runs: RunStats[]): string {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
   return rows.map((r) => r.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd()).join('\n');
 }
+
+// ------------------------------------------------------------------------------------------- per task
+
+/** One task attempt: when it ran, how it ended, and what its worker session did. */
+export interface TaskAttempt {
+  id: string;
+  attempt: number;
+  title: string;
+  /** From the first daemon start. */
+  startMs?: number;
+  durationMs?: number;
+  /** done / retry / failed / requeued, or running if no task_end yet. */
+  outcome: string;
+  failKind?: FailKind;
+  /** The task verifier's verdict for this attempt, if one ran. */
+  verified?: 'pass' | 'fail';
+  output: number;
+  toolCalls: number;
+  largestWrite: number;
+  lostSaves: number;
+}
+
+/** Every task attempt of a run, in start order. Where a run's time and work went, task by task (`ira stats --tasks`). */
+export function collectTaskStats(runDir: string): TaskAttempt[] {
+  const p = runPaths(runDir);
+  const events = lines(p.events).flatMap((l) => {
+    try {
+      return [JSON.parse(l)];
+    } catch {
+      return [];
+    }
+  });
+  const ts = (e: any) => Date.parse(e?.ts);
+  const t0 = ts(events.find((e) => e.type === 'daemon_start'));
+  const out: TaskAttempt[] = [];
+  const open = new Map<string, TaskAttempt>();
+  for (const e of events) {
+    if (e.type === 'task_start' && typeof e.id === 'string') {
+      const a: TaskAttempt = { id: e.id, attempt: Number(e.attempt) || 1, title: String(e.title ?? ''), startMs: Number.isFinite(t0) ? ts(e) - t0 : undefined, outcome: 'running', output: 0, toolCalls: 0, largestWrite: 0, lostSaves: 0 };
+      const folder = path.join(p.sessions, `${a.id}-a${a.attempt}`);
+      for (const file of entries(folder, false)) {
+        const s = readSession(lines(path.join(folder, file)));
+        a.output += s.output;
+        a.toolCalls += s.toolCalls;
+        a.largestWrite = Math.max(a.largestWrite, s.largestWrite);
+        a.lostSaves += s.lostSaves;
+      }
+      open.set(a.id, a);
+      out.push(a);
+    } else if (e.type === 'verify' && open.has(e.id) && typeof e.pass === 'boolean') {
+      open.get(e.id)!.verified = e.pass ? 'pass' : 'fail';
+    } else if (e.type === 'task_end' && open.has(e.id)) {
+      const a = open.get(e.id)!;
+      a.outcome = String(e.outcome ?? 'ended');
+      if (a.startMs !== undefined && Number.isFinite(t0)) a.durationMs = ts(e) - t0 - a.startMs;
+      if (a.outcome === 'retry' || a.outcome === 'failed') a.failKind = failKind(String(e.reason ?? ''));
+      if (!a.output && typeof e.tokens === 'number') a.output = e.tokens; // no session file (moved or pruned): the event's count
+      open.delete(e.id);
+    }
+  }
+  return out;
+}
+
+export function renderTasks(runId: string, attempts: TaskAttempt[]): string {
+  const rows: Row[] = [[clip(runId, 40), 'start', 'took', 'outcome', 'verified', 'out tok', 'tools', 'largest write', 'lost', 'title']];
+  for (const a of attempts)
+    rows.push([
+      `${a.id}${a.attempt > 1 ? ` (a${a.attempt})` : ''}`,
+      a.startMs === undefined ? 'n/a' : `+${formatDuration(a.startMs)}`,
+      a.durationMs === undefined ? '…' : formatDuration(a.durationMs),
+      a.failKind ? `${a.outcome}: ${a.failKind}` : a.outcome,
+      a.verified ?? '—',
+      tok(a.output),
+      String(a.toolCalls),
+      a.largestWrite ? `${tok(a.largestWrite)} chars` : '—',
+      String(a.lostSaves),
+      clip(a.title, 50),
+    ]);
+  if (attempts.length === 0) rows.push(['(no tasks)', '', '', '', '', '', '', '', '', '']);
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
+  return rows.map((r) => r.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd()).join('\n');
+}
