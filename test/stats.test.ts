@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, classifyError, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
+import { busyMs, citedUrls, classifyError, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -548,5 +548,45 @@ test('collectRunStats: when the first deliverable’s writer started and when it
     assert.match(renderStats([collectRunStats(meta.runDir)]), /deliverable writer started\s+REPORT\.md \+8m20s \(50%\)[\s\S]*deliverable landed\s+\+11m40s \(70%\)/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('slotIdle: planner_error and task_crash end what they started, a daemon start resets open starts, declared→next task is not work', () => {
+  const ev = (s: number, type: string) => ({ ts: iso(s * 1000), type });
+  const s = (n: number) => n * 1000;
+  const w: Array<[number, number]> = [[T0, T0 + s(100)]];
+  // 1 worker. The planner errors at 20 s: after that, idle time is not "while planning".
+  assert.deepEqual(slotIdle([ev(0, 'planner_start'), ev(20, 'planner_error')], 1, w, Infinity), { workMs: s(100), idleMs: s(100), idleWhilePlanningMs: s(20) });
+  // A task crashes at 30 s: the slot is free again.
+  assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(30, 'task_crash')], 1, w, Infinity).idleMs, s(70));
+  // The daemon dies with a task running; the next daemon (60 s) starts with nothing running.
+  assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(60, 'daemon_start')], 1, [[T0, T0 + s(50)], [T0 + s(60), T0 + s(100)]], Infinity), { workMs: s(90), idleMs: s(40), idleWhilePlanningMs: 0 });
+  // Declared at 40 s, checks reopen the run with a new task at 70 s: 40-70 s is not work time.
+  assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(40, 'task_end'), ev(40, 'objective_declared'), ev(70, 'task_start'), ev(100, 'task_end')], 1, w, Infinity), { workMs: s(70), idleMs: 0, idleWhilePlanningMs: 0 });
+});
+
+test('readSession: write sizes read edit arguments the way pi does (edits as a JSON string, a single object, a legacy pair)', () => {
+  const asString = call('edit', { path: 'a', edits: JSON.stringify([{ oldText: 'x', newText: 'n'.repeat(11_000) }]) });
+  const single = call('edit', { path: 'a', edits: { oldText: 'x', newText: 'n'.repeat(3_000) } });
+  const legacy = call('edit', { path: 'a', oldText: 'x', newText: 'n'.repeat(2_000), edits: [{ oldText: 'y', newText: 'n'.repeat(500) }] });
+  const s = readSession([header(), assistant(0, 1_000, { calls: [asString, single, legacy] })]);
+  assert.equal(s.largestWrite, 11_000);
+  assert.equal(s.bigWrites, 1);
+  const only = (c: Call) => readSession([header(), assistant(0, 1_000, { calls: [c] })]).largestWrite;
+  assert.equal(only(single), 3_000);
+  assert.equal(only(legacy), 2_500, 'the legacy pair and the edits array both count');
+});
+
+test('citedUrls: documents only (a URL in code is not a citation), and deliverable directories are read recursively', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-cite-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'docs', 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'client.ts'), "const API = 'https://api.example.com/v1';\n");
+    fs.writeFileSync(path.join(ws, 'docs', 'deep', 'notes.md'), 'See https://paper.example.org/x.\n');
+    assert.deepEqual(citedUrls(ws, ['src/client.ts']), [], 'a coding run cites nothing');
+    assert.deepEqual(citedUrls(ws, ['docs/']), ['paper.example.org/x']);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });

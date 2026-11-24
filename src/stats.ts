@@ -146,18 +146,26 @@ export interface RunStats {
   slots: { workers: number; workMs: number; idleMs: number; idleWhilePlanningMs: number };
 }
 
-/** Idle worker slot-time between `from` and `to`, inside the daemon windows, from task and planner start/end events. */
+/**
+ * Idle worker slot-time before `to`, inside the daemon windows, from task and planner start/end events. A task ends with
+ * task_end or task_crash, a planner call with planner_end or planner_error; a daemon start resets both (a daemon that
+ * died left its starts open). From objective_declared to the next task_start the run is checking its work, not working.
+ */
 export function slotIdle(events: any[], workers: number, windows: Interval[], to: number): { workMs: number; idleMs: number; idleWhilePlanningMs: number } {
+  const delta: Record<string, [task: number, plan: number]> = { task_start: [1, 0], task_end: [-1, 0], task_crash: [-1, 0], planner_start: [0, 1], planner_end: [0, -1], planner_error: [0, -1] };
   const marks = events
-    .map((e) => ({ t: Date.parse(e.ts), d: e.type === 'task_start' ? 1 : e.type === 'task_end' ? -1 : 0, p: e.type === 'planner_start' ? 1 : e.type === 'planner_end' ? -1 : 0 }))
-    .filter((m) => Number.isFinite(m.t) && (m.d || m.p))
+    .filter((e) => e.type in delta || e.type === 'daemon_start' || e.type === 'objective_declared')
+    .map((e) => ({ t: Date.parse(e.ts), type: e.type as string }))
+    .filter((m) => Number.isFinite(m.t))
     .sort((a, b) => a.t - b.t);
   let running = 0;
   let planning = 0;
+  let checking = false;
   let workMs = 0;
   let idleMs = 0;
   let idleWhilePlanningMs = 0;
   const account = (a: number, b: number) => {
+    if (checking) return;
     for (const [wa, wb] of windows) {
       const ms = Math.min(b, wb, to) - Math.max(a, wa);
       if (ms <= 0) continue;
@@ -170,8 +178,14 @@ export function slotIdle(events: any[], workers: number, windows: Interval[], to
   let prev = -Infinity;
   for (const m of marks) {
     account(prev, m.t);
-    running = Math.max(0, running + m.d);
-    planning = Math.max(0, planning + m.p);
+    if (m.type === 'daemon_start') running = planning = 0;
+    else if (m.type === 'objective_declared') checking = true;
+    else {
+      const [d, p] = delta[m.type];
+      running = Math.max(0, running + d);
+      planning = Math.max(0, planning + p);
+      if (m.type === 'task_start') checking = false;
+    }
     prev = m.t;
   }
   account(prev, Infinity);
@@ -414,7 +428,7 @@ export function readSession(lines: string[]): SessionStats {
           for (const p of d.pages) {
             const outcome = p && typeof p === 'object' ? pageOutcome(p) : 'unknown';
             s.pages[outcome]++;
-            if (outcome === 'ok' && typeof p.url === 'string') s.openedUrls.push(normUrl(p.url));
+            if (outcome === 'ok' && typeof p.url === 'string') s.openedUrls.push(citationKey(p.url));
           }
         else if (typeof d.total === 'number') {
           // Before per-page statuses (Nov 15 13:55 and earlier) only the counts were saved: ok, and not ok for an unrecorded reason.
@@ -428,8 +442,11 @@ export function readSession(lines: string[]): SessionStats {
   return s;
 }
 
-/** A URL as a citation and a fetch log both see it: no scheme, www, fragment, trailing slash or punctuation, lowercased. */
-export function normUrl(u: string): string {
+/**
+ * The key a citation and a fetch log are matched on: no scheme, www, fragment, trailing slash or punctuation, lowercased.
+ * Looser than evidence.ts's normUrl on purpose (that one dedupes fetches; this one matches what a report cites).
+ */
+export function citationKey(u: string): string {
   return u
     .trim()
     .replace(/[.,;:)\]>*_`'"]+$/, '')
@@ -443,25 +460,33 @@ export function normUrl(u: string): string {
  * URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. A deliverable
  * line may describe the file ("REPORT.md — the final report"): the path is taken from it the way the endgame does.
  */
+const DOC_FILE = /\.(md|markdown|txt|html?|rst|adoc|org)$/i;
+
 export function citedUrls(wsDir: string, deliverables: string[]): string[] {
   const files: string[] = [];
   for (const line of deliverables) {
     const d = deliverablePath(line);
     if (!d) continue;
     const p = path.join(wsDir, d);
-    try {
-      const st = fs.statSync(p);
-      if (st.isFile()) files.push(p);
-      else if (st.isDirectory()) for (const f of fs.readdirSync(p)) if (/\.(md|txt|html?)$/i.test(f)) files.push(path.join(p, f));
-    } catch {
-      // a declared deliverable that was never written: nothing cited
-    }
+    // Documents only: a URL in a code deliverable (an API endpoint in src/client.ts) is not a citation.
+    const walk = (q: string, depth: number) => {
+      try {
+        const st = fs.statSync(q);
+        if (st.isFile()) {
+          if (DOC_FILE.test(q)) files.push(q);
+        } else if (st.isDirectory() && depth < 4)
+          for (const f of fs.readdirSync(q)) if (!f.startsWith('.') && f !== 'node_modules') walk(path.join(q, f), depth + 1);
+      } catch {
+        // a declared deliverable that was never written: nothing cited
+      }
+    };
+    walk(p, 0);
   }
   const urls = new Set<string>();
   for (const f of files) {
     try {
       if (fs.statSync(f).size > 5_000_000) continue;
-      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) urls.add(normUrl(m[0]));
+      for (const m of fs.readFileSync(f, 'utf8').matchAll(/https?:\/\/[^\s)\]>"'`]+/g)) urls.add(citationKey(m[0]));
     } catch {
       // unreadable: skip
     }
@@ -473,8 +498,19 @@ export function citedUrls(wsDir: string, deliverables: string[]): string[] {
 function writtenChars(args: any): number {
   if (!args || typeof args !== 'object') return 0;
   if (typeof args.content === 'string') return args.content.length;
-  const edits = Array.isArray(args.edits) ? args.edits : [args];
-  return edits.reduce((a: number, e: any) => a + (typeof e?.newText === 'string' ? e.newText.length : 0), 0);
+  // As pi's prepareEditArguments reads them: `edits` may come as a JSON string or a single object, and a legacy
+  // top-level oldText/newText pair may sit next to it.
+  let edits: any = args.edits;
+  if (typeof edits === 'string') {
+    try {
+      edits = JSON.parse(edits);
+    } catch {
+      edits = undefined;
+    }
+  }
+  const list: any[] = Array.isArray(edits) ? edits : edits && typeof edits === 'object' ? [edits] : [];
+  if (typeof args.newText === 'string') list.push({ newText: args.newText });
+  return list.reduce((a: number, e: any) => a + (typeof e?.newText === 'string' ? e.newText.length : 0), 0);
 }
 
 function addTo(r: RoleStats, s: SessionStats): void {
@@ -599,7 +635,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   let plannerFrom: number | undefined;
   for (const e of events) {
     if (e.type === 'planner_start') plannerFrom = ts(e);
-    else if (e.type === 'planner_end') {
+    else if (e.type === 'daemon_start') plannerFrom = undefined; // the daemon died mid-call: no end to measure to
+    else if (e.type === 'planner_end' || e.type === 'planner_error') {
       planner.calls++;
       if (plannerFrom !== undefined && ts(e) >= plannerFrom) planner.ms += ts(e) - plannerFrom;
       if (e.reason === 'budget' || e.reason === 'wallclock') planner.budgetEnded++;
