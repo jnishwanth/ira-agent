@@ -434,7 +434,7 @@ test('collectRunStats: time to first task, planner time and budget ends, failure
     fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     const s = collectRunStats(meta.runDir);
     assert.equal(s.firstTaskMs, 93_000);
-    assert.deepEqual(s.planner, { calls: 2, ms: 90_000, budgetEnded: 1 });
+    assert.deepEqual(s.planner, { calls: 2, ms: 90_000, budgetEnded: 1, tasks: 0 });
     assert.equal(s.failures['no-changes'], 1);
     assert.equal(s.failures['context-overflow'], 1);
     assert.deepEqual(s.dod, { pass: 1, fail: 1, unknown: 1 });
@@ -545,6 +545,9 @@ test('collectRunStats: when the first deliverable’s writer started and when it
     ];
     fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
     assert.deepEqual(collectRunStats(meta.runDir).primary, { path: 'REPORT.md', runMs: 1_000_000, writerStartMs: 500_000, landedMs: 700_000 });
+    assert.equal(collectRunStats(meta.runDir).planner.tasks, 3, 'the planned tasks: everything on the board but red-team fixes');
+    store.update((m) => void (m.redTeam.taskIds = ['t3']));
+    assert.equal(collectRunStats(meta.runDir).planner.tasks, 2);
     assert.match(renderStats([collectRunStats(meta.runDir)]), /deliverable writer started\s+REPORT\.md \+8m20s \(50%\)[\s\S]*deliverable landed\s+\+11m40s \(70%\)/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });

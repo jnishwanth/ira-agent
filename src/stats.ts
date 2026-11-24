@@ -121,8 +121,8 @@ export interface RunStats {
   setupChanged: boolean;
   /** First daemon start → first task start: how long planning kept the workers idle (run D: 18.3 min). */
   firstTaskMs?: number;
-  /** Planner calls, their total time, and how many ended on a budget instead of finishing. */
-  planner: { calls: number; ms: number; budgetEnded: number };
+  /** Planner calls, their total time, how many ended on a budget instead of finishing, and the tasks it planned. */
+  planner: { calls: number; ms: number; budgetEnded: number; tasks: number };
   /** Failed task attempts (retry or failed) by reason. */
   failures: Record<FailKind, number>;
   /** Done-criteria as the run ended. */
@@ -631,7 +631,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const firstStart = events.find((e) => e.type === 'daemon_start');
   const firstTask = events.find((e) => e.type === 'task_start');
   const firstTaskMs = firstStart && firstTask && ts(firstTask) >= ts(firstStart) ? ts(firstTask) - ts(firstStart) : undefined;
-  const planner = { calls: 0, ms: 0, budgetEnded: 0 };
+  const planner = { calls: 0, ms: 0, budgetEnded: 0, tasks: 0 };
   let plannerFrom: number | undefined;
   for (const e of events) {
     if (e.type === 'planner_start') plannerFrom = ts(e);
@@ -651,6 +651,16 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     } else if (e.type === 'final_verify_error') finalVerify.rounds++;
     else if (e.type === 'final_verify_skipped') finalVerify.skipped++;
   }
+  // Tasks the planner planned: the board's tasks minus the red team's fix tasks (IRA adds those itself).
+  const boardTasks = (() => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(p.board, 'utf8'));
+      return raw?.tasks ? Object.keys(raw.tasks).length : 0;
+    } catch {
+      return 0;
+    }
+  })();
+  planner.tasks = Math.max(0, boardTasks - (meta.redTeam?.taskIds?.length ?? 0));
   const primaryPath = deliverablePath(meta.deliverables?.[0] ?? '');
   let primary: RunStats['primary'];
   if (primaryPath && firstStart) {
@@ -773,6 +783,7 @@ export function renderStats(runs: RunStats[]): string {
   row('first task after', (r) => (r.firstTaskMs === undefined ? 'n/a' : formatDuration(r.firstTaskMs)));
   row('worker slots idle', (r) => (r.slots.workMs > 0 ? `${pct(r.slots.idleMs, r.slots.workers * r.slots.workMs)} (${formatDuration(r.slots.idleWhilePlanningMs)} while planning)` : 'n/a'));
   row('planner share of output', (r) => pct(r.roles.planner?.output, r.total.output));
+  row('planner output per task', (r) => (r.planner.tasks && r.roles.planner ? `${tok(Math.round(r.roles.planner.output / r.planner.tasks))} (${r.planner.tasks} tasks)` : 'n/a'));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
   // When the deliverable got written decides whether there was time to verify and fix it.
