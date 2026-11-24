@@ -463,7 +463,7 @@ test('collectRunStats: cited URLs in the deliverables that web_fetch actually op
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
   try {
     const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
-    RunStore.open(meta.runDir).update({ deliverables: ['REPORT.md', 'notes/'] });
+    RunStore.open(meta.runDir).update({ deliverables: ['REPORT.md — the final report, with citations', 'notes/'] }); // a described line, as planners write them
     const p = runPaths(meta.runDir);
     fs.mkdirSync(path.join(p.ws, 'notes'), { recursive: true });
     fs.writeFileSync(path.join(p.ws, 'REPORT.md'), 'See [a](https://www.example.com/a/) and https://example.com/b. Also (https://never.example/x#frag).\n');
@@ -518,6 +518,34 @@ test('collectTaskStats: one row per attempt with timing, outcome, failure kind, 
     const out = renderTasks('run', t);
     assert.match(out, /t1 \(a2\)\s+\+11m00s\s+1m00s\s+done\s+pass/);
     assert.match(out, /retry: no-changes/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('collectRunStats: when the first deliverable’s writer started and when it first landed, as a share of the run', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 1_000_000), workers: 1, now: new Date(T0) });
+    const store = RunStore.open(meta.runDir);
+    store.update({ deliverables: ['`REPORT.md`: the answer', 'notes/a.md'] });
+    const p = runPaths(meta.runDir);
+    fs.writeFileSync(p.board, JSON.stringify({ seq: 3, tasks: {
+      t1: { id: 't1', kind: 'work', touches: ['notes/a.md'] },
+      t2: { id: 't2', kind: 'work', touches: ['REPORT.md'] },
+      t3: { id: 't3', kind: 'review', touches: [] },
+    } }));
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking: {} },
+      { ts: iso(10_000), type: 'task_start', id: 't1', attempt: 1 },
+      { ts: iso(500_000), type: 'task_start', id: 't2', attempt: 1 },
+      { ts: iso(600_000), type: 'task_end', id: 't2', outcome: 'retry' },
+      { ts: iso(610_000), type: 'task_start', id: 't2', attempt: 2 },
+      { ts: iso(700_000), type: 'task_end', id: 't2', outcome: 'done' },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    assert.deepEqual(collectRunStats(meta.runDir).primary, { path: 'REPORT.md', runMs: 1_000_000, writerStartMs: 500_000, landedMs: 700_000 });
+    assert.match(renderStats([collectRunStats(meta.runDir)]), /deliverable writer started\s+REPORT\.md \+8m20s \(50%\)[\s\S]*deliverable landed\s+\+11m40s \(70%\)/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

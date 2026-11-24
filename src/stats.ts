@@ -11,6 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
+import { deliverablePath, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
 export const ERROR_KINDS = ['validation', 'blocked', 'aborted', 'no-match', 'timeout', 'exit', 'other'] as const;
@@ -133,6 +134,11 @@ export interface RunStats {
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
    */
   citations?: { cited: number; opened: number };
+  /**
+   * The first declared deliverable (usually the report): when the first task that writes it started, and when one first
+   * landed (done), from the first daemon start; `runMs` is the planned run length. E's synthesis started at 61% of it.
+   */
+  primary?: { path: string; runMs: number; writerStartMs?: number; landedMs?: number };
   /**
    * Worker capacity left unused in the work phase (daemon windows, before wrap-up): slot-time with no task running, out of
    * workers × work time, and how much of it fell while the planner ran. Runs D and E: 22-29% idle, mostly while planning.
@@ -433,10 +439,15 @@ export function normUrl(u: string): string {
     .toLowerCase();
 }
 
-/** URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. */
+/**
+ * URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. A deliverable
+ * line may describe the file ("REPORT.md — the final report"): the path is taken from it the way the endgame does.
+ */
 export function citedUrls(wsDir: string, deliverables: string[]): string[] {
   const files: string[] = [];
-  for (const d of deliverables) {
+  for (const line of deliverables) {
+    const d = deliverablePath(line);
+    if (!d) continue;
     const p = path.join(wsDir, d);
     try {
       const st = fs.statSync(p);
@@ -603,6 +614,23 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     } else if (e.type === 'final_verify_error') finalVerify.rounds++;
     else if (e.type === 'final_verify_skipped') finalVerify.skipped++;
   }
+  const primaryPath = deliverablePath(meta.deliverables?.[0] ?? '');
+  let primary: RunStats['primary'];
+  if (primaryPath && firstStart) {
+    const raw = (() => {
+      try {
+        return JSON.parse(fs.readFileSync(p.board, 'utf8'));
+      } catch {
+        return undefined;
+      }
+    })();
+    const list: any[] = raw?.tasks ? (Array.isArray(raw.tasks) ? raw.tasks : Object.values(raw.tasks)) : [];
+    const writes = new Set(list.filter((t) => Array.isArray(t?.touches) && mayTouch({ kind: t.kind, touches: t.touches }, [primaryPath])).map((t) => t.id));
+    const since = (e: any) => ts(e) - ts(firstStart);
+    const started = events.find((e) => e.type === 'task_start' && writes.has(e.id));
+    const landed = events.find((e) => e.type === 'task_end' && e.outcome === 'done' && writes.has(e.id));
+    primary = { path: primaryPath, runMs: Date.parse(meta.deadline) - Date.parse(meta.startedAt), writerStartMs: started ? since(started) : undefined, landedMs: landed ? since(landed) : undefined };
+  }
   const cited = citedUrls(p.ws, meta.deliverables ?? []);
   const citations = cited.length ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length } : undefined;
   const dod = { pass: 0, fail: 0, unknown: 0 };
@@ -650,6 +678,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     finalVerify,
     slots,
     citations,
+    primary,
   };
 }
 
@@ -709,6 +738,12 @@ export function renderStats(runs: RunStats[]): string {
   row('planner share of output', (r) => pct(r.roles.planner?.output, r.total.output));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
+  // When the deliverable got written decides whether there was time to verify and fix it.
+  const at = (r: RunStats, ms?: number) => (ms === undefined || !r.primary ? 'never' : `+${formatDuration(ms)} (${pct(ms, r.primary.runMs)})`);
+  if (runs.some((r) => r.primary)) {
+    row('deliverable writer started', (r) => (r.primary ? `${r.primary.path} ${at(r, r.primary.writerStartMs)}` : '—'));
+    row('deliverable landed', (r) => (r.primary ? at(r, r.primary.landedMs) : '—'));
+  }
   row('cited URLs opened', (r) => (r.citations ? `${r.citations.opened}/${r.citations.cited} (${pct(r.citations.opened, r.citations.cited)})` : '—'));
   row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);
   // Work safety: each of these lost a deliverable or a task in a live run (E's report, D's context overflow).
