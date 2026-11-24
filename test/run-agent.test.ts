@@ -607,4 +607,12 @@ test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapit
   } finally {
     maker.close();
   }
+  // Behind a proxy: a generic Server header does not hide a known owned_by.
+  const proxy = http.createServer((req, res) => res.writeHead(200, { 'content-type': 'application/json', server: 'nginx/1.27' }).end(JSON.stringify({ data: [{ id: 'q', owned_by: 'nace' }] })));
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+  try {
+    assert.equal((await describeServer(`http://127.0.0.1:${(proxy.address() as any).port}`, 'q', { version: async () => undefined })).engine, 'kapitsa');
+  } finally {
+    proxy.close();
+  }
 });
