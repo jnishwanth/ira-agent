@@ -292,6 +292,8 @@ export class Board {
    */
   fail(id: string, reason: string, opts: { feedback?: string[]; consumeAttempt?: boolean } = {}, now = new Date()): Task {
     const t = this.must(id);
+    // Only an attempt in progress can fail: a crash after complete() must not turn merged work back into a retry.
+    if (t.status !== 'running') throw new Error(`cannot fail ${id}: status is ${t.status}`);
     if (opts.consumeAttempt === false) t.attempts = Math.max(0, t.attempts - 1);
     t.feedback.push(...(opts.feedback ?? [reason]));
     t.error = reason;

@@ -193,6 +193,17 @@ export class Workspace {
     return file;
   }
 
+  /**
+   * Save what a worktree left behind by a crashed attempt or a dead daemon holds, before it is replaced: abort a rebase
+   * it died in (its conflict markers are not work), then savePatch. Undefined if there is no worktree or nothing in it.
+   */
+  async saveStale(taskId: string, attempt: number): Promise<string | undefined> {
+    const dir = this.taskDir(taskId);
+    if (!fs.existsSync(dir)) return undefined;
+    await git(dir, ['rebase', '--abort'], { allowFail: true });
+    return this.savePatch(taskId, attempt).catch(() => undefined);
+  }
+
   /** Commit everything in the task worktree. Returns the sha, or undefined if there was nothing to commit. */
   async commitTask(taskId: string, message: string): Promise<string | undefined> {
     const dir = this.taskDir(taskId);

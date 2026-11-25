@@ -660,8 +660,11 @@ export class Orchestrator {
   // ---------------------------------------------------------------------------------- workers
   private startWorker(task: Task) {
     const p = this.runTask(task)
-      .catch((err: any) => {
+      .catch(async (err: any) => {
         this.event('task_crash', { id: task.id, error: String(err?.stack ?? err) });
+        // Keep the attempt's work before anything else: the next attempt carries the patch forward.
+        const saved = await this.d.ws.saveStale(task.id, task.attempts).catch(() => undefined);
+        if (saved) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(saved) });
         try {
           this.d.board.fail(task.id, `internal error: ${err?.message ?? err}`);
         } catch { /* task already settled */ }
@@ -677,6 +680,10 @@ export class Orchestrator {
     this.persist();
     this.event('task_start', { id: task.id, title: task.title, attempt: task.attempts });
 
+    // A worktree left by a crash or a dead daemon (resumed: the interrupted attempt keeps its number) still holds that
+    // attempt's work: save it, so carryForward applies it instead of createTaskWorktree deleting it.
+    const stale = await ws.saveStale(task.id, task.attempts);
+    if (stale) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(stale) });
     const cwd = await ws.createTaskWorktree(task.id);
     // A retry continues from the previous attempt's work instead of redoing it (a rejected research note is usually
     // one gap away from done). If the patch no longer applies to the moved branch, the worker is pointed at it.
@@ -798,6 +805,7 @@ export class Orchestrator {
       merged = ir.sha;
     }
     board.complete(task.id, res, merged);
+    this.persist(); // merged: a crash from here on must not run it again
     await ws.removeTaskWorktree(task.id);
     store.update({ consecutiveFailures: 0 });
     this.replannedForFailures = false;

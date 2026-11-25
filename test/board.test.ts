@@ -314,3 +314,13 @@ test('update rejects a dependency that would create a cycle (direct or transitiv
   b.update('t3', { deps: ['t1', 't2'] }); // a diamond is fine
   assert.deepEqual(b.get('t3')!.deps, ['t1', 't2']);
 });
+
+test('fail only applies to a running attempt: a crash after complete() cannot turn merged work back into a retry', () => {
+  const b = new Board();
+  b.add([nt('a')]);
+  assert.throws(() => b.fail('t1', 'x'), /cannot fail t1: status is pending/);
+  b.start('t1');
+  b.complete('t1', { status: 'done', summary: 's', assumptions: [], followups: [] });
+  assert.throws(() => b.fail('t1', 'internal error'), /cannot fail t1: status is done/);
+  assert.equal(b.get('t1')!.status, 'done');
+});

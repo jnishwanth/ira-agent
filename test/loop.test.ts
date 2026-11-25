@@ -1288,3 +1288,32 @@ test('server pause: with work time left the run waits past pauseMaxMs for the se
     h.cleanup();
   }
 });
+
+test('resume after a dead daemon: the interrupted attempt’s uncommitted work is saved and carried into its rerun', async () => {
+  let sawWip = false;
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { store }) => {
+      if (n === 1) return void store.update({ dod: TEST_PLAN.dod });
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      sawWip = fs.existsSync(path.join(cwd, 'wip.md'));
+      write(cwd, 'out.md', 'finished');
+      return done();
+    },
+  });
+  try {
+    // What a killed daemon leaves: t1 running, its worktree holding unsaved work.
+    h.board.add([task('long research', { touches: ['wip.md', 'out.md'] })]);
+    h.board.start('t1');
+    write(await h.ws.createTaskWorktree('t1'), 'wip.md', 'an hour of notes');
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(sawWip, 'the rerun started from the saved work');
+    assert.ok(h.events().some((e) => e.type === 'stale_worktree_saved' && e.id === 't1'));
+    assert.ok(h.events().some((e) => e.type === 'carry_forward' && e.applied === true));
+    assert.match(fs.readFileSync(path.join(h.ws.wsDir, 'wip.md'), 'utf8'), /an hour of notes/);
+  } finally {
+    h.cleanup();
+  }
+});
