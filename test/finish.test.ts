@@ -520,3 +520,34 @@ test('final verification is told which cited URLs no web_fetch in the run opened
     h.cleanup();
   }
 });
+
+test('`ira stop --now` during final verification stops it at once (the work loop is not ticking there)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async ({ agent }) => {
+      setTimeout(() => fs.writeFileSync(h.store.paths.stopFlag, 'now'), 200);
+      await agent.idle(6000); // a long verification
+      return 'no-report' as const;
+    },
+  });
+  try {
+    const t0 = Date.now();
+    await h.orch.run();
+    assert.ok(Date.now() - t0 < 3000, `ended after ${Date.now() - t0} ms`);
+    assert.ok(fs.existsSync(h.store.paths.report));
+  } finally {
+    h.cleanup();
+  }
+});

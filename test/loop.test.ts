@@ -1230,3 +1230,61 @@ test('endgame: a steered non-writer’s verifier is stopped too, so the writer g
     h.cleanup();
   }
 });
+
+test('server pause: `ira stop` during it ends the run promptly, not after the pause limit', async () => {
+  let waits = 0;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => false,
+    waitServer: async (signal) => {
+      waits++;
+      for (let i = 0; i < 1000 && !signal.aborted; i++) await sleep(5); // the server stays down for 5 s
+      return false;
+    },
+    planner: (n, { board, store }) => {
+      store.update({ dod: TEST_PLAN.dod });
+      board.add([task('needs model')]);
+    },
+    worker: () => 'server-error',
+  });
+  try {
+    const t0 = Date.now();
+    setTimeout(() => fs.writeFileSync(h.store.paths.stopFlag, ''), 400);
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.ok(Date.now() - t0 < 3000, `ended after ${Date.now() - t0} ms`);
+    assert.equal(h.store.meta.stopReason, 'stopped by user');
+    assert.equal(waits, 1);
+    assert.equal(h.board.get('t1')!.status, 'pending', 'task preserved for resume');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('server pause: with work time left the run waits past pauseMaxMs for the server to return', async () => {
+  const back = Date.now() + 600;
+  let calls = 0;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { server: { pauseMaxMs: 100, pollMs: 20 } },
+    serverUp: async () => Date.now() > back,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('needs model', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      if (++calls === 1) return 'server-error';
+      write(cwd, 'out.txt', 'done');
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(h.events().some((e) => e.type === 'server_up'));
+  } finally {
+    h.cleanup();
+  }
+});

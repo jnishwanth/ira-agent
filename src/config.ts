@@ -116,6 +116,7 @@ export const DEFAULT_CONFIG: IraConfig = {
   // finalVerifyMaxMs 30 min: a cap so a day-long run does not spend an hour verifying; no final verification so far needed more
   // than its 8 min to check. verifierGraceMs 60 s: the value the task verifier's wrap-up grace always had (was inline in loop.ts).
   wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyFraction: 0.04, finalVerifyMinMs: 11 * 60_000, finalVerifyMaxMs: 30 * 60_000, finalVerifyMarginMs: 2 * 60_000, verifierGraceMs: 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000 },
+  // pauseMaxMs: the shortest wait for a server that went away; the run waits as long as work time is left if that is longer.
   server: { pauseMaxMs: 30 * 60_000, pollMs: 15_000 },
   webExtension: path.join(os.homedir(), '.pi/agent/extensions/web/index.ts'),
   guard: {

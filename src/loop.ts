@@ -179,18 +179,27 @@ export class Orchestrator {
     this.persist();
     store.update({ status: 'running', phase: 'work', pid: process.pid });
     this.event('run_start', { recovered: recovered.map((t) => t.id), deadline: store.meta.deadline, workers: store.meta.workers });
+    // The work loop checks the STOP flag every tick, but final verification and the red team (up to ~40 min together)
+    // run outside it: `ira stop --now` must work there too.
+    const watch = setInterval(() => {
+      if (!this.hardStop.signal.aborted && store.stopRequested() && this.stopNow()) this.hardStop.abort();
+    }, this.d.tickMs ?? 1000);
     try {
-      for (;;) {
-        await this.workPhase();
-        if (!this.declared || this.stopping) break;
-        if ((await this.finishChecks()) === 'done') break;
+      try {
+        for (;;) {
+          await this.workPhase();
+          if (!this.declared || this.stopping) break;
+          if ((await this.finishChecks()) === 'done') break;
+        }
+      } catch (err: any) {
+        this.event('run_error', { error: String(err?.stack ?? err) });
+        return await this.wrapUp('failed', `internal error: ${err?.message ?? err}`);
       }
-    } catch (err: any) {
-      this.event('run_error', { error: String(err?.stack ?? err) });
-      return this.wrapUp('failed', `internal error: ${err?.message ?? err}`);
+      if (this.declared && !this.stopping) return await this.wrapUp('completed');
+      return await this.wrapUp('stopped', this.stopping ?? 'ended without completing the objective');
+    } finally {
+      clearInterval(watch);
     }
-    if (this.declared && !this.stopping) return this.wrapUp('completed');
-    return this.wrapUp('stopped', this.stopping ?? 'ended without completing the objective');
   }
 
   // ------------------------------------------------------------------------------ work phase
@@ -203,8 +212,7 @@ export class Orchestrator {
       this.checkStopConditions(reserve);
 
       if (this.serverDown && this.running.size === 0 && !this.planner) {
-        const back = await this.awaitServer();
-        if (!back) this.stopping ??= `model server unreachable for ${Math.round(cfg.server.pauseMaxMs / 60_000)}m`;
+        await this.awaitServer();
       }
 
       const active = !this.stopping && !this.declared && !this.serverDown;
@@ -260,17 +268,35 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Pause until the model server answers again. The wait lasts as long as there is work time left (at least
+   * `pauseMaxMs`): a fixed 30 min ended runs with hours to go. STOP and the deadline are checked while waiting (the work
+   * loop is not ticking), so `ira stop` works and the report still lands on time. Sets `stopping` when it gives up.
+   */
   private async awaitServer(): Promise<boolean> {
     const { cfg, store } = this.d;
     store.update({ status: 'paused' });
     this.event('server_down');
     this.d.journal.entry('Model server unreachable: paused, polling until it returns.');
-    const ok = this.d.waitServer
-      ? await this.d.waitServer(this.hardStop.signal)
-      : await waitForServer('', { maxMs: cfg.server.pauseMaxMs, pollMs: cfg.server.pollMs, signal: this.hardStop.signal, check: this.d.serverUp });
+    const since = Date.now();
+    const quit = new AbortController();
+    const watch = setInterval(() => {
+      this.checkStopConditions(this.reserveMs());
+      if (this.stopping) quit.abort();
+    }, this.d.tickMs ?? 1000);
+    const signal = AbortSignal.any([this.hardStop.signal, quit.signal]);
+    let ok: boolean;
+    try {
+      ok = this.d.waitServer
+        ? await this.d.waitServer(signal)
+        : await waitForServer('', { maxMs: Math.max(cfg.server.pauseMaxMs, store.msUntilDeadline() - this.reserveMs()), pollMs: cfg.server.pollMs, signal, check: this.d.serverUp });
+    } finally {
+      clearInterval(watch);
+    }
     this.serverDown = !ok;
     store.update({ status: ok ? 'running' : 'paused' });
-    this.event(ok ? 'server_up' : 'server_gave_up');
+    if (!ok) this.stopping ??= `model server unreachable for ${formatDuration(Date.now() - since)}`;
+    this.event(ok ? 'server_up' : 'server_gave_up', ok ? {} : { reason: this.stopping });
     return ok;
   }
 
