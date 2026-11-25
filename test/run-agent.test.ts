@@ -644,26 +644,44 @@ test('runAgent returns the closing text: messages after the last tool call, join
   assert.equal(r.closingText, 'the findings, part 1\n\npart 2. Could not save.');
 });
 
-test('bashWrite: a pure cat/tee heredoc is a file write, a python heredoc that opens a file a script; redirects in the body do not count', async () => {
-  const { bashWrite, heredocBody } = await import('../src/agent/run-agent.js');
-  const file = ["cat > notes/a.md << 'EOF'\n# notes\nEOF", 'cat >> REPORT.md <<EOF\n## 2\nEOF', 'cat <<\\EOF > a.md\nx\nEOF', "tee -a notes/b.md <<'X'\nhi\nX", 'cat > a.md <<-EOF\n\tx\n\tEOF'];
-  for (const cmd of file) assert.equal(bashWrite(cmd), 'file', cmd);
+test('bashWrites: heredoc writes on any command line (chained, quoted targets, later lines, several); never from a body', async () => {
+  const { bashWrites, heredocBody } = await import('../src/agent/run-agent.js');
+  const kinds = (cmd: unknown) => bashWrites(cmd).map((w) => w.kind);
+  for (const cmd of [
+    "cat > notes/a.md << 'EOF'\n# notes\nEOF",
+    'cat >> REPORT.md <<EOF\n## 2\nEOF',
+    'cat <<\\EOF > a.md\nx\nEOF',
+    "tee -a notes/b.md <<'X'\nhi\nX",
+    'cat > a.md <<-EOF\n\tx\n\tEOF',
+    "mkdir -p notes && cat > notes/x.md << 'EOF'\nx\nEOF", // chained before
+    'cat > "REPORT.md" << \'EOF\'\nx\nEOF', // quoted target
+    'cat >> "$OUT/notes.md" <<EOF\nx\nEOF',
+    "cd /work/notes\ncat > a.md << 'EOF'\nx\nEOF", // heredoc on a later line
+    "cat <<'EOF' | tee f.md\nx\nEOF",
+    'cat > run.py <<EOF\nprint(1)\nEOF\npython3 run.py', // a write, then a run (the run is not held long: see the cap)
+  ])
+    assert.deepEqual(kinds(cmd), ['file'], cmd);
+  assert.deepEqual(kinds("cat > a.md <<'A'\none\nA\ncat > b.md <<'B'\ntwo\nB"), ['file', 'file'], 'two writes in one call');
+  // Notes about shell: a heredoc-looking line inside the body is text, not a second write.
+  assert.deepEqual(kinds("cat > notes/shell.md <<'EOF'\nWrite a file with: cat > f.md <<X\nEOF"), ['file']);
   assert.equal(heredocBody("cat > notes/a.md << 'EOF'\n# notes\nline 2\nEOF"), '# notes\nline 2');
-  assert.equal(bashWrite("python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"), 'script');
-  const none = [
+  assert.deepEqual(kinds("python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"), ['script']);
+  assert.deepEqual(kinds("python3 << 'EOF'\nopen(os.path.join(d, 'r.md'), 'w').write(s)\nEOF"), ['script']);
+  assert.deepEqual(kinds("cd x && python - <<EOF\nPath(p).write_text(s)\nEOF"), ['script']);
+  for (const cmd of [
     'ls -la',
     'cat notes/a.md',
-    'grep -n x a.md > /tmp/out',
-    "python3 - << 'EOF'\nif n > 3: print(n)\nEOF", // a redirect-looking > in the body
-    'node - <<EOF\nconsole.log([1].map((x) => x))\nEOF', // => in the body
-    'cat <<EOF\nprinted, not written\nEOF', // to stdout
-    'cat > run.py <<EOF\nprint(1)\nEOF\npython3 run.py', // a write followed by a run: not a pure write
-    'cat > a.md <<EOF && make test\nx\nEOF',
+    'grep -n x a.md > /tmp/out', // a redirect without a heredoc: not text the call carries
+    "python3 - << 'EOF'\nif n > 3: print(n)\nEOF", // a > in the body
+    "python3 - << 'EOF'\nprint(open('words.txt').read())\nEOF", // reads
+    'node - <<EOF\nconsole.log([1].map((x) => x))\nEOF',
+    'cat <<EOF\nprinted, not written\nEOF',
+    'cat <<EOF >/dev/null\nx\nEOF',
     'grep x <<< "$s" > out',
     'echo $((1 << 3)) > n.txt',
     undefined,
-  ];
-  for (const cmd of none) assert.equal(bashWrite(cmd), undefined, String(cmd));
+  ])
+    assert.deepEqual(kinds(cmd), [], String(cmd));
 });
 
 test('save hold: a bash heredoc write being generated is held like write; a plain bash command is not held while it runs', async () => {
@@ -738,4 +756,42 @@ test('save hold: while finalizing, a bash heredoc the guard will block is not wa
   assert.ok(finalizeAt > 0, 'finalized');
   assert.ok(Date.now() - finalizeAt < 400, `finalize took ${Date.now() - finalizeAt} ms (grace 60)`);
   assert.ok(Date.now() - t0 < 1500);
+});
+
+test('save hold: a running bash write is held at most bashWriteHoldMs; a long bash call stays held after it streams', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  const run = async (command: string, script: (ag: FakeAgent, log: string[]) => Promise<void>) => {
+    const { sink, guard } = setup();
+    const soft = new AbortController();
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t !== 'go') {
+        if (t === FINALIZE_TEXT) sink.calls++;
+        return; // the nudge or the finalize prompt: the script runs once
+      }
+      await sleep(15);
+      ag.startToolCall('bash');
+      ag.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_end', contentIndex: 0, toolCall: { type: 'toolCall', id: 'b1', name: 'bash', arguments: { command } }, partial: { content: [] } } });
+      await script(ag, log);
+    });
+    setTimeout(() => soft.abort(), 5);
+    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 20, bashWriteHoldMs: 80 });
+    return log;
+  };
+  // cat > run.py, then a long benchmark in the same call: held while it starts, aborted once the cap passes.
+  const longRun = await run("cat > run.py <<'EOF'\nprint(1)\nEOF\npython3 run.py", async (ag, log) => {
+    ag.turn(50, { stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'b1', name: 'bash', arguments: { command: "cat > run.py <<'EOF'\nprint(1)\nEOF\npython3 run.py" } }] });
+    ag.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b1' });
+    await sleep(40);
+    log.push(ag.aborted ? 'aborted early' : 'held at first');
+    await ag.idle(1000);
+    log.push(ag.aborted ? 'aborted after the cap' : 'never aborted');
+  });
+  assert.deepEqual(longRun, ['held at first', 'aborted after the cap']);
+  // A long command that writes nothing the parser sees: still held after toolcall_end (expensive to generate again).
+  const long = await run('echo ' + 'x'.repeat(5000), async (ag, log) => {
+    await sleep(100);
+    log.push(ag.aborted ? 'aborted' : 'held');
+  });
+  assert.deepEqual(long, ['held']);
 });

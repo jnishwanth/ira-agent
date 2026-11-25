@@ -70,6 +70,8 @@ export interface RunOptions {
   softGraceMs?: number;
   /** Asked only after an error, to tell "server down" from a task-level failure. */
   serverUp?: () => Promise<boolean>;
+  /** How long a running bash call that writes a file holds an abort (default BASH_WRITE_HOLD_MS). */
+  bashWriteHoldMs?: number;
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
   resultTool?: string;
   /** More tools whose call holds a budget abort while it is being generated or executed, like write/edit (the planner's board edits). */
@@ -92,44 +94,43 @@ const SAVE_TOOLS = new Set(['write', 'edit']);
 /** A heredoc start on a command line: `<<EOF`, `<<-'EOF'`, `<<\EOF` (a word delimiter, so not `<<<` or a shift). */
 const HEREDOC = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1/;
 
+/** How long a bash call that writes a file is held while it runs: a write takes milliseconds; anything chained after it
+ * (a test, a benchmark) has the file written by then and must not hold an abort for minutes. */
+export const BASH_WRITE_HOLD_MS = 60_000;
+
 /**
- * Whether a bash command writes a file from text it carries. Inkling-2-mini writes every file this way (the Nov 25
- * comparison: 11-17k-char notes as `cat > notes/x.md << 'EOF'`, REPORT.md in ~10k sections with `cat >>`), so for the save
- * hold and for ira stats such a call is a save like write/edit.
- * - 'file': a pure write, `cat > f <<EOF` / `cat >> f` / `tee [-a] f <<EOF`, nothing chained on its line or after the
- *   closing delimiter (it runs in milliseconds, so its execution can be held too);
- * - 'script': `python3 - <<EOF` / `node - <<EOF` whose body opens a file for writing (an edit; its run is not held: a
- *   script may also compute for minutes);
- * - undefined otherwise. Only the command line is read for redirects, never the heredoc body (`if n > 3:` is not one).
+ * The file writes a bash command carries in heredocs: on any command line (not inside a heredoc body), a heredoc fed to a
+ * redirect or `tee` ('file': cat > notes/a.md << 'EOF', cat >> "REPORT.md" <<EOF, mkdir -p d && cat > d/x <<EOF), or to
+ * python/node whose body opens a file for writing ('script'). Inkling-2-mini writes every file this way (the Nov 25
+ * comparison: 11-17k-char notes, REPORT.md in ~10k sections with `cat >>`), so for the save hold and ira stats such a call
+ * is a save like write/edit. A redirect-looking `>` inside a body (`if n > 3:`), `2>&1` and `/dev/null` are not writes.
  */
-export function bashWrite(command: unknown): 'file' | 'script' | undefined {
-  const cmd = typeof command === 'string' ? command : '';
-  const nl = cmd.indexOf('\n');
-  if (nl < 0) return undefined;
-  const first = cmd.slice(0, nl);
-  const m = HEREDOC.exec(first);
-  if (!m || first[m.index - 1] === '<') return undefined;
-  const lines = cmd.slice(nl + 1).split('\n');
-  const end = lines.findIndex((l) => l.replace(/^\t+/, '').trim() === m[2]);
-  const body = (end < 0 ? lines : lines.slice(0, end)).join('\n');
-  const after = end < 0 ? '' : lines.slice(end + 1).join('\n').trim();
-  const line = first.slice(0, m.index) + ' ' + first.slice(m.index + m[0].length);
-  const alone = !/[;&|]/.test(line) && !after;
-  if (alone && /^\s*cat\s/.test(line) && /(^|\s)>>?\s*[\w./~-]/.test(line)) return 'file';
-  if (alone && /^\s*tee\s+(-a\s+)?[\w./~-]/.test(line)) return 'file';
-  if (/^\s*(python3?|node)\s+-\s*$/.test(line) && /\bopen\([^)]*['"][wa]|write(File|FileSync)|appendFile/.test(body)) return 'script';
-  return undefined;
+export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; body: string }> {
+  const lines = (typeof command === 'string' ? command : '').split('\n');
+  const out: Array<{ kind: 'file' | 'script'; body: string }> = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = HEREDOC.exec(line);
+    if (!m || line[m.index - 1] === '<') continue;
+    let end = lines.findIndex((l, j) => j > i && l.replace(/^\t+/, '').trim() === m[2]);
+    if (end < 0) end = lines.length;
+    const body = lines.slice(i + 1, end).join('\n');
+    const rest = (line.slice(0, m.index) + ' ' + line.slice(m.index + m[0].length)).replace(/\d?>&\d/g, ' ');
+    const target = `(?!/dev/null)["'$\\w./~-]`;
+    const redirect = new RegExp(`(^|[\\s;&|(])>>?\\s*${target}`).test(rest);
+    const tee = new RegExp(`(^|[\\s;&|(])tee\\s+(-a\\s+)?${target}`).test(rest);
+    const script = /(^|[\s;&|(])(python3?|node)(\s+-)?\s*($|[;&|)])/.test(rest.trimEnd() + ' ') && /,\s*['"][wa]b?\+?['"]|write_(text|bytes)\(|(write|append)File(Sync)?\(/.test(body);
+    if (redirect || tee) out.push({ kind: 'file', body });
+    else if (script) out.push({ kind: 'script', body });
+    i = end;
+  }
+  return out;
 }
 
-/** The text a pure heredoc write puts in its file (for ira stats), or undefined if `command` is not one. */
+/** The text a bash command's heredoc writes put in files (for ira stats), or undefined if it has none. */
 export function heredocBody(command: unknown): string | undefined {
-  if (bashWrite(command) !== 'file') return undefined;
-  const cmd = command as string;
-  const nl = cmd.indexOf('\n');
-  const m = HEREDOC.exec(cmd.slice(0, nl))!;
-  const lines = cmd.slice(nl + 1).split('\n');
-  const end = lines.findIndex((l) => l.replace(/^\t+/, '').trim() === m[2]);
-  return (end < 0 ? lines : lines.slice(0, end)).join('\n');
+  const files = bashWrites(command).filter((w) => w.kind === 'file');
+  return files.length ? files.map((w) => w.body).join('\n') : undefined;
 }
 
 /** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
@@ -214,7 +215,13 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   // is not held (review, Nov 24). Any bash is held while it streams, until its command shows whether it writes (Nov 25).
   let savingSince: number | undefined;
   let savesRunning = new Set<string>();
-  const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
+  const bashWritesRunning = new Map<string, number>(); // bash calls that write a file -> when they were ready to run
+  const saving = () => {
+    const now = Date.now();
+    if (savingSince !== undefined && now - savingSince < (o.saveGraceMs ?? 10 * 60_000)) return true;
+    for (const t of bashWritesRunning.values()) if (now - t < (o.bashWriteHoldMs ?? BASH_WRITE_HOLD_MS)) return true;
+    return false;
+  };
 
   const fraction = () =>
     Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
@@ -258,7 +265,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       } else if (ev?.type === 'toolcall_end' && generating.has(ev.contentIndex)) {
         // A bash call is held while it streams (its command is not known until then); once it is, one that writes no file
         // no longer holds anything.
-        if (ev.toolCall?.name === 'bash' && !bashWrite(ev.toolCall.arguments?.command)) {
+        // A long one stays held whatever it does: it is expensive to generate again, and the parser may miss a form.
+        const cmd = ev.toolCall?.arguments?.command;
+        if (ev.toolCall?.name === 'bash' && bashWrites(cmd).length === 0 && String(cmd ?? '').length < 4000) {
           generating.delete(ev.contentIndex);
           if (generating.size === 0) savingSince = undefined;
         }
@@ -275,8 +284,12 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
       const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
-      // A pure heredoc write runs in milliseconds and is held like write; a script that also writes is not (it may compute).
-      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && (saves(c.name) || (c.name === 'bash' && bashWrite(c.arguments?.command) === 'file'))).map((c: any) => String(c.id)) : []);
+      // Only calls the guard will run (holdable: not a write while finalizing). A bash call that writes is held for at most
+      // BASH_WRITE_HOLD_MS of its run: the write is done in milliseconds, whatever is chained after it is not a save.
+      const calls = ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && holdable(c.name)) : [];
+      savesRunning = new Set(calls.filter((c: any) => c.name !== 'bash' && saves(c.name)).map((c: any) => String(c.id)));
+      bashWritesRunning.clear();
+      for (const c of calls) if (c.name === 'bash' && bashWrites(c.arguments?.command).length) bashWritesRunning.set(String(c.id), Date.now());
       generating.clear();
       // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
       // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
@@ -287,7 +300,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     } else if (e.type === 'turn_end') {
       savingSince = undefined;
       savesRunning.clear();
+      bashWritesRunning.clear();
     } else if (e.type === 'tool_execution_end') {
+      bashWritesRunning.delete(String(e.toolCallId));
       if (savesRunning.delete(String(e.toolCallId)) && savesRunning.size === 0) savingSince = undefined;
     } else if (e.type === 'tool_execution_start') {
       usage.toolCalls++;

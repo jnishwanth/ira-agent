@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
-import { bashWrite, heredocBody } from './agent/run-agent.js';
+import { bashWrites, heredocBody } from './agent/run-agent.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
@@ -387,7 +387,7 @@ export function readSession(lines: string[]): SessionStats {
   const calls = new Map<string, string>();
   const seen = new Set<string>();
   const callTurn = new Map<string, { output: number; counted: boolean }>(); // call id -> the message that generated it
-  const writesByCall = new Set<string>(); // bash calls that write a file (bashWrites): saves too
+  const writesByCall = new Set<string>(); // bash calls that write files from heredocs (bashWrites): saves, like write/edit
   for (const line of lines) {
     let e: any;
     try {
@@ -422,9 +422,8 @@ export function readSession(lines: string[]): SessionStats {
         s.toolCalls++;
         calls.set(c.id, `${c.name}\0${stable(c.arguments)}`);
         callTurn.set(c.id, turn);
-        const kind = c.name === 'bash' ? bashWrite(c.arguments?.command) : undefined;
-        if (kind) writesByCall.add(c.id);
-        const body = kind === 'file' ? heredocBody(c.arguments.command) : undefined;
+        if (c.name === 'bash' && bashWrites(c.arguments?.command).length) writesByCall.add(c.id);
+        const body = c.name === 'bash' ? heredocBody(c.arguments?.command) : undefined;
         if (c.name === 'write' || c.name === 'edit' || body !== undefined) {
           const n = body !== undefined ? body.length : writtenChars(c.arguments);
           s.largestWrite = Math.max(s.largestWrite, n);
