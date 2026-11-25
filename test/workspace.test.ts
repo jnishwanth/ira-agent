@@ -132,6 +132,37 @@ test('savePatch keeps a failed attempt\'s work (including new files) and returns
   assert.ok(fs.existsSync(path.join(fresh, 'wip.py')));
 });
 
+test('savePatch after a merge conflict keeps the committed attempt, and it carries forward onto the new head', async () => {
+  const repo = fixtureRepo('repo-conflict-patch');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-conf-patch'), slug: 'cpatch', objective: 'x', repoPath: repo });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d1, 'a.txt', 'line1\nCHANGED-BY-T1\nline3\n');
+  write(d2, 'a.txt', 'line1\nCHANGED-BY-T2\nline3\n');
+  write(d2, 'notes.md', 'fourteen minutes of findings\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  await ws.commitTask('t2', 'ira(t2)');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  assert.equal((await ws.integrate('t2')).ok, false);
+  const file = await ws.savePatch('t2', 1);
+  assert.ok(file, 'the committed work is in the patch');
+  assert.match(fs.readFileSync(file!, 'utf8'), /fourteen minutes of findings/);
+  await ws.removeTaskWorktree('t2');
+  const fresh = await ws.createTaskWorktree('t2'); // from the new head, which has t1's change
+  // Its a.txt hunk conflicts with t1's, so it does not apply as a whole (the retry is pointed at the file instead), and
+  // a failed apply leaves the checkout clean.
+  assert.equal(await ws.applyPatch('t2', file!), false);
+  assert.equal(sh(fresh, 'git status --porcelain'), '');
+  // Without the conflicting file it applies on the new head: the patch is based where the task branch started.
+  const other = await ws.createTaskWorktree('t3');
+  write(other, 'b.txt', 'b\n');
+  await ws.commitTask('t3', 'ira(t3)');
+  const p3 = await ws.savePatch('t3', 1);
+  await ws.removeTaskWorktree('t3');
+  await ws.createTaskWorktree('t3');
+  assert.equal(await ws.applyPatch('t3', p3!), true, 'a committed attempt carries forward');
+});
+
 test('diff is truncated for verifier prompts', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

@@ -175,12 +175,18 @@ export class Workspace {
     return false;
   }
 
-  /** Save the task's uncommitted work as a patch (failed attempts must never lose work). Returns the path, or undefined if empty. */
+  /**
+   * Save the attempt's work as a patch (failed attempts must never lose work): everything since the task branch left the
+   * run branch, committed or not. Returns the path, or undefined if empty. Diffing only the uncommitted part missed work
+   * that was already committed: after a merge conflict the rebase is aborted on a clean, committed tree, so the patch was
+   * empty and the branch then deleted (run 2026-11-15-0429's t6, a verified 14-min attempt, was redone from scratch).
+   */
   async savePatch(taskId: string, attempt: number): Promise<string | undefined> {
     const dir = this.taskDir(taskId);
     if (!fs.existsSync(dir)) return undefined;
     await git(dir, ['add', '-A']);
-    const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color'])).stdout;
+    const base = (await git(dir, ['merge-base', 'HEAD', this.branch], { allowFail: true })).stdout.trim() || 'HEAD';
+    const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color', base])).stdout;
     if (!patch.trim()) return undefined;
     const file = this.patchPath(taskId, attempt);
     atomicWriteString(file, patch);
