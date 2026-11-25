@@ -324,6 +324,13 @@ export class Workspace {
     return `Files on the branch (${files.length}):\n${shown || '(none)'}${files.length > maxFiles ? `\n… and ${files.length - maxFiles} more` : ''}\n\nRecent commits:\n${commits || '(none)'}`;
   }
 
+  /** Files the run's commits added on top of where it started (after IRA's objective commit in a fresh run; every
+   * tracked file for a run recorded without a base). */
+  async filesAddedSinceBase(): Promise<string[]> {
+    const out = this.baseSha ? (await git(this.wsDir, ['diff', '--name-only', '--diff-filter=A', this.baseSha, 'HEAD'])).stdout : (await git(this.wsDir, ['ls-files'])).stdout;
+    return out.split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+
   /** `<sha> <subject>` lines for commits IRA added on top of where the run started, newest first. */
   async commitsSinceBase(max = 200): Promise<string[]> {
     const range = this.baseSha ? [`${this.baseSha}..HEAD`] : [];

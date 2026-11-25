@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, thinkingOverrides, validateConfig, writeRunAgentDir } from '../src/config.js';
+import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, settingOverrides, validateConfig, writeRunAgentDir } from '../src/config.js';
 import { RunStore, createRun, isRunAlive, listRuns, resolveRun, runPaths } from '../src/run.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
@@ -265,10 +265,10 @@ test('isRunAlive: running or paused (waiting for the model server) with a live d
   assert.equal(isRunAlive({ status: 'completed', pid: process.pid }), false);
 });
 
-test('thinkingOverrides: names each thinking setting that differs from the defaults (printed at start, so a leftover config.json is noticed)', () => {
-  assert.deepEqual(thinkingOverrides(structuredClone(DEFAULT_CONFIG)), [], 'defaults: nothing to say');
+test('settingOverrides: names each thinking setting that differs from the defaults (printed at start, so a leftover config.json is noticed)', () => {
+  assert.deepEqual(settingOverrides(structuredClone(DEFAULT_CONFIG)), [], 'defaults: nothing to say');
   const cfg = deepMerge(structuredClone(DEFAULT_CONFIG), { thinking: { planner: { level: 'medium' }, verifier: { budget: 1024 } } });
-  assert.deepEqual(thinkingOverrides(cfg), ['planner level=medium (default high)', 'verifier budget=1024 (default 2048)']);
+  assert.deepEqual(settingOverrides(cfg), ['planner level=medium (default high)', 'verifier budget=1024 (default 2048)']);
   assert.equal(cfg.thinking.planner.budget, 8192, 'overriding the level keeps the default budget (deepMerge)');
 });
 
@@ -304,5 +304,5 @@ test('experiments: planAhead and plannerTopupThinking are validated, and named a
     assert.equal(validateConfig({ ...cfg, plannerTopupThinking: bad as any }).length, 1, JSON.stringify(bad));
   const on = { ...cfg, planAhead: true, plannerTopupThinking: { level: 'medium' as const, budget: 8192 } };
   assert.deepEqual(validateConfig(on), []);
-  assert.deepEqual(thinkingOverrides(on), ['planAhead=true (default false)', 'planner top-up level=medium budget=8192 (default: as the planner)']);
+  assert.deepEqual(settingOverrides(on), ['planAhead=true (default false)', 'planner top-up level=medium budget=8192 (default: as the planner)']);
 });

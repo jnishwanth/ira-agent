@@ -26,11 +26,33 @@ export function lexBash(command: unknown): ShellToken[] {
   const pending: ShellToken[] = []; // heredocs whose bodies start after the next unquoted newline
   let i = 0;
 
+  /** The end of the `((...))` starting at `at` (its matching parens), or the end of input. */
+  const closeParens = (at: number): number => {
+    let depth = 0;
+    for (let j = at; j < s.length; j++) {
+      if (s[j] === '(') depth++;
+      else if (s[j] === ')' && --depth === 0) return j + 1;
+    }
+    return s.length;
+  };
+
   const readWord = (): string => {
     let w = '';
     while (i < s.length && !/[\s;&|<>()]/.test(s[i])) {
       const c = s[i];
-      if (c === "'") {
+      if (c === '$' && s[i + 1] === "'") {
+        i += 2; // ANSI-C quoting: backslash escapes, so $'\'' is one quote character
+        while (i < s.length && s[i] !== "'") {
+          if (s[i] === '\\' && i + 1 < s.length) i++;
+          w += s[i++];
+        }
+        i++;
+      } else if (c === '`') {
+        const e = s.indexOf('`', i + 1); // command substitution, read as text
+        const stop = e < 0 ? s.length : e;
+        w += s.slice(i + 1, stop);
+        i = stop + 1;
+      } else if (c === "'") {
         const e = s.indexOf("'", i + 1);
         const stop = e < 0 ? s.length : e;
         w += s.slice(i + 1, stop);
@@ -88,6 +110,12 @@ export function lexBash(command: unknown): ShellToken[] {
       i = nl < 0 ? s.length : nl;
       continue;
     }
+    if (s.startsWith('((', i)) {
+      const end = closeParens(i); // arithmetic, `(( x << y ))` or after the `$` of `$((x<<y))`: no redirect, no heredoc
+      out.push({ word: s.slice(i, end) });
+      i = end;
+      continue;
+    }
     if (s.startsWith('<<', i) && s[i + 2] !== '<') {
       const op = s[i + 2] === '-' ? '<<-' : '<<';
       i += op.length;
@@ -143,7 +171,7 @@ function commandOf(toks: ShellToken[], k: number, starts: number[]): number {
   return start;
 }
 
-function targetsOf(toks: ShellToken[]): string[] {
+function targetsOf(toks: ShellToken[], intoShells = true): string[] {
   const out: string[] = [];
   const starts = commandStarts(toks);
   toks.forEach((t, k) => {
@@ -157,11 +185,16 @@ function targetsOf(toks: ShellToken[]): string[] {
     for (let j = k + 1; j < toks.length && toks[j].word !== undefined; j++) if (!toks[j].word!.startsWith('-')) out.push(toks[j].word!);
   }
   // A heredoc fed to a shell is commands too.
-  toks.forEach((t, k) => {
-    const cmd = t.heredoc ? commandOf(toks, k, starts) : -1;
-    if (cmd >= 0 && SHELLS.has(base(toks[cmd].word!))) out.push(...writeTargets(t.heredoc!.body));
-  });
+  if (intoShells) for (const body of shellBodies(toks, starts)) out.push(...writeTargets(body));
   return out;
+}
+
+/** The bodies of the heredocs fed to a shell (`bash <<EOF`): commands, not text. */
+function shellBodies(toks: ShellToken[], starts = commandStarts(toks)): string[] {
+  return toks.flatMap((t, k) => {
+    const cmd = t.heredoc ? commandOf(toks, k, starts) : -1;
+    return cmd >= 0 && SHELLS.has(base(toks[cmd].word!)) ? [t.heredoc!.body] : [];
+  });
 }
 
 /**
@@ -173,10 +206,12 @@ export function writeTargets(command: unknown): string[] {
   return targetsOf(lexBash(command));
 }
 
-/** Whether the command may change directory (any `cd`/`pushd` word, failing open): relative targets then name a
- * directory the text cannot tell. */
+/** Whether the command changes directory (a `cd`/`pushd` command, here or in a heredoc fed to a shell): relative targets
+ * then name a directory the text cannot tell. A "cd" in text (an argument, a heredoc fed to cat) does not count. */
 export function changesDirectory(command: unknown): boolean {
-  return lexBash(command).some((t) => t.word === 'cd' || t.word === 'pushd' || (t.heredoc !== undefined && changesDirectory(t.heredoc.body)));
+  const toks = lexBash(command);
+  const starts = commandStarts(toks);
+  return starts.some((k) => /^(cd|pushd)$/.test(base(toks[k].word!))) || shellBodies(toks, starts).some(changesDirectory);
 }
 
 /**
@@ -196,7 +231,7 @@ export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; b
     if (!t.heredoc) return;
     let lineEnd = toks.findIndex((x, j) => j > k && x.op === '\n');
     if (lineEnd < 0) lineEnd = toks.length;
-    const toFile = targetsOf(toks.slice(lineStart, lineEnd)).some((f) => !f.startsWith('/dev/'));
+    const toFile = targetsOf(toks.slice(lineStart, lineEnd), false).some((f) => !f.startsWith('/dev/')); // a script fed to bash is not a file write
     const cmd = commandOf(toks, k, starts);
     const args = cmd < 0 ? [] : toks.slice(cmd + 1, k).filter((x) => x.word !== undefined).map((x) => x.word!);
     const asScript = cmd >= 0 && /^(python3?|node)$/.test(base(toks[cmd].word!)) && args.every((a) => a === '-' || a.startsWith('-'));

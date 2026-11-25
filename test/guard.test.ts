@@ -37,6 +37,11 @@ test('writeTargets: redirects and tee on command lines, quotes removed; heredoc 
   assert.deepEqual(writeTargets("bash <<'EOF'\necho x > /etc/x\nEOF"), ['/etc/x'], 'a heredoc fed to a shell is commands');
   assert.deepEqual(writeTargets("cat <<'EOF' > a.md\necho x > /etc/x\nEOF"), ['a.md'], 'one fed to cat is text');
   assert.deepEqual(writeTargets('ls -la\ntee /etc/z < in.txt'), ['/etc/z'], 'a newline starts a command');
+  // Review of 13a532f: ANSI-C quotes, backticks and arithmetic shifts must not hide the lines after them.
+  assert.deepEqual(writeTargets("echo $'\\''\necho hi > /etc/x"), ['/etc/x'], "$'\\'' is one quote character");
+  assert.deepEqual(writeTargets("echo `echo '` > /etc/x"), ['/etc/x'], 'a backtick span is text');
+  assert.deepEqual(writeTargets('echo $((x<<y))\necho hi > /etc/x'), ['/etc/x'], 'a shift by a name is no heredoc');
+  assert.deepEqual(writeTargets('(( n = x << y ))\necho hi > /etc/x'), ['/etc/x']);
 });
 
 test('guard: bash writes are confined like the write tool (best effort); unresolvable targets are left to Seatbelt', () => {
@@ -58,6 +63,16 @@ test('guard: bash writes are confined like the write tool (best effort); unresol
       'cd /tmp/work && echo x > ../out.txt', // /tmp/out.txt, not the worktree's parent
       'if [ -d sub ]; then cd sub; fi; echo x > ../out.txt', // a cd after a keyword still makes relative targets unknown
       '{ cd sub && make > ../build.log; }',
+    ]) assert.equal(verdict(root, cmd), undefined, cmd);
+    for (const [cmd, target] of [
+      ["cat > ../../outside.md <<'EOF'\nTo build:\ncd src && make\nEOF", path.join(base, 'outside.md')], // a cd in text fed to cat is no command
+      ['echo cd > ../t2/x.md', path.join(base, 'wt', 't2', 'x.md')],
+    ] as const) {
+      const r = verdict(root, cmd);
+      assert.ok(r?.includes(path.basename(target)), `blocked: ${cmd}`);
+    }
+    for (const cmd of [
+      "bash <<'EOF'\ncd sub\necho x > ../y.txt\nEOF", // a cd in a script fed to bash does count
       "cat > notes/d.md <<'EOF'\nthen run: echo x > /etc/hosts\nEOF", // a redirect inside the body is text
     ])
       assert.equal(verdict(root, cmd), undefined, cmd);

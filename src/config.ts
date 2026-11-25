@@ -171,10 +171,11 @@ export function deepMerge<T>(base: T, over: unknown): T {
 }
 
 /**
- * Thinking settings that differ from the defaults, e.g. "planner level=medium (default high)". Printed when a run
+ * Thinking settings and experiment switches that differ from the defaults, e.g. "planner level=medium (default high)",
+ * "planAhead=true (default false)". Printed when a run
  * starts: an experiment's config.json left behind would otherwise change every later run without a word.
  */
-export function thinkingOverrides(cfg: IraConfig): string[] { // and the experiment switches
+export function settingOverrides(cfg: IraConfig): string[] {
   const out: string[] = [];
   if (cfg.planAhead) out.push('planAhead=true (default false)');
   if (cfg.plannerTopupThinking) out.push(`planner top-up level=${cfg.plannerTopupThinking.level} budget=${cfg.plannerTopupThinking.budget} (default: as the planner)`);

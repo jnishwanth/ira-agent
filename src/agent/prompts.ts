@@ -224,7 +224,7 @@ export function renderProcessTraces(t: ProcessTraces): string {
   if (t.process.length) out.push(`${t.process.length} ${t.process.length === 1 ? 'line names a task id or talks' : 'lines name a task id or talk'} about the work itself:`, ...t.process.slice(0, 8).map((l) => `- ${l}`), ...(t.process.length > 8 ? [`- (+${t.process.length - 8} more)`] : []));
   if (t.files.length) out.push(`It points to working files: ${t.files.slice(0, 10).join(', ')}${t.files.length > 10 ? ` (+${t.files.length - 10} more)` : ''}.`);
   if (t.noAnswerFirst) out.push(`None of its first top-level sections is a summary or answer${t.noAnswerFirst.later ? `; "${t.noAnswerFirst.later.heading}" starts at ${t.noAnswerFirst.later.atPct}% of it` : ''}.`);
-  out.push(`${t.path} is read on its own. Task ids, notes about the work, an answer that comes last, and pointers the text relies on ("see notes/x.md") are defects: unless they are trivial, report the criterion that covers ${t.path} as not met and say what to fix. A list of where findings came from is fine.`);
+  out.push(`${t.path} is read on its own. This is text matching: judge each hit. Task ids, notes about the work, an answer that comes last, and pointers the text relies on ("see notes/x.md") are defects: unless they are trivial, report the criterion that covers ${t.path} as not met and say what to fix. A list of where findings came from is fine.`);
   return out.join('\n');
 }
 

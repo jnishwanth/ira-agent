@@ -253,3 +253,16 @@ test('Mutex serializes critical sections and survives a failing one', async () =
   assert.deepEqual(order, ['a:start', 'a:end', 'b:start', 'b:end', 'c:start', 'c:end']);
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
 });
+
+test('filesAddedSinceBase: only the files the run added, not the user’s own (repo mode) or IRA’s OBJECTIVE.md (fresh)', async () => {
+  const repo = fixtureRepo('repo-added');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-added'), slug: 'added', objective: 'x', repoPath: repo });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes/n.md', 'n\n');
+  write(dir, 'a.txt', 'changed\n'); // the user's file, edited: not added
+  await ws.commitTask('t1', 'ira(t1): notes');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  assert.deepEqual(await ws.filesAddedSinceBase(), ['notes/n.md']);
+  const fresh = (await Workspace.init({ runDir: path.join(tmp, 'run-added-fresh'), slug: 'f', objective: 'x' })).ws;
+  assert.deepEqual(await fresh.filesAddedSinceBase(), []);
+});

@@ -677,6 +677,7 @@ test('bashWrites: heredoc writes on any command line (chained, quoted targets, l
     'node - <<EOF\nconsole.log([1].map((x) => x))\nEOF',
     'cat <<EOF\nprinted, not written\nEOF',
     'cat <<EOF >/dev/null\nx\nEOF',
+    "bash <<'EOF'\necho x > /etc/x\nEOF", // a script fed to bash: its redirects are commands, not this heredoc's file
     'grep x <<< "$s" > out',
     'echo $((1 << 3)) > n.txt',
     undefined,

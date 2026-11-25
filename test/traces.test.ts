@@ -4,23 +4,29 @@ import { findTraces, traceCount } from '../src/traces.js';
 
 const pad = (n: number) => `${'Body text for the reader. '.repeat(Math.ceil(n / 26)).slice(0, n)}\n`;
 
-test('findTraces: board task ids and talk about the work, not look-alikes', () => {
-  const text = [
-    '# Report',
+test('findTraces: board task ids in id-like places and notes about the work; not the same words in prose', () => {
+  const hits = [
     'Retry layering (t6 quantification): aider retries three times.',
     'Corroboration (added this task): two more sources agree.',
-    'As the planner asked, this covers MLX.',
-    'An EC2 t2.micro, a x-t2 part and a T1-weighted scan are not task ids; neither is t99, which is not on the board.',
-    'A task queue is ordinary prose.',
-  ].join('\n');
-  const t = findTraces('REPORT.md', text, ['t1', 't2', 't6'], []);
-  assert.deepEqual(t.process, ['Retry layering (t6 quantification): aider retries three times.', 'Corroboration (added this task): two more sources agree.', 'As the planner asked, this covers MLX.']);
+    'Parser stack [t8]: three layers.',
+    'llama.cpp has no thinking doc (see t11).',
+    'This section was added in this pass from opened pages.',
+    'As noted in task t2, the cap holds.',
+  ];
+  const prose = [
+    'We compare t3 instances and t2.micro ones.', // AWS: ids on the board, but not in id-like places
+    'This task is hard for models, and the next task harder.', // research about ML tasks
+    'The planner of the city approved it.',
+    'A T1-weighted scan (t99 is not on the board).',
+  ];
+  const t = findTraces('REPORT.md', ['# Report', ...hits, ...prose].join('\n'), ['t1', 't2', 't3', 't6', 't8', 't11'], []);
+  assert.deepEqual(t.process, hits);
 });
 
 test('findTraces: pointers to other workspace files, by path or by a unique name', () => {
-  const text = 'See notes/repair.md for the details, and 5-counter-evidence.md. The README.md of llama.cpp is upstream. REPORT.md is this file.';
-  const files = ['REPORT.md', 'notes/repair.md', 'notes/5-counter-evidence.md', 'notes/a/README.md', 'notes/b/README.md', 'notes/unused.md'];
-  assert.deepEqual(findTraces('REPORT.md', text, [], files).files, ['notes/repair.md', 'notes/5-counter-evidence.md'], 'README.md is not unique; the file itself and unmentioned ones do not count');
+  const text = 'See notes/repair.md for the details, and 5-counter-evidence.md. The README.md of llama.cpp is upstream. REPORT.md is this file. The run finished.';
+  const files = ['REPORT.md', 'notes/repair.md', 'notes/5-counter-evidence.md', 'notes/a/README.md', 'notes/b/README.md', 'notes/unused.md', 'scripts/run'];
+  assert.deepEqual(findTraces('REPORT.md', text, [], files).files, ['notes/repair.md', 'notes/5-counter-evidence.md'], 'README.md is not unique; the file itself, unmentioned ones and a bare name without an extension ("run") do not count');
 });
 
 test('findTraces: a long document needs a summary or answer among its first top-level sections', () => {
@@ -35,4 +41,6 @@ test('findTraces: a long document needs a summary or answer among its first top-
   const h1 = [...body, 'Summary'].flatMap((s) => [`# ${s}`, '## Recommendation', pad(1500)]).join('\n'); // sections at level 1
   assert.deepEqual(findTraces('R.md', h1, [], []).noAnswerFirst, { later: { heading: '# Summary', atPct: 75 } }, 'the top level is the one the sections use');
   assert.equal(traceCount(findTraces('R.md', doc(['Summary', ...body]), [], [])), 0);
+  const fenced = ['# Title', '## Summary', pad(500), '```bash', '# install', 'make', '# run', 'make run', '```', ...body.flatMap((x) => [`## ${x}`, pad(1500)])].join('\n');
+  assert.equal(findTraces('R.md', fenced, [], []).noAnswerFirst, undefined, 'comments in a code block are not headings');
 });
