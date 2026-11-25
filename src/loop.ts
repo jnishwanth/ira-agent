@@ -134,8 +134,13 @@ export class Orchestrator {
   private stopping?: string;
   private serverDown = false;
   private verifyRounds = 0;
-  /** A final verification was attempted (even if it produced no report): wrap-up must not repeat it. */
-  private finalVerifyAttempted = false;
+  /**
+   * The run-branch head the last final verification looked at (even if it produced no report). Wrap-up verifies again only
+   * if work merged since: after a reopen whose fixes landed, but not after a late red team that changed nothing.
+   */
+  private verifiedHead?: string;
+  /** Final checks cut short because the model server went away; after a few, they fail open as before. */
+  private checksLostToServer = 0;
   private readonly hardStop = new AbortController();
   /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
   private readonly userStop = new AbortController();
@@ -305,7 +310,11 @@ export class Orchestrator {
     }
     this.serverDown = !ok;
     store.update({ status: ok ? 'running' : 'paused' });
-    if (!ok) this.stopping ??= `model server unreachable for ${formatDuration(Date.now() - since)}`;
+    if (!ok) {
+      this.stopping ??= `model server unreachable for ${formatDuration(Date.now() - since)}`;
+      // The deadline came first: say why nothing happened meanwhile.
+      if (this.stopping === 'deadline reached') this.stopping = `deadline reached while the model server was unreachable (for ${formatDuration(Date.now() - since)})`;
+    }
     this.event(ok ? 'server_up' : 'server_gave_up', ok ? {} : { reason: this.stopping });
     return ok;
   }
@@ -429,9 +438,6 @@ export class Orchestrator {
 
   private reopen(note: string) {
     this.declared = undefined;
-    // The branch will change: if the deadline comes before the next declaration, wrap-up must verify it again (the
-    // report would otherwise keep this round's verdicts for work that has since been fixed).
-    this.finalVerifyAttempted = false;
     this.plannerDirty = true;
     this.emptyPlans = 0;
     this.plannerNotes.push(note);
@@ -448,6 +454,8 @@ export class Orchestrator {
       // Stopped while checking: an aborted verification has no verdicts, which must not read as a pass, and neither the
       // red team nor a reopen should follow. run() then wraps up as stopped.
       if (this.stopping) return 'done';
+      // Not reopened: the claim stands, workPhase waits for the server (declared, nothing to run), then checks again.
+      if (r.server) return 'reopened';
       if (!r.ok && this.verifyRounds < cfg.finalVerify.maxFixRounds && this.timeForFixes()) {
         this.verifyRounds++;
         this.reopen(`FINAL VERIFICATION FAILED (round ${this.verifyRounds}). Fix these, then declare completion again:\n${r.problems.map((p) => `  - ${p}`).join('\n')}`);
@@ -457,6 +465,13 @@ export class Orchestrator {
     if (cfg.redTeam.enabled && !store.meta.redTeam.ran && !this.stopping && this.timeForFixes()) {
       store.update({ phase: 'red-team' });
       const added = await this.redTeam();
+      if (added === 'server') return 'reopened';
+      // Too late to fix: a reopen now ends at the reserve as "deadline reached" with nothing merged, and turns a verified
+      // run into a stopped one. The findings and their (unstarted) fix tasks stay in the report instead.
+      if (added > 0 && !this.timeForFixes()) {
+        this.d.journal.entry(`The red team's ${added} fix task(s) were queued too late to run before the deadline; they are left for review.`);
+        return 'done';
+      }
       if (added > 0) {
         this.reopen(`The red team found material problems; ${added} fix task(s) were queued (${store.meta.redTeam.taskIds.join(', ')}). When they are done, declare completion again.`);
         return 'reopened';
@@ -470,9 +485,10 @@ export class Orchestrator {
    * `signal`: the hard stop (the run's own, after the planner declares completion). `endsAt` (wrap-up): a window fixed in
    * time; the worktree and the run-level check use part of it, and only the rest is split into checking + the graceful stop.
    */
-  private async finalVerify(evidence: string | undefined, o: { signal?: AbortSignal; endsAt?: number }): Promise<{ ok: boolean; problems: string[] }> {
+  private async finalVerify(evidence: string | undefined, o: { signal?: AbortSignal; endsAt?: number }): Promise<{ ok: boolean; problems: string[]; server?: boolean }> {
     const { ws, store, board, cfg, factory } = this.d;
-    this.finalVerifyAttempted = true;
+    this.verifiedHead = (await ws.head().catch(() => undefined)) ?? 'unknown';
+    let serverLost = false;
     store.update((m) => {
       // Leftovers and citation gaps belong to the round that wrote them, not to a later branch state.
       delete m.finalVerify;
@@ -531,6 +547,14 @@ export class Orchestrator {
       store.addTokens(run.usage.input, run.usage.output);
       const report = handle.report();
       this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), notChecked: report?.notChecked?.length, checkOk: check?.ok, tokens: run.usage.output });
+      // The server went away mid-check: nothing was verified, so it must not read as a pass (fail-open is for a verifier
+      // that errs, not for one that never ran). The caller waits for the server and checks again.
+      if (run.reason === 'server' && !report && this.checksLostToServer < 3) {
+        this.checksLostToServer++;
+        serverLost = true;
+        this.serverDown = true;
+        this.verifiedHead = undefined;
+      }
       if (report) {
         store.update((m) => {
           for (const it of report.items) {
@@ -557,11 +581,11 @@ export class Orchestrator {
       handle?.dispose();
       if (created) await ws.removeTaskWorktree('final').catch(() => {});
     }
-    return { ok: problems.length === 0, problems };
+    return { ok: problems.length === 0, problems, server: serverLost };
   }
 
   /** One adversarial pass. Material findings (up to maxFixTasks) become fix tasks. Returns how many were queued. */
-  private async redTeam(): Promise<number> {
+  private async redTeam(): Promise<number | 'server'> {
     const { ws, store, board, cfg, factory } = this.d;
     store.update((m) => void (m.redTeam.ran = true)); // set first: a crash must not trigger a second pass
     let handle: RedTeamHandle | undefined;
@@ -587,7 +611,14 @@ export class Orchestrator {
       const findings = handle.findings() ?? [];
       this.event('red_team', { reason: run.reason, findings: findings.map((f) => `${f.severity}:${f.title}`), tokens: run.usage.output });
       // Stopped by the user before it reported: its (missing) findings are not a clean bill.
-      if (this.stopping && !handle.findings()) store.update((m) => void (m.redTeam.stopped = true));
+      if (this.stopping && run.reason === 'stopped' && !handle.findings()) store.update((m) => void (m.redTeam.stopped = true));
+      // The server went away before it reported: it did not run; run it again once the server is back.
+      if (run.reason === 'server' && !handle.findings() && this.checksLostToServer < 3) {
+        this.checksLostToServer++;
+        this.serverDown = true;
+        store.update((m) => void (m.redTeam.ran = false));
+        return 'server';
+      }
       const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
       const added = board.add(
         material.map((f) => ({
@@ -742,7 +773,14 @@ export class Orchestrator {
   }
 
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
-  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; files?: boolean } | undefined> {
+  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; files?: boolean; displaced?: string[] } | undefined> {
+    const { ws } = this.d;
+    const found = await this.findCarry(task);
+    const displaced = ws.displacedPatches(task.id);
+    return found && displaced.length ? { ...found, displaced } : found;
+  }
+
+  private async findCarry(task: Task): Promise<{ applied: boolean; patch: string; files?: boolean } | undefined> {
     const { ws } = this.d;
     for (let a = task.attempts; a >= 1; a--) {
       const patch = ws.patchPath(task.id, a);
@@ -801,7 +839,9 @@ export class Orchestrator {
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
       if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
-      finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`] };
+      // Carried-forward work keeps what a reviewer said about it: the issues live only in feedback otherwise.
+      const reviewer = task.feedback.filter((f) => f.startsWith('Reviewer: ')).slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`);
+      finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`, ...reviewer] };
     }
 
     let res = finalResult!;
@@ -917,7 +957,10 @@ export class Orchestrator {
     // checked so the report states what is true. Skipped on user stop, crash, or when time is nearly gone.
     const left = store.msUntilDeadline();
     const { finalVerifyMarginMs } = this.d.cfg.wrapUp;
-    if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
+    const head = await ws.head().catch(() => undefined);
+    const unverified = this.verifiedHead === undefined || head !== this.verifiedHead;
+    if (unverified && this.serverDown && !(await this.d.serverUp().catch(() => false))) this.event('final_verify_skipped', { reason: 'the model server is unreachable' });
+    else if (unverified && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
       const runMs = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
       const windowMs = Math.min(finalVerifyWindowMs(this.d.cfg, runMs), left - finalVerifyMarginMs);
       if (splitFinalVerify(windowMs, this.d.cfg.budgets.finalizeGraceMs)) {

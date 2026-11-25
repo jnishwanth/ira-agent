@@ -667,3 +667,74 @@ test('`ira stop` during the red team: its findings do not reopen the run; --now 
     }
   }
 });
+
+test('a server outage during final verification is not a pass: the run waits for the server and verifies again', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => {
+      if (c.call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return passAll(c);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.finalPrompts.length, 2, 'verified again once the server was back');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+    assert.ok(h.events().some((e) => e.type === 'server_up'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a red team that finishes too late to fix anything does not reopen a verified run', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: ({ }) => {
+      // The red team took long: only 5 min are left when it reports (less than the reserve + 10 min a fix needs).
+      h.store.update({ deadline: new Date(Date.now() + 5 * 60_000).toISOString() });
+      return [finding('Crashes on empty input', 'high')];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', 'still the verified, completed run');
+    assert.equal(h.finalPrompts.length, 1, 'no second verification of an unchanged branch');
+    assert.ok(h.board.all().some((t) => t.title.startsWith('Fix:') && t.status === 'pending'), 'the fix task is left for review');
+    assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'));
+  } finally {
+    h.cleanup();
+  }
+});

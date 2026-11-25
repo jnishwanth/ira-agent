@@ -25,8 +25,8 @@ export type VerifierOutcome = Partial<Verdict> | 'server-error' | 'no-verdict';
 export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<VerifierOutcome> | VerifierOutcome;
 
 /** `text` is the message the fake received (the first prompt, or with `finalVerifierHearsAll` also the steer/finalize/nudge texts). */
-export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
-export type RedTeamOutcome = Finding[] | { findings: Finding[]; notChecked: string[] } | 'no-report';
+export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report' | 'server-error'> | DodReport | 'no-report' | 'server-error';
+export type RedTeamOutcome = Finding[] | { findings: Finding[]; notChecked: string[] } | 'no-report' | 'server-error';
 export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<RedTeamOutcome> | RedTeamOutcome;
 
 /** A final-verifier script that passes every criterion. */
@@ -124,6 +124,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         if (text !== prompt && !o.finalVerifierHearsAll) return;
         const out = await o.finalVerifier!({ call, prompt, text, agent: ag, cwd, store, board });
         ag.tool();
+        if (out === 'server-error') return void ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         ag.turn(40);
         if (out !== 'no-report') report = out;
       });
@@ -138,6 +139,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         if (text !== prompt) return;
         const out = await o.redTeam!({ call, prompt, cwd, agent: ag });
         ag.tool();
+        if (out === 'server-error') return void ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         ag.turn(40);
         if (Array.isArray(out)) findings = out;
         else if (out !== 'no-report') ({ findings, notChecked } = out);

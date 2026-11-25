@@ -191,6 +191,22 @@ test('saveStale: clears a dead daemon’s index.lock and aborts its rebase befor
   assert.equal(await ws.saveStale('t9', 1), undefined, 'no worktree: nothing to save');
 });
 
+test('savePatch never overwrites an earlier save under the same attempt number; the displaced one is kept and listed', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-rotate'), slug: 'rotate', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes.md', 'the verified attempt\n');
+  const first = await ws.savePatch('t1', 1);
+  assert.equal(await ws.savePatch('t1', 1), first, 'the same work again: nothing displaced');
+  assert.deepEqual(ws.displacedPatches('t1'), []);
+  write(dir, 'notes.md', 'a weaker redo\n');
+  await ws.savePatch('t1', 1);
+  assert.match(fs.readFileSync(first!, 'utf8'), /weaker redo/);
+  const displaced = ws.displacedPatches('t1');
+  assert.deepEqual(displaced.map((f) => path.basename(f)), ['t1-a1.1.patch']);
+  assert.match(fs.readFileSync(displaced[0], 'utf8'), /the verified attempt/);
+  assert.deepEqual(ws.displacedPatches('t10'), [], 'another task’s saves are not listed');
+});
+
 test('diff is truncated for verifier prompts', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

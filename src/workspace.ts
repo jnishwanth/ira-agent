@@ -194,8 +194,25 @@ export class Workspace {
     const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color', base])).stdout;
     if (!patch.trim()) return undefined;
     const file = this.patchPath(taskId, attempt);
+    // Never overwrite an earlier save: a free conflict retry, a requeue or a resume reuses the attempt number, and the save
+    // already there may be the better work (a verified attempt that hit a merge conflict, then a redo that failed).
+    if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') !== patch) {
+      let k = 1;
+      while (fs.existsSync(file.replace(/\.patch$/, `.${k}.patch`))) k++;
+      fs.renameSync(file, file.replace(/\.patch$/, `.${k}.patch`));
+    }
     atomicWriteString(file, patch);
     return file;
+  }
+
+  /** Saves that a later save under the same attempt number displaced (savePatch keeps them as `<id>-a<n>.<k>.patch`). */
+  displacedPatches(taskId: string): string[] {
+    try {
+      const re = new RegExp(`^${taskId.replace(/[^\w-]/g, '')}-a\\d+\\.\\d+\\.patch$`);
+      return fs.readdirSync(this.attemptsDir).filter((f) => re.test(f)).sort().map((f) => path.join(this.attemptsDir, f));
+    } catch {
+      return [];
+    }
   }
 
   /**

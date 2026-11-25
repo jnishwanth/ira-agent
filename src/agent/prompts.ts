@@ -114,7 +114,7 @@ export function renderRunContext(ctx: PromptContext): string {
   return parts.filter(Boolean).join('\n\n');
 }
 
-export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean }): string {
+export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean; displaced?: string[] }): string {
   const lines = [
     renderRunContext(ctx),
     `\n# Your task: ${task.id} — ${task.title}`,
@@ -131,6 +131,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
   if (previous?.applied) lines.push("Your previous attempt's changes are already in this checkout (uncommitted; see `git status` and `git diff`). Build on them and fix what is missing instead of starting over.");
   else if (previous?.files) lines.push(`Your previous attempt's files were saved to ${previous.patch} (a copy of its checkout; git could not read it). Compare them with this checkout and reuse what still fits instead of starting over.`);
   else if (previous) lines.push(`Your previous attempt's work is saved at ${previous.patch} but no longer applies cleanly to the current branch. Read it and reuse what still fits instead of starting over.`);
+  if (previous?.displaced?.length) lines.push(`An earlier save of this task's work, from before the retry above, is also kept: ${previous.displaced.slice(-3).join(', ')}. Reuse anything in it that is better.`);
   lines.push(`\nBudget: about ${budget.toolCalls} tool calls and ${Math.round(budget.outputTokens / 1000)}k output tokens. Start now.`);
   return lines.join('\n');
 }

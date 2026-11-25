@@ -1483,3 +1483,110 @@ test('resume with a leftover worktree git cannot read: its files are copied and 
     h.cleanup();
   }
 });
+
+test('a requeued attempt that is redone and rejected keeps both saves, and the next attempt hears about the earlier one', async () => {
+  let outage = false;
+  let call = 0;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 3 },
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      call++;
+      if (call === 1) {
+        write(cwd, 'notes.md', 'v1: the careful first pass');
+        outage = true;
+        return 'server-error';
+      }
+      write(cwd, 'notes.md', call === 2 ? 'v2: a weaker redo' : 'v3');
+      return done();
+    },
+    verifier: (_t, { call }) => (call === 1 ? { pass: false, issues: ['too thin'] } : { pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h), ['t1:requeued', 't1:retry', 't1:done']);
+    const third = h.workerPrompts.get('t1')![2];
+    assert.match(third, /An earlier save of this task's work, from before the retry above, is also kept: \S*t1-a1\.1\.patch/);
+    assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.patch'), 'utf8'), /careful first pass/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a last attempt that errors keeps the carried-forward work as partial with the reviewer’s issues as followups', async () => {
+  let call = 0;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      if (++call === 1) {
+        write(cwd, 'notes.md', 'two sources');
+        return done();
+      }
+      return 'context-overflow'; // errors before changing anything: only the carried work is there
+    },
+    verifier: () => ({ pass: false, issues: ['only two sources'] }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const t = h.board.get('t1')!;
+    assert.equal(t.result!.status, 'partial');
+    assert.ok(t.result!.followups.includes('Unresolved reviewer issue: only two sources'), JSON.stringify(t.result!.followups));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('an outage that outlasts the work time is named in the stop reason, and wrap-up does not verify against a dead server', async () => {
+  let up = true;
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 3000,
+    cfg: { server: { pollMs: 20 }, wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 400, finalVerifyMaxMs: 400 }, budgets: { finalizeGraceMs: 150 } },
+    serverUp: async () => up,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] }), task('more', { touches: ['more.txt'], deps: ['t1'] })]);
+      }
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'make out') {
+        write(cwd, 'out.txt', 'ready');
+        return done();
+      }
+      up = false; // the server dies for good
+      return 'server-error';
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.match(h.store.meta.stopReason!, /^deadline reached while the model server was unreachable \(for /);
+    assert.equal(h.finalPrompts.length, 0);
+    assert.ok(h.events().some((e) => e.type === 'final_verify_skipped' && /unreachable/.test(String(e.reason))));
+  } finally {
+    h.cleanup();
+  }
+});
