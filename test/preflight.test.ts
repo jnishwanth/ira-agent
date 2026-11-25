@@ -264,3 +264,12 @@ test('preflight: the session is reported through onSession as soon as it exists,
   assert.equal(res.status, 'approved');
   assert.deepEqual(files, ['/runs/r/.ira/sessions/preflight/s.jsonl']);
 });
+
+test('parsePlanJson returns an error instead of crashing on hand-edited touches or after of the wrong type', () => {
+  const withTask = (extra: object) => JSON.stringify({ ...PLAN, tasks: [{ ...PLAN.tasks[0], ...extra }] });
+  assert.match(parsePlanJson(withTask({ touches: 'notes/a.md' })).error!, /tasks\[0\]\.touches must be an array of strings/);
+  assert.match(parsePlanJson(withTask({ touches: [42] })).error!, /tasks\[0\]\.touches must be an array of strings/);
+  assert.match(parsePlanJson(withTask({ after: 0 })).error!, /tasks\[0\]\.after must be an array/);
+  assert.match(parsePlanJson(withTask({ after: ['0'] })).error!, /tasks\[0\]\.after must be an array/);
+  assert.equal(parsePlanJson(withTask({ touches: ['notes/a.md'] })).error, undefined);
+});

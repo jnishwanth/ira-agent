@@ -109,6 +109,7 @@ export const TOUCHES_DESCRIPTION = 'Path prefixes this task may modify. Required
  * hand-edited plans) make the planner say it explicitly. Red-team fix tasks are added by IRA itself and may omit them.
  */
 export function touchesError(kind: string | undefined, touches: string[] | undefined): string | undefined {
+  if (touches !== undefined && !(Array.isArray(touches) && touches.every((p) => typeof p === 'string'))) return '"touches" must be a list of file or directory paths (strings), e.g. ["notes/topic.md"].';
   if ((kind ?? 'work') === 'review' || (touches ?? []).some((p) => String(p).trim())) return undefined;
   return 'a work task must name the files or directories it writes in "touches" (e.g. ["notes/topic.md"]). Use ["."] only if it may change anything: it then runs alone, with no other file-changing task beside it.';
 }

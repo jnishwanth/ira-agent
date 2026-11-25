@@ -110,6 +110,9 @@ export function parsePlanJson(raw: string): { plan?: ProposedPlan; error?: strin
   if (!Array.isArray(j.tasks) || j.tasks.length === 0) return { error: '"tasks" must be a non-empty array' };
   for (const [i, t] of j.tasks.entries()) {
     if (!t || typeof t.title !== 'string' || typeof t.instructions !== 'string' || typeof t.doneWhen !== 'string') return { error: `tasks[${i}] needs string title, instructions and doneWhen` };
+    // A hand-edited plan is not schema-checked like a tool call: a string for touches, or a non-list after, crashed here.
+    if (t.touches !== undefined && !strs(t.touches)) return { error: `tasks[${i}].touches must be an array of strings (file or directory paths)` };
+    if (t.after !== undefined && !(Array.isArray(t.after) && t.after.every((n: unknown) => Number.isInteger(n) && (n as number) >= 0))) return { error: `tasks[${i}].after must be an array of earlier task positions (0-based integers)` };
   }
   // The same check propose_plan runs: otherwise a task the board refuses (and everything "after" it) is dropped
   // only after the user approved the plan.

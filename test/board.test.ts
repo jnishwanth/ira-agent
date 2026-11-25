@@ -341,3 +341,10 @@ test('mainDeliverable: the first declared deliverable that names a file', async 
   assert.equal(mainDeliverable(['only prose']), undefined);
   assert.equal(mainDeliverable(undefined), undefined);
 });
+
+test('touchesError names the problem for touches that are not a list of strings', async () => {
+  const { touchesError } = await import('../src/agent/tools.js');
+  assert.match(touchesError('work', 'notes/a.md' as any)!, /must be a list of file or directory paths/);
+  assert.match(touchesError('work', [42] as any)!, /must be a list of file or directory paths/);
+  assert.equal(touchesError('work', ['notes/a.md']), undefined);
+});
