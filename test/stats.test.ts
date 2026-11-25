@@ -673,3 +673,25 @@ test('healthLines: time, deliverable timing, citations and trouble for RUN_REPOR
   const bad = healthLines({ ...base, total: { ...base.total, lostSaves: 2, lostTokens: 57_000, contextOverflows: 1 }, failures: { ...base.failures, 'no-changes': 2 } });
   assert.match(bad.join('\n'), /Trouble: 2 saves aborted \(57k tokens\); 1 context overflow; failed attempts: 2 no-changes/);
 });
+
+test('collectRunStats: per-turn thinking against the role budget shows whether the engine enforced the cap', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    fs.writeFileSync(p.events, [{ ts: iso(0), type: 'daemon_start', thinking: { worker: { level: 'medium', budget: 1000 }, planner: { level: 'high', budget: 1000 } } }, { ts: iso(0), type: 'session', role: 'worker', id: 't1', file: '/x/.ira/sessions/t1-a1/w.jsonl' }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const dir = path.join(p.sessions, 't1-a1');
+    fs.mkdirSync(dir, { recursive: true });
+    // Turns of 200, 980 (at the cap), 1050 (still at it: a few tokens to close the block) and 3000 (not enforced).
+    fs.writeFileSync(path.join(dir, 'w.jsonl'), [header(), assistant(0, 100, { reasoning: 200 }), assistant(100, 200, { reasoning: 980 }), assistant(200, 300, { reasoning: 1050 }), assistant(300, 400, { reasoning: 3000 }), assistant(400, 500)].join('\n') + '\n');
+    const r = collectRunStats(meta.runDir);
+    assert.equal(r.roles.worker!.maxTurnThinking, 3000);
+    assert.deepEqual(r.roles.worker!.thinkingCap, { turns: 4, atCap: 2, overCap: 1 }, 'the turn without reasoning is not counted');
+    assert.equal(r.roles.planner, undefined, 'no planner session: no row');
+    const out = renderStats([r]);
+    assert.match(out, /thinking per turn, max\s+3\.0k/);
+    assert.match(out, /turns at \/ over the cap\s+50% \/ 25%/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

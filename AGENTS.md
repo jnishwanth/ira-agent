@@ -9,7 +9,7 @@ IRA is a general-purpose, long-running, unattended agent. A planner keeps a task
 - `npm run typecheck`: `tsc --noEmit` over `src/`, `bin/`, `test/`.
 - `npm run build`: compiles `src/` and `bin/` to `dist/`.
 - `npm start -- "<objective>" [--repo P] [--max-time 2h] [--check "npm test"] [--foreground]`: a real run. Needs a Splash server (`/ready`) and pi configured in `~/.pi/agent`.
-- `npm start -- stats [run...] [--json]`: per-run numbers (model busy time, net tok/s per number of requests in flight, thinking share, tool errors by kind, web pages by outcome, the setup each daemon ran with), one column per run. `--tasks` gives one row per task attempt (start, duration, outcome and failure kind, verdict, tokens, largest write, lost saves). Reads logs only; no model needed. Use it to judge any change against a live run.
+- `npm start -- stats [run...] [--json]`: per-run numbers (model busy time, net tok/s per number of requests in flight, thinking share and per-turn thinking against each role's budget (does the engine enforce the cap), tool errors by kind, web pages by outcome, the setup each daemon ran with), one column per run. `--tasks` gives one row per task attempt (start, duration, outcome and failure kind, verdict, tokens, largest write, lost saves). Reads logs only; no model needed. Use it to judge any change against a live run.
 - `test/live/*.ts` (`npm run spike:session`, `spike:sandbox`, ...) are manual spikes and benchmarks against the real model. They are not part of `npm test`. Never make unit tests depend on them.
 
 ## Layout

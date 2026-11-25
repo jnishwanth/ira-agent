@@ -95,14 +95,23 @@ export interface SessionStats {
   openedUrls: string[];
   /** Tasks this session's add_tasks calls created (from their "Added: …" replies). */
   tasksAdded: number;
+  /** Reasoning tokens of each assistant turn that reported them (the thinking budget applies per request). */
+  turnThinking: number[];
 }
 
 export interface RoleStats extends Omit<
   SessionStats,
-  'spans' | 'thinkingLevel' | 'openedUrls'
+  'spans' | 'thinkingLevel' | 'openedUrls' | 'turnThinking'
 > {
   sessions: number;
   thinkingLevels: string[];
+  /** Most reasoning tokens in one turn. */
+  maxTurnThinking: number;
+  /**
+   * Turns whose thinking reached the role's budget (≥ 95%) and turns well past it (> 110%: the engine did not enforce it),
+   * out of the turns that reported reasoning. Set when the run recorded the budget.
+   */
+  thinkingCap?: { turns: number; atCap: number; overCap: number };
 }
 
 export interface RunStats {
@@ -230,6 +239,7 @@ const emptySession = (): SessionStats => ({
   contextOverflows: 0,
   openedUrls: [],
   tasksAdded: 0,
+  turnThinking: [],
 });
 const emptyRole = (): RoleStats => ({
   sessions: 0,
@@ -250,6 +260,7 @@ const emptyRole = (): RoleStats => ({
   contextOverflows: 0,
   tasksAdded: 0,
   thinkingLevels: [],
+  maxTurnThinking: 0,
 });
 
 /** JSON with object keys sorted, so `{a,b}` and `{b,a}` arguments count as the same call. */
@@ -389,7 +400,10 @@ export function readSession(lines: string[]): SessionStats {
       s.input += u.input ?? 0;
       s.output += u.output ?? 0;
       s.cacheRead += u.cacheRead ?? 0;
-      if (typeof u.reasoning === 'number') s.reasoning = (s.reasoning ?? 0) + u.reasoning;
+      if (typeof u.reasoning === 'number') {
+        s.reasoning = (s.reasoning ?? 0) + u.reasoning;
+        s.turnThinking.push(u.reasoning);
+      }
       // message.timestamp is when the request started; the entry's timestamp is when the message was written (its end).
       const start = Number(m.timestamp);
       const end = Date.parse(e.timestamp);
@@ -565,6 +579,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.bigResults += s.bigResults;
   r.contextOverflows += s.contextOverflows;
   r.tasksAdded += s.tasksAdded;
+  for (const t of s.turnThinking) r.maxTurnThinking = Math.max(r.maxTurnThinking, t);
   r.turns += s.turns;
   r.input += s.input;
   r.output += s.output;
@@ -654,12 +669,14 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const roles: Partial<Record<StatsRole, RoleStats>> = {};
   const spans: Array<Span & { role: StatsRole }> = [];
   const opened = new Set<string>();
+  const turnThinking: Partial<Record<StatsRole, number[]>> = {};
   for (const folder of entries(p.sessions, true)) {
     const role = roleOf.get(folder) ?? roleFromFolder(folder);
     for (const file of entries(path.join(p.sessions, folder), false)) {
       const s = readSession(lines(path.join(p.sessions, folder, file)));
       spans.push(...s.spans.map((t) => ({ ...t, role })));
       for (const u of s.openedUrls) opened.add(u);
+      (turnThinking[role] ??= []).push(...s.turnThinking);
       addTo((roles[role] ??= emptyRole()), s);
       addTo(total, s);
     }
@@ -743,6 +760,13 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
       server: e.server,
     }));
   const setupChanged = setups.some((x) => !sameSetup(x, setups[0]));
+  // Does the engine enforce the thinking budget? Splash caps through thinking_token_budget, Kapitsa through
+  // thinking_control.hard_cap; a turn far past the budget means this setup's cap did not hold.
+  for (const [role, list] of Object.entries(turnThinking) as Array<[StatsRole, number[]]>) {
+    const budget = setups[0]?.thinking?.[role as Role]?.budget;
+    if (!budget || !list.length || !roles[role]) continue;
+    roles[role]!.thinkingCap = { turns: list.length, atCap: list.filter((t) => t >= 0.95 * budget && t <= 1.1 * budget).length, overCap: list.filter((t) => t > 1.1 * budget).length };
+  }
 
   return {
     id: meta.id,
@@ -874,6 +898,13 @@ export function renderStats(runs: RunStats[]): string {
     // '—' like every other row when the run never had this role; 'n/a' when it had the role but no recorded setup.
     if (role !== 'unknown' && runs.some((r) => r.setup?.thinking?.[role]))
       row('thinking budget', (r) => (r.roles[role] ? String(r.setup?.thinking?.[role as Role]?.budget ?? 'n/a') : '—'));
+    if (runs.some((r) => r.roles[role]?.thinkingCap)) {
+      row('thinking per turn, max', (r) => (r.roles[role]?.maxTurnThinking ? tok(r.roles[role]!.maxTurnThinking) : '—'));
+      row('turns at / over the cap', (r) => {
+        const c = r.roles[role]?.thinkingCap;
+        return c ? `${pct(c.atCap, c.turns)} / ${pct(c.overCap, c.turns)}` : '—';
+      });
+    }
     row(
       'tool calls',
       of((s) => String(s.toolCalls)),
