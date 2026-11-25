@@ -22,7 +22,7 @@ export type PlannerScript = (call: number, ctx: PlannerCtx) => Promise<{ declare
 export type WorkerScript = (task: Task, cwd: string, ctx: { attempt: number; prompt: string; agent: FakeAgent }) => Promise<WorkerOutcome> | WorkerOutcome;
 
 export type VerifierOutcome = Partial<Verdict> | 'server-error' | 'no-verdict';
-export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string }) => Promise<VerifierOutcome> | VerifierOutcome;
+export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<VerifierOutcome> | VerifierOutcome;
 
 /** `text` is the message the fake received (the first prompt, or with `finalVerifierHearsAll` also the steer/finalize/nudge texts). */
 export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
@@ -150,7 +150,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       let verdict: Verdict | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return;
-        const out = await o.verifier!(task, { call, prompt, cwd });
+        const out = await o.verifier!(task, { call, prompt, cwd, agent: ag });
         ag.tool();
         if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         else {

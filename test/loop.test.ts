@@ -1194,3 +1194,39 @@ test('endgame: a review task touching the missing deliverable is not its writer,
     h.cleanup();
   }
 });
+
+test('endgame: a steered non-writer’s verifier is stopped too, so the writer gets the slot', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 4000,
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, verifierGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame from ~2.5 s
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('research', { touches: ['notes.md'] }), task('synth', { touches: ['REPORT.md'], deps: ['t1'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.title === 'research') {
+        for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5); // researches until the endgame steers it
+        write(cwd, 'notes.md', 'findings');
+        return done();
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+    verifier: async (_t, { agent }) => {
+      await agent.idle(5000); // a long review: past the deadline unless it is stopped
+      return { pass: true };
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.ok(h.events().some((e) => e.type === 'endgame_steer' && e.id === 't1'));
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')), 'the writer ran before the deadline');
+  } finally {
+    h.cleanup();
+  }
+});

@@ -666,13 +666,17 @@ export class Orchestrator {
       run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
+    }
+    // The task's soft stop stays registered through settle: an endgame steer must also reach its verifier, which otherwise
+    // ran a full review (up to its 8-min budget) of a non-writer while the writer waited for the slot.
+    try {
+      const result = handle?.result();
+      handle?.dispose();
+      store.addTokens(run.usage.input, run.usage.output);
+      await this.settle(task, cwd, run, result, soft.signal);
     } finally {
       this.taskSoft.delete(task.id);
     }
-    const result = handle?.result();
-    handle?.dispose();
-    store.addTokens(run.usage.input, run.usage.output);
-    await this.settle(task, cwd, run, result);
   }
 
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
@@ -689,7 +693,7 @@ export class Orchestrator {
   }
 
   /** Turn a finished agent run into: committed+merged work, a retry, or a permanent failure. */
-  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined): Promise<void> {
+  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined, soft?: AbortSignal): Promise<void> {
     const { board, ws, store, journal } = this.d;
     const end = (outcome: string, extra: Record<string, unknown> = {}) => this.event('task_end', { id: task.id, outcome, reason: run.reason, tokens: run.usage.output, toolCalls: run.usage.toolCalls, ...extra });
 
@@ -736,7 +740,7 @@ export class Orchestrator {
     // Independent review of "done" work. Fail-open on verifier trouble; on the LAST attempt a rejection
     // keeps the (check-passing) work as partial with the issues recorded, so nothing is lost.
     if (this.d.cfg.verifier.enabled && task.kind === 'work' && res.status === 'done' && !noResult) {
-      const v = await this.verify(task, cwd, res, gate.warnings);
+      const v = await this.verify(task, cwd, res, gate.warnings, soft);
       if (v.outcome === 'server') {
         await ws.savePatch(task.id, task.attempts);
         await ws.removeTaskWorktree(task.id);
@@ -781,7 +785,7 @@ export class Orchestrator {
     end('done', { commit: merged?.slice(0, 8), status: res.status, changed: changed.length, finalized: run.finalized });
   }
 
-  private async verify(task: Task, cwd: string, res: TaskResult, warnings: string[]): Promise<{ outcome: 'pass' | 'fail' | 'skipped' | 'server'; issues: string[] }> {
+  private async verify(task: Task, cwd: string, res: TaskResult, warnings: string[], soft?: AbortSignal): Promise<{ outcome: 'pass' | 'fail' | 'skipped' | 'server'; issues: string[] }> {
     const { ws, store, cfg } = this.d;
     let handle: VerifierHandle | undefined;
     try {
@@ -797,7 +801,7 @@ export class Orchestrator {
         resultTool: 'verdict',
         guard: handle.guard,
         signal: this.hardStop.signal,
-        softStop: this.softStop.signal,
+        softStop: soft ? AbortSignal.any([this.softStop.signal, soft]) : this.softStop.signal,
         softGraceMs: cfg.wrapUp.verifierGraceMs,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
