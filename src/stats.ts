@@ -180,7 +180,11 @@ export function slotIdle(events: any[], workers: number, windows: Interval[], to
   let prev = -Infinity;
   for (const m of marks) {
     account(prev, m.t);
-    if (m.type === 'daemon_start') running = planning = 0;
+    if (m.type === 'daemon_start') {
+      // A resumed daemon starts in the work phase (the declaration is not persisted): it is working again, not checking.
+      running = planning = 0;
+      checking = false;
+    }
     else if (m.type === 'objective_declared') checking = true;
     else {
       const [d, p] = delta[m.type];

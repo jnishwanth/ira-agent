@@ -575,6 +575,8 @@ test('slotIdle: planner_error and task_crash end what they started, a daemon sta
   assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(60, 'daemon_start')], 1, [[T0, T0 + s(50)], [T0 + s(60), T0 + s(100)]], Infinity), { workMs: s(90), idleMs: s(40), idleWhilePlanningMs: 0 });
   // Declared at 40 s, checks reopen the run with a new task at 70 s: 40-70 s is not work time.
   assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(40, 'task_end'), ev(40, 'objective_declared'), ev(70, 'task_start'), ev(100, 'task_end')], 1, w, Infinity), { workMs: s(70), idleMs: 0, idleWhilePlanningMs: 0 });
+  // Declared at 40 s, the daemon dies, a new one starts at 60 s and plans until 80 s: its planning is work time again.
+  assert.deepEqual(slotIdle([ev(0, 'task_start'), ev(40, 'task_end'), ev(40, 'objective_declared'), ev(60, 'daemon_start'), ev(60, 'planner_start'), ev(80, 'planner_end'), ev(80, 'task_start'), ev(100, 'task_end')], 1, [[T0, T0 + s(50)], [T0 + s(60), T0 + s(100)]], Infinity), { workMs: s(80), idleMs: s(20), idleWhilePlanningMs: s(20) });
 });
 
 test('readSession: write sizes read edit arguments the way pi does (edits as a JSON string, a single object, a legacy pair)', () => {
