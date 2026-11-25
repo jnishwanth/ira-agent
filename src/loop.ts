@@ -592,7 +592,7 @@ export class Orchestrator {
       let traces: ProcessTraces | undefined;
       store.update((m) => void (m.traces = undefined)); // a failed scan must not leave an earlier check's traces in the report
       try {
-        traces = processTraces(ws.wsDir, mainDeliverable(store.meta.deliverables), board.all().map((t) => t.id), await ws.filesAddedSinceBase());
+        traces = processTraces(ws.wsDir, mainDeliverable(store.meta.deliverables), board.all().map((t) => t.id), await ws.filesAddedSinceBase(), await ws.trackedFiles());
         const t = traces;
         store.update((m) => void (m.traces = t && traceCount(t) ? { path: t.path, processCount: t.process.length, process: t.process.slice(0, 10), files: t.files.slice(0, 10), ...(t.noAnswerFirst ? { noAnswerFirst: t.noAnswerFirst } : {}) } : undefined));
       } catch (err: any) {

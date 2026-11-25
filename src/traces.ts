@@ -22,23 +22,24 @@ export interface ProcessTraces {
 // Narrow on purpose: "this task", "the planner" or "t3 instances" are ordinary prose in research on ML tasks, urban
 // planning or AWS. IRA's leftovers look like "(added this task)", "added in this pass", "(t6 quantification)", "[t8]".
 const PHRASES = /\((added|updated|revised|new)( in| by| during)? (this|t\d+)( task| pass)?\)|\b(added|updated|revised) (in|by|during) (this|a later|an earlier|the previous) (task|pass)\b|\btask t\d+\b/i;
-const TASK_ID = /[([]t\d+\b|\bt\d+[)\]]/g;
+const TASK_ID = /[([]t\d+(?![\w-]|\.\w)/g; // "(t6 ...", "[t8]"; not "(t2.micro" or "(t3-large"
 const SUMMARY = /\b(executive summary|summary|overview|tl;?dr|bottom line|short answer|answer|key (findings|takeaways)|recommendations?|recommended|conclusions?|verdict)\b/i;
 const clip = (s: string) => (s.length > 160 ? `${s.slice(0, 157)}...` : s);
 
 /** The traces in `text`. `taskIds`: the board's ids (t1, t2, ...); `workFiles`: the workspace's other files, relative. */
-export function findTraces(file: string, text: string, taskIds: string[], workFiles: string[]): ProcessTraces {
+export function findTraces(file: string, text: string, taskIds: string[], workFiles: string[], allFiles: string[] = workFiles): ProcessTraces {
   const ids = new Set(taskIds);
   const process: string[] = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line) continue;
-    const id = (line.match(TASK_ID) ?? []).some((t) => ids.has(t.replace(/[()[\]]/g, ''))); // "(t6 ...", "[t8]", "... t11)"
+    const id = (line.match(TASK_ID) ?? []).some((t) => ids.has(t.slice(1)));
     if (id || PHRASES.test(line)) process.push(clip(line));
   }
-  // A file is pointed to by its relative path, or by its name when that name is unique in the workspace.
+  // A file is pointed to by its relative path, or by its name when that name is unique in the workspace (all files:
+  // in --repo mode "README.md" may mean the user's own).
   const byName = new Map<string, number>();
-  for (const f of workFiles) byName.set(path.basename(f), (byName.get(path.basename(f)) ?? 0) + 1);
+  for (const f of new Set([...allFiles, ...workFiles])) byName.set(path.basename(f), (byName.get(path.basename(f)) ?? 0) + 1);
   const named = (s: string) => new RegExp(`(^|[^\\w./-])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w/-])`).test(text);
   // A bare name counts only with an extension: "scripts/run" is not pointed to by "the run finished".
   const files = workFiles.filter((f) => f !== file && (named(f) || (f.includes('/') && /\.\w+$/.test(f) && byName.get(path.basename(f)) === 1 && named(path.basename(f)))));
@@ -47,7 +48,8 @@ export function findTraces(file: string, text: string, taskIds: string[], workFi
   // its executive summary at 88%; the one judged fine had it at 1%). Per-technique "### Recommendation" subsections do
   // not count.
   // Not inside fenced code: a "# install" comment in a bash block is not a heading. Blanked, not cut, so offsets hold.
-  const prose = text.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, (b) => b.replace(/[^\n]/g, ' '));
+  // Indented too (code in a list item), and a longer fence closes only on one at least as long.
+  const prose = text.replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[`~]*[ \t]*$/gm, (b) => b.replace(/[^\n]/g, ' '));
   const heads = [...prose.matchAll(/^(#{1,6})\s+(.+)$/gm)].map((h) => ({ level: h[1].length, title: h[2].trim(), at: h.index! }));
   const levels = [1, 2, 3, 4, 5, 6].filter((l) => heads.filter((h) => h.level === l).length >= 2);
   const top = heads.filter((h) => h.level === levels[0]);
@@ -67,9 +69,9 @@ export const traceCount = (t: ProcessTraces) => t.process.length + t.files.lengt
  * the files the run added (Workspace.filesAddedSinceBase), so a README that names the user's own src/cli.ts in --repo
  * mode is not pointing to a working file.
  */
-export function processTraces(wsDir: string, main: string | undefined, taskIds: string[], workFiles: string[]): ProcessTraces | undefined {
+export function processTraces(wsDir: string, main: string | undefined, taskIds: string[], workFiles: string[], allFiles?: string[]): ProcessTraces | undefined {
   if (!main) return undefined;
   const file = path.join(wsDir, main);
   if (!fs.existsSync(file) || !/\.(md|markdown|txt|rst|adoc|html?)$/i.test(main)) return undefined;
-  return findTraces(main, fs.readFileSync(file, 'utf8'), taskIds, workFiles);
+  return findTraces(main, fs.readFileSync(file, 'utf8'), taskIds, workFiles, allFiles);
 }

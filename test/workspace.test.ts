@@ -259,10 +259,12 @@ test('filesAddedSinceBase: only the files the run added, not the user’s own (r
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-added'), slug: 'added', objective: 'x', repoPath: repo });
   const dir = await ws.createTaskWorktree('t1');
   write(dir, 'notes/n.md', 'n\n');
+  write(dir, 'notes/résumé.md', 'r\n'); // git quotes non-ASCII paths unless -z
   write(dir, 'a.txt', 'changed\n'); // the user's file, edited: not added
   await ws.commitTask('t1', 'ira(t1): notes');
   assert.equal((await ws.integrate('t1')).ok, true);
-  assert.deepEqual(await ws.filesAddedSinceBase(), ['notes/n.md']);
+  assert.deepEqual((await ws.filesAddedSinceBase()).sort(), ['notes/n.md', 'notes/résumé.md']);
+  assert.ok((await ws.trackedFiles()).includes('a.txt'));
   const fresh = (await Workspace.init({ runDir: path.join(tmp, 'run-added-fresh'), slug: 'f', objective: 'x' })).ws;
   assert.deepEqual(await fresh.filesAddedSinceBase(), []);
 });

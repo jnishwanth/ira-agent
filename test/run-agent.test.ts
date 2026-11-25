@@ -666,6 +666,7 @@ test('bashWrites: heredoc writes on any command line (chained, quoted targets, l
   assert.deepEqual(kinds("cat > notes/shell.md <<'EOF'\nWrite a file with: cat > f.md <<X\nEOF"), ['file']);
   assert.equal(heredocBody("cat > notes/a.md << 'EOF'\n# notes\nline 2\nEOF"), '# notes\nline 2');
   assert.deepEqual(kinds("python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"), ['script']);
+  assert.deepEqual(bashWrites("bash <<'OUTER'\ncat > REPORT.md <<'EOF'\n# report\nEOF\nOUTER"), [{ kind: 'file', body: '# report' }], 'a write inside a script fed to bash');
   assert.deepEqual(kinds("python3 << 'EOF'\nopen(os.path.join(d, 'r.md'), 'w').write(s)\nEOF"), ['script']);
   assert.deepEqual(kinds("cd x && python - <<EOF\nPath(p).write_text(s)\nEOF"), ['script']);
   for (const cmd of [

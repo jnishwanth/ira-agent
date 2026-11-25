@@ -2,11 +2,17 @@
  * Reading bash commands the way IRA needs to (the guard, the save hold, ira stats): which text is commands and which
  * is heredoc bodies, and which files the commands write. One pass over the whole command, so quotes, escapes and
  * comments work across lines. Best-effort text analysis, not a shell: callers must fail safe when it misses a form.
+ *
+ * Known limits (four review rounds, Nov 25; Seatbelt is the hard boundary for anything missed): `eval` and strings run
+ * by `bash -c`/`sh -c` are not read as commands; a cd anywhere in the command makes relative targets unknown (failing
+ * open); `case` arms and `$(...)` nesting are lexed only as far as their parens and quotes go.
  */
 
 /** A word (quotes removed), an operator (`|`, `&&`, `;`, `>`, `2>>`, `>&2`, a newline as `\n`), or a heredoc. */
 export interface ShellToken {
   word?: string;
+  /** Command substitutions in backticks inside the word: commands, read like `$(...)`. */
+  subs?: string[];
   op?: string;
   /** A heredoc (`op` is `<<` or `<<-`): its delimiter and the text it feeds the command. */
   heredoc?: { delim: string; body: string };
@@ -26,15 +32,16 @@ export function lexBash(command: unknown): ShellToken[] {
   const pending: ShellToken[] = []; // heredocs whose bodies start after the next unquoted newline
   let i = 0;
 
-  /** The end of the `((...))` starting at `at` (its matching parens), or the end of input. */
-  const closeParens = (at: number): number => {
+  /** Just past the paren that closes the one at `at`, or -1 when it never closes. */
+  const closeParen = (at: number): number => {
     let depth = 0;
     for (let j = at; j < s.length; j++) {
       if (s[j] === '(') depth++;
       else if (s[j] === ')' && --depth === 0) return j + 1;
     }
-    return s.length;
+    return -1;
   };
+  let subs: string[] = [];
 
   const readWord = (): string => {
     let w = '';
@@ -48,8 +55,9 @@ export function lexBash(command: unknown): ShellToken[] {
         }
         i++;
       } else if (c === '`') {
-        const e = s.indexOf('`', i + 1); // command substitution, read as text
+        const e = s.indexOf('`', i + 1); // a command substitution: its text is commands, kept for the caller to read
         const stop = e < 0 ? s.length : e;
+        subs.push(s.slice(i + 1, stop));
         w += s.slice(i + 1, stop);
         i = stop + 1;
       } else if (c === "'") {
@@ -110,8 +118,10 @@ export function lexBash(command: unknown): ShellToken[] {
       i = nl < 0 ? s.length : nl;
       continue;
     }
-    if (s.startsWith('((', i)) {
-      const end = closeParens(i); // arithmetic, `(( x << y ))` or after the `$` of `$((x<<y))`: no redirect, no heredoc
+    // Arithmetic, `(( x << y ))` or after the `$` of `$((x<<y))`: no redirect, no heredoc. Only when it closes with `))`:
+    // `((cd a && make) > log)` is two subshells, and an unclosed `((` hides nothing.
+    const end = s.startsWith('((', i) ? closeParen(i) : -1;
+    if (end > 0 && closeParen(i + 1) === end - 1) {
       out.push({ word: s.slice(i, end) });
       i = end;
       continue;
@@ -136,7 +146,9 @@ export function lexBash(command: unknown): ShellToken[] {
       i += op[1].length;
       continue;
     }
-    out.push({ word: readWord() });
+    subs = [];
+    const word = readWord();
+    out.push(subs.length ? { word, subs } : { word });
   }
   return out;
 }
@@ -184,8 +196,9 @@ function targetsOf(toks: ShellToken[], intoShells = true): string[] {
     if (base(toks[k].word!) !== 'tee') continue;
     for (let j = k + 1; j < toks.length && toks[j].word !== undefined; j++) if (!toks[j].word!.startsWith('-')) out.push(toks[j].word!);
   }
-  // A heredoc fed to a shell is commands too.
+  // A heredoc fed to a shell is commands too, and so is a command substitution in backticks.
   if (intoShells) for (const body of shellBodies(toks, starts)) out.push(...writeTargets(body));
+  for (const t of toks) for (const sub of t.subs ?? []) out.push(...writeTargets(sub));
   return out;
 }
 
@@ -206,12 +219,12 @@ export function writeTargets(command: unknown): string[] {
   return targetsOf(lexBash(command));
 }
 
-/** Whether the command changes directory (a `cd`/`pushd` command, here or in a heredoc fed to a shell): relative targets
- * then name a directory the text cannot tell. A "cd" in text (an argument, a heredoc fed to cat) does not count. */
+/** Whether the command may change directory (a `cd`/`pushd` word anywhere in its own text, failing open, or in a heredoc
+ * fed to a shell): relative targets then name a directory the text cannot tell. A heredoc fed to cat is text: a "cd src"
+ * line in notes does not count. */
 export function changesDirectory(command: unknown): boolean {
   const toks = lexBash(command);
-  const starts = commandStarts(toks);
-  return starts.some((k) => /^(cd|pushd)$/.test(base(toks[k].word!))) || shellBodies(toks, starts).some(changesDirectory);
+  return toks.some((t) => t.word === 'cd' || t.word === 'pushd' || (t.subs ?? []).some(changesDirectory)) || shellBodies(toks).some(changesDirectory);
 }
 
 /**
@@ -239,6 +252,9 @@ export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; b
     if (toFile) out.push({ kind: 'file', body: t.heredoc.body });
     else if (asScript && writes) out.push({ kind: 'script', body: t.heredoc.body });
   });
+  // A script fed to a shell is not a write itself, but the heredoc writes inside it are (`bash <<'OUTER'` running
+  // `cat > REPORT.md <<'EOF'`).
+  for (const body of shellBodies(toks, starts)) out.push(...bashWrites(body));
   return out;
 }
 

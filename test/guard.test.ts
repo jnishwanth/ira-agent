@@ -42,6 +42,10 @@ test('writeTargets: redirects and tee on command lines, quotes removed; heredoc 
   assert.deepEqual(writeTargets("echo `echo '` > /etc/x"), ['/etc/x'], 'a backtick span is text');
   assert.deepEqual(writeTargets('echo $((x<<y))\necho hi > /etc/x'), ['/etc/x'], 'a shift by a name is no heredoc');
   assert.deepEqual(writeTargets('(( n = x << y ))\necho hi > /etc/x'), ['/etc/x']);
+  // Review of 0796292: a backtick substitution is commands; (( is arithmetic only when it closes with )).
+  assert.deepEqual(writeTargets('echo `echo hi > ../../ws/REPORT.md`'), ['../../ws/REPORT.md']);
+  assert.deepEqual(writeTargets('((cd sub; echo x) > ../../other/f.md)'), ['../../other/f.md'], 'nested subshells');
+  assert.deepEqual(writeTargets('(( x\necho hi > /etc/x'), ['/etc/x'], 'an unclosed (( hides nothing');
 });
 
 test('guard: bash writes are confined like the write tool (best effort); unresolvable targets are left to Seatbelt', () => {
@@ -66,13 +70,13 @@ test('guard: bash writes are confined like the write tool (best effort); unresol
     ]) assert.equal(verdict(root, cmd), undefined, cmd);
     for (const [cmd, target] of [
       ["cat > ../../outside.md <<'EOF'\nTo build:\ncd src && make\nEOF", path.join(base, 'outside.md')], // a cd in text fed to cat is no command
-      ['echo cd > ../t2/x.md', path.join(base, 'wt', 't2', 'x.md')],
     ] as const) {
       const r = verdict(root, cmd);
       assert.ok(r?.includes(path.basename(target)), `blocked: ${cmd}`);
     }
     for (const cmd of [
       "bash <<'EOF'\ncd sub\necho x > ../y.txt\nEOF", // a cd in a script fed to bash does count
+      'echo cd > ../out.txt', // any cd word fails open (Seatbelt decides): better than blocking a real cd the lexer misses
       "cat > notes/d.md <<'EOF'\nthen run: echo x > /etc/hosts\nEOF", // a redirect inside the body is text
     ])
       assert.equal(verdict(root, cmd), undefined, cmd);
