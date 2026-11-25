@@ -324,3 +324,13 @@ test('fail only applies to a running attempt: a crash after complete() cannot tu
   assert.throws(() => b.fail('t1', 'internal error'), /cannot fail t1: status is done/);
   assert.equal(b.get('t1')!.status, 'done');
 });
+
+test('worker prompt lists the three newest displaced saves and says how many older ones there are, and where', async () => {
+  const { buildWorkerPrompt } = await import('../src/agent/prompts.js');
+  const b = new Board();
+  b.add([nt('one', { touches: ['a.md'] })]);
+  const ctx = { meta: { objective: 'o', dod: [], deliverables: [] } } as any;
+  const displaced = [1, 2, 3, 4, 5].map((k) => `/run/.ira/attempts/t1-a1.${k}.patch`);
+  const p = buildWorkerPrompt(ctx, b.get('t1')!, { outputTokens: 1000, toolCalls: 5 }, { applied: true, patch: '/run/.ira/attempts/t1-a1.patch', displaced });
+  assert.match(p, /also kept \(they may already be in this checkout\): \/run\/\.ira\/attempts\/t1-a1\.3\.patch, \S+t1-a1\.4\.patch, \S+t1-a1\.5\.patch \(and 2 older ones in \/run\/\.ira\/attempts\)/);
+});

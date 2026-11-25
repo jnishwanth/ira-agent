@@ -632,14 +632,14 @@ test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapit
   }
 });
 
-test('runAgent returns the longest assistant text: a short closing line or a turn without text does not hide the findings', async () => {
+test('runAgent returns the closing text: messages after the last tool call, joined (not an early plan)', async () => {
   const { runAgent } = await import('../src/agent/run-agent.js');
   const agent = new FakeAgent(async (_t, a) => {
-    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'first' }] });
-    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'the findings, at length' }] });
-    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'Could not save.' }] });
+    a.turn(10, { stopReason: 'toolUse', content: [{ type: 'text', text: 'A long plan before acting.' }, { type: 'toolCall', id: 'c1', name: 'web_search', arguments: {} }] });
+    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'the findings, part 1' }] });
     a.turn(10, { stopReason: 'stop', content: [{ type: 'thinking', thinking: 'hm' }] });
+    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'part 2. Could not save.' }] });
   });
   const r = await runAgent(agent, { prompt: 'go', budgets: { outputTokens: 10_000, toolCalls: 100, wallClockMs: 10_000, steerAt: 0.75, finalizeGraceMs: 100 }, isDone: () => true, guard: { finalizing: false }, tickMs: 10 });
-  assert.equal(r.longestText, 'the findings, at length');
+  assert.equal(r.closingText, 'the findings, part 1\n\npart 2. Could not save.');
 });

@@ -131,7 +131,10 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
   if (previous?.applied) lines.push("Your previous attempt's changes are already in this checkout (uncommitted; see `git status` and `git diff`). Build on them and fix what is missing instead of starting over.");
   else if (previous?.files) lines.push(`Your previous attempt's files were saved to ${previous.patch} (a copy of its checkout; git could not read it). Compare them with this checkout and reuse what still fits instead of starting over.`);
   else if (previous) lines.push(`Your previous attempt's work is saved at ${previous.patch} but no longer applies cleanly to the current branch. Read it and reuse what still fits instead of starting over.`);
-  if (previous?.displaced?.length) lines.push(`Earlier saves of this task's work are also kept (they may already be in this checkout): ${previous.displaced.slice(-3).join(', ')}. If something useful in them is missing here, reuse it.`);
+  if (previous?.displaced?.length) {
+    const more = previous.displaced.length > 3 ? ` (and ${previous.displaced.length - 3} older ones in ${path.dirname(previous.displaced[0])})` : '';
+    lines.push(`Earlier saves of this task's work are also kept (they may already be in this checkout): ${previous.displaced.slice(-3).join(', ')}${more}. If something useful in them is missing here, reuse it.`);
+  }
   lines.push(`\nBudget: about ${budget.toolCalls} tool calls and ${Math.round(budget.outputTokens / 1000)}k output tokens. Start now.`);
   return lines.join('\n');
 }

@@ -1657,7 +1657,7 @@ test('an attempt that puts its findings in chat instead of a file: the text is k
     assert.equal(await h.orch.run(), 'completed');
     const saved = h.ws.chatPath('t1', 1);
     assert.equal(fs.readFileSync(saved, 'utf8').trim(), findings.trim());
-    assert.match(h.workerPrompts.get('t1')![1], new RegExp(`put its findings in its last message instead of a file \\(\\d+ chars, saved at ${saved.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\)`));
+    assert.match(h.workerPrompts.get('t1')![1], new RegExp(`put its findings in its closing messages instead of a file \\(\\d+ chars, saved at ${saved.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\)`));
     assert.ok(h.events().some((e) => e.type === 'chat_salvaged' && e.id === 't1'));
   } finally {
     h.cleanup();
@@ -1689,7 +1689,7 @@ test('findings left in chat are kept when the session then errors (before the la
   try {
     assert.equal(await h.orch.run(), 'completed');
     assert.ok(fs.existsSync(h.ws.chatPath('t1', 1)));
-    assert.match(h.workerPrompts.get('t1')![1], /put its findings in its last message instead of a file/);
+    assert.match(h.workerPrompts.get('t1')![1], /put its findings in its closing messages instead of a file/);
   } finally {
     h.cleanup();
   }

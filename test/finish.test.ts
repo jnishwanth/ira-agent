@@ -969,7 +969,37 @@ test('wrap-up check lost to the server: verdicts from an earlier branch state be
   try {
     assert.equal(await h.orch.run(), 'stopped');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
-    assert.match(h.store.meta.dod[0].evidence!, /^Earlier round: pass: .*Not re-checked: the model server went away\./);
+    assert.match(h.store.meta.dod[0].evidence!, /^Earlier round: pass: .*Not re-checked since work merged after it\./);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a wrap-up that cannot check the new head (no time left) does not keep the old verdicts as if they were about it', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (n === 2) return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title.startsWith('Fix') ? 'fix.txt' : 'out.txt', 'ready');
+      if (t.title.startsWith('Fix')) h.store.update({ deadline: new Date(Date.now() + 1000).toISOString() }); // and then time runs out
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: () => [finding('Crashes on empty input', 'high')],
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.finalPrompts.length, 1, 'no time to check the fixed branch');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.ok(h.events().some((e) => e.type === 'verdicts_stale'));
     assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
   } finally {
     h.cleanup();

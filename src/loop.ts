@@ -145,6 +145,8 @@ export class Orchestrator {
   private lastVerify?: { head: string; ok: boolean; problems: string[] };
   /** The red team lost the server: on the way back, reuse lastVerify if nothing merged instead of checking again. */
   private reuseVerdict = false;
+  /** The branch head the done-criteria verdicts in run.json were written for (the last report). */
+  private verdictHead?: string;
   private readonly hardStop = new AbortController();
   /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
   private readonly userStop = new AbortController();
@@ -422,6 +424,24 @@ export class Orchestrator {
     return { only: writes };
   }
 
+  /**
+   * Verdicts written for another branch state than the one the run ends on are not verdicts about it: they become unknown,
+   * with the old verdict kept as a note, so the report never claims "Objective met" for a branch nobody checked (wrap-up's
+   * check skipped, cut short, errored or out of time after work merged).
+   */
+  private async staleVerdicts(): Promise<void> {
+    const head = await this.d.ws.head().catch(() => undefined);
+    if (!this.verdictHead || !head || head === this.verdictHead) return;
+    this.event('verdicts_stale', { verifiedAt: this.verdictHead.slice(0, 8), head: head.slice(0, 8) });
+    this.d.store.update((m) => {
+      for (const d of m.dod) {
+        if (d.status === 'unknown') continue;
+        d.evidence = `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. Not re-checked since work merged after it.`;
+        d.status = 'unknown';
+      }
+    });
+  }
+
   /** Health lines for the report, from the run's own logs. Never blocks the report: on any error, none. */
   private health(): string[] | undefined {
     try {
@@ -572,26 +592,17 @@ export class Orchestrator {
       if (run.reason === 'server' && !report) {
         this.event('final_verify_lost_to_server', { wrapUp: o.endsAt !== undefined });
         // Only where a retry follows (after a declaration): wrap-up has no second window, so the report says so instead.
+        // Nothing was checked, so this head is not verified (wrap-up may check it; staleVerdicts marks what is left).
+        this.verifiedHead = undefined;
         if (o.endsAt === undefined && this.checksLostToServer < 3) {
           this.checksLostToServer++;
           serverLost = true;
           this.serverDown = true;
-          this.verifiedHead = undefined;
-        } else if (o.endsAt !== undefined) {
-          this.verifiedHead = undefined;
-          // Earlier verdicts were for an earlier branch state (or this check would not have run): unknown now, kept as notes.
-          store.update((m) => {
-            m.finalVerify = { notChecked: ['every done-criterion: the model server went away during this check'] };
-            for (const d of m.dod) {
-              if (d.status === 'unknown') continue;
-              d.evidence = `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. Not re-checked: the model server went away.`;
-              d.status = 'unknown';
-            }
-          });
-        }
+        } else store.update((m) => void (m.finalVerify = { notChecked: ['every done-criterion: the model server went away during this check'] }));
       }
       if (report) {
         verified = true;
+        this.verdictHead = this.verifiedHead;
         store.update((m) => {
           for (const it of report.items) {
             const d = m.dod.find((x) => x.id === it.id);
@@ -815,7 +826,7 @@ export class Orchestrator {
    * retry started the research over.
    */
   private salvageChat(task: Task, run: AgentRunResult): string[] {
-    const text = run.longestText?.trim() ?? '';
+    const text = run.closingText?.trim() ?? '';
     if (text.length < 1000) return [];
     const file = this.d.ws.chatPath(task.id, task.attempts);
     try {
@@ -824,7 +835,7 @@ export class Orchestrator {
       return [];
     }
     this.event('chat_salvaged', { id: task.id, chars: text.length, file: path.basename(file) });
-    return [`Your previous attempt put its findings in its last message instead of a file (${text.length} chars, saved at ${file}). Read that file and write what is useful into your files first, instead of researching it again.`];
+    return [`Your previous attempt put its findings in its closing messages instead of a file (${text.length} chars, saved at ${file}). Read that file and write what is useful into your files first, instead of researching it again.`];
   }
 
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
@@ -1027,6 +1038,7 @@ export class Orchestrator {
       } else this.event('final_verify_skipped', { reason: 'too little time left for a graceful stop', leftMs: left, windowMs });
     }
     store.update({ phase: 'wrap-up' });
+    await this.staleVerdicts();
     try {
       await ws.commitWorkspace('ira: wrap-up');
     } catch (e: any) {
