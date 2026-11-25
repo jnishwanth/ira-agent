@@ -713,3 +713,16 @@ test('renderStats: prompt cache hit per role (engines differ in which sessions k
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('incidents: server outages and their time, salvaged chat, saved worktrees, lost checks, stale verdicts', async () => {
+  const { incidents } = await import('../src/stats.js');
+  const ev = (s: number, type: string) => ({ ts: iso(s * 1000), type });
+  const i = incidents([ev(0, 'daemon_start'), ev(10, 'server_down'), ev(70, 'server_up'), ev(80, 'chat_salvaged'), ev(90, 'stale_worktree_saved'), ev(100, 'server_down'), ev(110, 'final_verify_lost_to_server'), ev(130, 'verdicts_stale')], T0 + 160_000);
+  assert.deepEqual(i, { serverDowns: 2, serverDownMs: 60_000 + 60_000, chatSalvaged: 1, staleWorktrees: 1, checksLost: 1, verdictsStale: true }, 'an outage still open at the end lasts until then');
+  const h = healthLines({ ...(collectRunStatsStub()), incidents: i } as any).join('\n');
+  assert.match(h, /model server unreachable 2 times \(2m00s in all\); 1 attempt left findings in chat instead of files \(saved for the retry\); 1 final check lost to the server; work merged after the last final check/);
+});
+
+function collectRunStatsStub() {
+  return { id: 'r', busyMs: 0, wallMs: 0, total: { output: 0, lostSaves: 0, lostTokens: 0, contextOverflows: 0 }, roles: {}, planner: { calls: 0 }, failures: { 'no-changes': 0, check: 0, verifier: 0, 'merge-conflict': 0, 'context-overflow': 0, 'agent-error': 0, other: 0 } };
+}

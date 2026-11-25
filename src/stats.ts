@@ -155,6 +155,8 @@ export interface RunStats {
    * workers × work time, and how much of it fell while the planner ran. Runs D and E: 22-29% idle, mostly while planning.
    */
   slots: { workers: number; workMs: number; idleMs: number; idleWhilePlanningMs: number };
+  /** Things the loop recovered from (or noted) that a reader of the run should know about, from its events. */
+  incidents: Incidents;
 }
 
 /**
@@ -803,6 +805,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     firstTaskMs,
     planner,
     failures,
+    incidents: incidents(events, ts(events.at(-1) ?? {})),
     dod,
     finalVerify,
     slots,
@@ -888,6 +891,10 @@ export function renderStats(runs: RunStats[]): string {
   row(`writes > ${tok(BIG_WRITE_CHARS)} chars`, (r) => String(r.total.bigWrites));
   row(`tool results > ${tok(BIG_RESULT_CHARS)} chars`, (r) => String(r.total.bigResults));
   row('context overflows', (r) => String(r.total.contextOverflows));
+  row('server outages (time)', (r) => (r.incidents.serverDowns ? `${r.incidents.serverDowns} (${formatDuration(r.incidents.serverDownMs)})` : '0'));
+  row('findings saved from chat', (r) => String(r.incidents.chatSalvaged));
+  row('leftover worktrees saved', (r) => String(r.incidents.staleWorktrees));
+  row('final checks lost to server', (r) => String(r.incidents.checksLost));
   row('output tokens', (r) => tok(r.total.output));
   row('thinking share', (r) => pct(r.total.reasoning, r.total.output));
   row('prompt cache hit', (r) => pct(r.total.cacheRead, r.total.cacheRead + r.total.input));
@@ -1090,7 +1097,42 @@ export function healthLines(s: RunStats): string[] {
   if (s.total.contextOverflows) lost.push(`${s.total.contextOverflows} context overflow${s.total.contextOverflows === 1 ? '' : 's'}`);
   const failed = FAIL_KINDS.filter((k) => s.failures[k] > 0).map((k) => `${s.failures[k]} ${k}`);
   if (failed.length) lost.push(`failed attempts: ${failed.join(', ')}`);
+  const i = s.incidents;
+  if (i.serverDowns) lost.push(`model server unreachable ${i.serverDowns} time${i.serverDowns === 1 ? '' : 's'} (${formatDuration(i.serverDownMs)} in all)`);
+  if (i.chatSalvaged) lost.push(`${i.chatSalvaged} attempt${i.chatSalvaged === 1 ? '' : 's'} left findings in chat instead of files (saved for the retry)`);
+  if (i.checksLost) lost.push(`${i.checksLost} final check${i.checksLost === 1 ? '' : 's'} lost to the server`);
+  if (i.verdictsStale) lost.push('work merged after the last final check: its verdicts are shown as unknown');
   out.push(lost.length ? `Trouble: ${lost.join('; ')}` : 'Trouble: none (no lost saves, context overflows or failed attempts)');
   out.push(`More: \`ira stats ${s.id}\` and \`ira stats ${s.id} --tasks\``);
+  return out;
+}
+
+export interface Incidents {
+  serverDowns: number;
+  serverDownMs: number;
+  chatSalvaged: number;
+  staleWorktrees: number;
+  checksLost: number;
+  verdictsStale: boolean;
+}
+
+/** Counts the recoveries the loop logs: server pauses (and how long), salvaged chat, saved leftover worktrees, lost checks. */
+export function incidents(events: any[], endMs: number): Incidents {
+  const ts = (e: any) => Date.parse(e?.ts);
+  const out: Incidents = { serverDowns: 0, serverDownMs: 0, chatSalvaged: 0, staleWorktrees: 0, checksLost: 0, verdictsStale: false };
+  let downAt: number | undefined;
+  for (const e of events) {
+    if (e.type === 'server_down') {
+      out.serverDowns++;
+      downAt = ts(e);
+    } else if ((e.type === 'server_up' || e.type === 'server_gave_up' || e.type === 'daemon_start') && downAt !== undefined) {
+      out.serverDownMs += Math.max(0, ts(e) - downAt);
+      downAt = undefined;
+    } else if (e.type === 'chat_salvaged') out.chatSalvaged++;
+    else if (e.type === 'stale_worktree_saved') out.staleWorktrees++;
+    else if (e.type === 'final_verify_lost_to_server') out.checksLost++;
+    else if (e.type === 'verdicts_stale') out.verdictsStale = true;
+  }
+  if (downAt !== undefined && Number.isFinite(endMs)) out.serverDownMs += Math.max(0, endMs - downAt);
   return out;
 }
