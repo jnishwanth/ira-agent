@@ -610,7 +610,7 @@ export class Orchestrator {
         signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
         wallClockMs = times.budgetMs;
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, traces);
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined);
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;

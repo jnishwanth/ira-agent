@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { findTraces, traceCount } from '../src/traces.js';
+import { WORKER_SYSTEM, workerSystem } from '../src/agent/prompts.js';
 
 const pad = (n: number) => `${'Body text for the reader. '.repeat(Math.ceil(n / 26)).slice(0, n)}\n`;
 
@@ -51,4 +52,10 @@ test('findTraces: a long document needs a summary or answer among its first top-
   assert.equal(findTraces('R.md', nested, [], []).noAnswerFirst, undefined, 'a longer fence closes only on its own length');
   const indented = ['# Title', '## Summary', pad(500), '- Install:', '  ```bash', '# run', '# test', '# deploy', '  ```', ...body.flatMap((x) => [`## ${x}`, pad(1500)])].join('\n');
   assert.equal(findTraces('R.md', indented, [], []).noAnswerFirst, undefined, 'an indented fence (in a list item) is code too');
+});
+
+test('workerSystem: the reader rule only with enforceTraces; otherwise the plain worker prompt', () => {
+  assert.equal(workerSystem(false), WORKER_SYSTEM);
+  assert.doesNotMatch(WORKER_SYSTEM, /read on its own/);
+  assert.match(workerSystem(true), /^[\s\S]*\n- The run's main deliverable \(the first one listed\) is read on its own/);
 });

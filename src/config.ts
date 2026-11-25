@@ -37,7 +37,16 @@ export interface IraConfig {
   /** Independent review of each `done` work task before it is committed. */
   verifier: { enabled: boolean; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   /** After the planner declares completion: check every done-criterion against the final branch. */
-  finalVerify: { enabled: boolean; maxFixRounds: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
+  finalVerify: {
+    enabled: boolean;
+    maxFixRounds: number;
+    budgets: { outputTokens: number; toolCalls: number; wallClockMs: number };
+    /**
+     * Treat traces of the run in the main deliverable (src/traces.ts) as defects: the final verifier is told to fail the
+     * criterion covering it, and workers get a rule to keep them out. Off: the scan is only reported in RUN_REPORT.md.
+     */
+    enforceTraces: boolean;
+  };
   /** One adversarial pass over the finished deliverable; material findings become fix tasks. */
   redTeam: { enabled: boolean; maxFixTasks: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   failurePolicy: { replanAfter: number; wrapUpAfter: number };
@@ -122,7 +131,9 @@ export const DEFAULT_CONFIG: IraConfig = {
     finalizeGraceMs: 3 * 60_000,
   },
   verifier: { enabled: true, budgets: { outputTokens: 6000, toolCalls: 12, wallClockMs: 8 * 60_000 } },
-  finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
+  // enforceTraces off (user decision, Nov 25): structure matters to a human reader, but it comes after finding the best
+  // model/engine setup and a baseline; enforcing it would mix fix rounds into that comparison. Observed meanwhile.
+  finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 }, enforceTraces: false },
   redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
   // Both A/B'd on 3 h runs (user decision, Nov 25): worker slots sat idle 21% of the time while the planner ran, and the
@@ -202,6 +213,7 @@ export function validateConfig(c: IraConfig): string[] {
   if (!num(c.wrapUp.endgameFraction, 0, 0.3)) errs.push('wrapUp.endgameFraction must be a number in [0, 0.3]');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
   if (typeof c.planAhead !== 'boolean') errs.push('planAhead must be true or false');
+  if (typeof c.finalVerify.enforceTraces !== 'boolean') errs.push('finalVerify.enforceTraces must be true or false');
   const top = c.plannerTopupThinking;
   if (top !== undefined && (!['minimal', 'low', 'medium', 'high'].includes(top?.level) || !(typeof top?.budget === 'number' && top.budget > 0)))
     errs.push('plannerTopupThinking must be { level: minimal|low|medium|high, budget: > 0 }');

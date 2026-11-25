@@ -4,7 +4,7 @@ import type { RunStore } from '../run.js';
 import { makeGuard } from './guard.js';
 import { PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT } from './run-agent.js';
 import type { PreflightFactory } from '../preflight.js';
-import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, WORKER_SYSTEM } from './prompts.js';
+import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, workerSystem } from './prompts.js';
 import { createRoleSession, type AgentEnv } from './session.js';
 import { makeDodTool, makeFinishTool, makeFindingsTool, makePlannerTools, makeVerdictTool, type DodSink, type FindingsSink, type FinishSink, type PlannerCtx, type VerdictSink } from './tools.js';
 
@@ -24,7 +24,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
       const session = await createRoleSession(env, {
         role: 'worker',
         cwd,
-        systemPrompt: WORKER_SYSTEM,
+        systemPrompt: workerSystem(env.cfg.finalVerify.enforceTraces),
         tools: WORKER_TOOLS,
         customTools: [makeFinishTool(sink)],
         extensions: [guard.extension],
