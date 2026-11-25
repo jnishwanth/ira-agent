@@ -782,3 +782,119 @@ test('a red team that loses the server runs again once it is back, without verif
     h.cleanup();
   }
 });
+
+test('a declaration after a failed round whose fixes all failed is verified again, not given the old verdict', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt) && !board.all().some((t) => t.title === 'fix d2')) return void board.add([task('fix d2', { touches: ['fixed.txt'] })]);
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'fix d2') return done('could not'); // changes nothing: fails, nothing merges
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }, { id: 'd2', status: 'fail', evidence: 'not yet' }] } : passAll(c)),
+  });
+  try {
+    await h.orch.run();
+    assert.ok(h.finalPrompts.length >= 2, 'checked again');
+    assert.ok(!h.events().some((e) => e.type === 'final_verify_reused'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a verification that failed open is not reused after the red team loses the server', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? ('no-report' as const) : passAll(c)), // round 1 checked nothing
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.finalPrompts.length, 2, 'verified for real once the server was back');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up final verification cut short by the server: the report says the criteria were not checked', async () => {
+  let up = true;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => up,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+      }
+      // never declares: the run stalls and wrap-up verifies
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: () => {
+      up = false;
+      return 'server-error';
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.ok(h.events().some((e) => e.type === 'final_verify_lost_to_server' && e.wrapUp === true));
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /every done-criterion: the model server went away during this check/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('the "too late to fix" note is on every outcome headline, not only "Objective met"', async () => {
+  const { renderReport } = await import('../src/journal.js');
+  const { createRun } = await import('../src/run.js');
+  const os = await import('node:os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-late-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    meta.status = 'completed';
+    meta.dod = [{ id: 'd1', text: 'a', status: 'pass' }, { id: 'd2', text: 'b', status: 'fail' }];
+    meta.redTeam = { ran: true, late: true, findings: ['[high] X'], taskIds: ['t5', 't6'] };
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /⚠️ \*\*Partially met\*\*: 1\/2 done-criteria verified, 1 failed, but the red team found 2 material problems too late to fix/);
+    meta.dod[1].status = 'unknown';
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /✅ \*\*Declared complete\*\*[^\n]*Note: the red team found 2 material problems too late to fix/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -1484,7 +1484,7 @@ test('resume with a leftover worktree git cannot read: its files are copied and 
   }
 });
 
-test('a requeued attempt that is redone and rejected keeps both saves; the one it was built on is kept quietly', async () => {
+test('a requeued attempt whose redo builds on its save: the old save is kept quietly, not offered again', async () => {
   let outage = false;
   let call = 0;
   const h = await makeHarness({
@@ -1510,7 +1510,9 @@ test('a requeued attempt that is redone and rejected keeps both saves; the one i
         outage = true;
         return 'server-error';
       }
-      write(cwd, 'notes.md', call === 2 ? 'v2: a weaker redo' : 'v3');
+      const f = path.join(cwd, 'notes.md');
+      const have = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
+      write(cwd, 'notes.md', `${have}\n${call === 2 ? 'v2: more' : 'v3'}`); // builds on what was carried
       return done();
     },
     verifier: (_t, { call }) => (call === 1 ? { pass: false, issues: ['too thin'] } : { pass: true }),
@@ -1518,7 +1520,7 @@ test('a requeued attempt that is redone and rejected keeps both saves; the one i
   try {
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(outcomes(h), ['t1:requeued', 't1:retry', 't1:done']);
-    // The redo applied v1 (carried forward) and then rewrote it: v1 is kept, as the base it was built on.
+    // The redo kept every line of v1 and added to it: v1 is kept as the base, and not offered.
     assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.base.patch'), 'utf8'), /careful first pass/);
     assert.doesNotMatch(h.workerPrompts.get('t1')![2], /An earlier save/, 'not offered: the checkout had it already');
   } finally {

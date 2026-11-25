@@ -211,6 +211,24 @@ test('savePatch never overwrites an earlier save under the same attempt number; 
   assert.deepEqual(ws.displacedPatches('t1').map((f) => path.basename(f)), ['t1-a1.1.patch', 't1-a1.2.patch', 't1-a1.10.patch']);
 });
 
+test('patchContains: a save that kept every line the old one added contains it; a rewrite does not', async () => {
+  const { patchContains } = await import('../src/workspace.js');
+  const old = '--- a/n.md\n+++ b/n.md\n@@ -0,0 +1 @@\n+v1 line\n';
+  assert.equal(patchContains('--- a/n.md\n+++ b/n.md\n@@ -0,0 +1,2 @@\n+v1 line\n+v2 line\n', old), true);
+  assert.equal(patchContains('--- a/n.md\n+++ b/n.md\n@@ -0,0 +1 @@\n+v2 rewrite\n', old), false);
+});
+
+test('savePatch after a crash between copy and write does not keep the same save twice', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-dup'), slug: 'dup', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'n.md', 'first\n');
+  const file = (await ws.savePatch('t1', 1))!;
+  fs.copyFileSync(file, file.replace(/\.patch$/, '.1.patch')); // the copy happened, then the daemon died before the write
+  write(dir, 'n.md', 'rewritten\n');
+  await ws.savePatch('t1', 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.startsWith('t1-a1')).sort(), ['t1-a1.1.patch', 't1-a1.patch']);
+});
+
 test('diff is truncated for verifier prompts', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

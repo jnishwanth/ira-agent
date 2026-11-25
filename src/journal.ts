@@ -91,8 +91,8 @@ function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   const fail = meta.dod.filter((d) => d.status === 'fail').length;
   const late = meta.redTeam?.late && meta.redTeam.taskIds.length ? `, but the red team found ${meta.redTeam.taskIds.length} material problem${meta.redTeam.taskIds.length === 1 ? '' : 's'} too late to fix (see Red team)` : '';
   if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)${late}`;
-  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.`;
-  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
+  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.${late ? ` Note${late.replace(/^, but/, ':')}.` : ''}`;
+  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed${late}`;
 }
 
 function notChecked(out: string[], items: string[] | undefined, label: string): void {

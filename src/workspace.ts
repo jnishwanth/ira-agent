@@ -63,8 +63,6 @@ export interface IntegrateResult {
 }
 
 export class Workspace {
-  /** The save each task's current checkout was built on (applied by carry-forward): savePatch may replace that one. */
-  private readonly builtOn = new Map<string, string>();
   readonly wsDir: string;
   readonly wtRoot: string;
   readonly attemptsDir: string;
@@ -129,7 +127,6 @@ export class Workspace {
   /** Fresh worktree for one task attempt, forked from the current run-branch head. */
   async createTaskWorktree(taskId: string): Promise<string> {
     const dir = this.taskDir(taskId);
-    this.builtOn.delete(taskId);
     await this.removeTaskWorktree(taskId); // stale leftovers from a crashed attempt
     fs.mkdirSync(this.wtRoot, { recursive: true });
     await git(this.wsDir, ['worktree', 'add', '-q', '-b', this.taskBranch(taskId), dir, this.branch]);
@@ -181,10 +178,7 @@ export class Workspace {
   async applyPatch(taskId: string, file: string): Promise<boolean> {
     const dir = this.taskDir(taskId);
     for (const args of [['apply', '--whitespace=nowarn', file], ['apply', '--3way', '--whitespace=nowarn', file]]) {
-      if ((await git(dir, args, { allowFail: true })).ok) {
-        this.builtOn.set(taskId, file);
-        return true;
-      }
+      if ((await git(dir, args, { allowFail: true })).ok) return true;
       await git(dir, ['reset', '-q', '--hard'], { allowFail: true });
       await git(dir, ['clean', '-fdq'], { allowFail: true });
     }
@@ -207,26 +201,31 @@ export class Workspace {
     const file = this.patchPath(taskId, attempt);
     // Never overwrite an earlier save: a free conflict retry, a requeue or a resume reuses the attempt number, and the save
     // already there may be the better work (a verified attempt that hit a merge conflict, then a redo that failed).
-    // Copy, then write: a crash between the two leaves both. A save this checkout was built on (carry-forward applied it:
-    // an ordinary requeue) is kept as `.base` and not offered to the next attempt, which mostly has it already; but kept,
-    // because the redo may have rewritten what it carried.
-    if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') !== patch) {
-      const name = (k: number, base: boolean) => file.replace(/\.patch$/, `.${k}${base ? '.base' : ''}.patch`);
-      let k = 1;
-      while (fs.existsSync(name(k, false)) || fs.existsSync(name(k, true))) k++;
-      fs.copyFileSync(file, name(k, this.builtOn.get(taskId) === file));
+    // Copy, then write: a crash between the two leaves both (and the next save sees the copy and does not repeat it). A save
+    // whose every added line is still in the new one (an ordinary requeue that built on it) is kept as `.base` and not
+    // offered to the next attempt; one the redo rewrote or dropped parts of is offered.
+    if (fs.existsSync(file)) {
+      const old = fs.readFileSync(file, 'utf8');
+      if (old !== patch) {
+        const name = (k: number, base: boolean) => file.replace(/\.patch$/, `.${k}${base ? '.base' : ''}.patch`);
+        const same = (f: string) => fs.existsSync(f) && fs.readFileSync(f, 'utf8') === old;
+        let k = 1;
+        let kept = false;
+        for (; fs.existsSync(name(k, false)) || fs.existsSync(name(k, true)); k++) kept ||= same(name(k, false)) || same(name(k, true));
+        if (!kept) fs.copyFileSync(file, name(k, patchContains(patch, old)));
+      }
     }
     atomicWriteString(file, patch);
     return file;
   }
 
   /**
-   * Saves that a later save under the same attempt number displaced without having been built on them (savePatch keeps
-   * them as `<id>-a<n>.<k>.patch`; the `.base` ones a later checkout was built on are not listed), oldest first.
+   * Saves of `attempt` (all attempts if omitted) that a later save under the same number displaced and does not contain
+   * (savePatch keeps them as `<id>-a<n>.<k>.patch`; the contained `.base` ones are not listed), oldest first.
    */
-  displacedPatches(taskId: string): string[] {
+  displacedPatches(taskId: string, attempt?: number): string[] {
     try {
-      const re = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-a(\\d+)\\.(\\d+)\\.patch$`);
+      const re = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-a(${attempt ?? '\\d+'})\\.(\\d+)\\.patch$`);
       const key = (f: string) => re.exec(f)!.slice(1, 3).map(Number);
       return fs
         .readdirSync(this.attemptsDir)
@@ -344,4 +343,11 @@ async function uniqueBranch(repo: string, wanted: string): Promise<string> {
   let name = wanted;
   for (let i = 2; (await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${name}`], { allowFail: true })).ok; i++) name = `${wanted}-${i}`;
   return name;
+}
+
+/** Every line `old` adds is also added by `next`: a save built on `old` that dropped nothing of it. */
+export function patchContains(next: string, old: string): boolean {
+  const added = (p: string) => p.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'));
+  const have = new Set(added(next));
+  return added(old).every((l) => have.has(l));
 }
