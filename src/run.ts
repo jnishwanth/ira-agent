@@ -33,8 +33,11 @@ export interface RunMeta {
   approach?: string;
   deliverables: string[];
   dod: DodItem[];
-  /** `stopped`: the user stopped the run before the red team reported, so `findings` is not a clean bill. */
-  redTeam: { ran?: boolean; stopped?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  /**
+   * `stopped`: the user stopped the run before the red team reported, so `findings` is not a clean bill. `late`: its
+   * material findings came too late to fix, and their fix tasks never started.
+   */
+  redTeam: { ran?: boolean; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
   finalVerify?: { notChecked: string[] };
   /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */

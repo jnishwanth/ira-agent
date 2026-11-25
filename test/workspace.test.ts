@@ -205,6 +205,10 @@ test('savePatch never overwrites an earlier save under the same attempt number; 
   assert.deepEqual(displaced.map((f) => path.basename(f)), ['t1-a1.1.patch']);
   assert.match(fs.readFileSync(displaced[0], 'utf8'), /the verified attempt/);
   assert.deepEqual(ws.displacedPatches('t10'), [], 'another task’s saves are not listed');
+  // Numeric order, oldest first (a1.10 after a1.2), and a save a checkout was built on is kept but not listed.
+  for (const k of [2, 10]) fs.writeFileSync(first!.replace(/\.patch$/, `.${k}.patch`), `save ${k}`);
+  fs.writeFileSync(first!.replace(/\.patch$/, '.3.base.patch'), 'base');
+  assert.deepEqual(ws.displacedPatches('t1').map((f) => path.basename(f)), ['t1-a1.1.patch', 't1-a1.2.patch', 't1-a1.10.patch']);
 });
 
 test('diff is truncated for verifier prompts', async () => {

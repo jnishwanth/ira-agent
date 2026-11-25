@@ -30,6 +30,8 @@ export interface Task {
   maxAttempts: number;
   /** Verifier / check feedback from earlier attempts, fed back to the next attempt. */
   feedback: string[];
+  /** The feedback of the latest failed attempt alone (`feedback` runs all attempts together). */
+  lastFeedback?: string[];
   result?: TaskResult;
   commit?: string;
   error?: string;
@@ -296,6 +298,7 @@ export class Board {
     if (t.status !== 'running') throw new Error(`cannot fail ${id}: status is ${t.status}`);
     if (opts.consumeAttempt === false) t.attempts = Math.max(0, t.attempts - 1);
     t.feedback.push(...(opts.feedback ?? [reason]));
+    t.lastFeedback = opts.feedback ?? [reason];
     t.error = reason;
     if (t.attempts >= t.maxAttempts) {
       t.status = 'failed';

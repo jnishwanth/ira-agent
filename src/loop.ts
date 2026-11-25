@@ -141,6 +141,8 @@ export class Orchestrator {
   private verifiedHead?: string;
   /** Final checks cut short because the model server went away; after a few, they fail open as before. */
   private checksLostToServer = 0;
+  /** The last completed final verification after a declaration, by branch head: nothing merged since means the same verdict. */
+  private lastVerify?: { head: string; ok: boolean; problems: string[]; server?: boolean };
   private readonly hardStop = new AbortController();
   /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
   private readonly userStop = new AbortController();
@@ -227,7 +229,8 @@ export class Orchestrator {
     for (;;) {
       this.checkStopConditions(reserve);
 
-      if (this.serverDown && this.running.size === 0 && !this.planner) {
+      // Not once the run is stopping: there is nothing left to wait for, and the reason would blame an outage.
+      if (this.serverDown && this.running.size === 0 && !this.planner && !this.stopping) {
         await this.awaitServer();
       }
 
@@ -450,7 +453,13 @@ export class Orchestrator {
     const { store, cfg } = this.d;
     if (cfg.finalVerify.enabled) {
       store.update({ phase: 'final-verify' });
-      const r = await this.finalVerify(this.declared, { signal: this.hardStop.signal });
+      // Back here with nothing merged since the last check (a red team that lost the server): the verdict stands, and
+      // checking again would spend the time the red team needs.
+      const head = await this.d.ws.head().catch(() => undefined);
+      const reuse = this.lastVerify && head === this.lastVerify.head ? this.lastVerify : undefined;
+      if (reuse) this.event('final_verify_reused', { head: head?.slice(0, 8) });
+      const r = reuse ?? (await this.finalVerify(this.declared, { signal: this.hardStop.signal }));
+      if (!reuse && !r.server && head) this.lastVerify = { head, ok: r.ok, problems: r.problems };
       // Stopped while checking: an aborted verification has no verdicts, which must not read as a pass, and neither the
       // red team nor a reopen should follow. run() then wraps up as stopped.
       if (this.stopping) return 'done';
@@ -469,6 +478,7 @@ export class Orchestrator {
       // Too late to fix: a reopen now ends at the reserve as "deadline reached" with nothing merged, and turns a verified
       // run into a stopped one. The findings and their (unstarted) fix tasks stay in the report instead.
       if (added > 0 && !this.timeForFixes()) {
+        store.update((m) => void (m.redTeam.late = true));
         this.d.journal.entry(`The red team's ${added} fix task(s) were queued too late to run before the deadline; they are left for review.`);
         return 'done';
       }
@@ -549,11 +559,15 @@ export class Orchestrator {
       this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), notChecked: report?.notChecked?.length, checkOk: check?.ok, tokens: run.usage.output });
       // The server went away mid-check: nothing was verified, so it must not read as a pass (fail-open is for a verifier
       // that errs, not for one that never ran). The caller waits for the server and checks again.
-      if (run.reason === 'server' && !report && this.checksLostToServer < 3) {
-        this.checksLostToServer++;
-        serverLost = true;
-        this.serverDown = true;
-        this.verifiedHead = undefined;
+      if (run.reason === 'server' && !report) {
+        this.event('final_verify_lost_to_server', { wrapUp: o.endsAt !== undefined });
+        // Only where a retry follows (after a declaration): wrap-up has no second window.
+        if (o.endsAt === undefined && this.checksLostToServer < 3) {
+          this.checksLostToServer++;
+          serverLost = true;
+          this.serverDown = true;
+          this.verifiedHead = undefined;
+        }
       }
       if (report) {
         store.update((m) => {
@@ -766,7 +780,7 @@ export class Orchestrator {
       const result = handle?.result();
       handle?.dispose();
       store.addTokens(run.usage.input, run.usage.output);
-      await this.settle(task, cwd, run, result, soft.signal);
+      await this.settle(task, cwd, run, result, soft.signal, !!previous?.applied);
     } finally {
       this.taskSoft.delete(task.id);
     }
@@ -800,7 +814,7 @@ export class Orchestrator {
   }
 
   /** Turn a finished agent run into: committed+merged work, a retry, or a permanent failure. */
-  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined, soft?: AbortSignal): Promise<void> {
+  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined, soft?: AbortSignal, carried = false): Promise<void> {
     const { board, ws, store, journal } = this.d;
     const end = (outcome: string, extra: Record<string, unknown> = {}) => this.event('task_end', { id: task.id, outcome, reason: run.reason, tokens: run.usage.output, toolCalls: run.usage.toolCalls, ...extra });
 
@@ -839,8 +853,10 @@ export class Orchestrator {
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
       if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
-      // Carried-forward work keeps what a reviewer said about it: the issues live only in feedback otherwise.
-      const reviewer = task.feedback.filter((f) => f.startsWith('Reviewer: ')).slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`);
+      // Carried-forward work keeps what a reviewer said about it (the issues live only in feedback otherwise): the issues of
+      // the attempt just before this one, and only if its work was carried into this checkout.
+      const last = (task.lastFeedback ?? []).filter((f) => f.startsWith('Reviewer: '));
+      const reviewer = carried ? last.slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`) : [];
       finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`, ...reviewer] };
     }
 
@@ -959,8 +975,9 @@ export class Orchestrator {
     const { finalVerifyMarginMs } = this.d.cfg.wrapUp;
     const head = await ws.head().catch(() => undefined);
     const unverified = this.verifiedHead === undefined || head !== this.verifiedHead;
-    if (unverified && this.serverDown && !(await this.d.serverUp().catch(() => false))) this.event('final_verify_skipped', { reason: 'the model server is unreachable' });
-    else if (unverified && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
+    const wouldVerify = unverified && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs;
+    if (wouldVerify && this.serverDown && !(await this.d.serverUp().catch(() => false))) this.event('final_verify_skipped', { reason: 'the model server is unreachable' });
+    else if (wouldVerify) {
       const runMs = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
       const windowMs = Math.min(finalVerifyWindowMs(this.d.cfg, runMs), left - finalVerifyMarginMs);
       if (splitFinalVerify(windowMs, this.d.cfg.budgets.finalizeGraceMs)) {

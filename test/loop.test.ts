@@ -1484,7 +1484,7 @@ test('resume with a leftover worktree git cannot read: its files are copied and 
   }
 });
 
-test('a requeued attempt that is redone and rejected keeps both saves, and the next attempt hears about the earlier one', async () => {
+test('a requeued attempt that is redone and rejected keeps both saves; the one it was built on is kept quietly', async () => {
   let outage = false;
   let call = 0;
   const h = await makeHarness({
@@ -1518,9 +1518,9 @@ test('a requeued attempt that is redone and rejected keeps both saves, and the n
   try {
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(outcomes(h), ['t1:requeued', 't1:retry', 't1:done']);
-    const third = h.workerPrompts.get('t1')![2];
-    assert.match(third, /An earlier save of this task's work, from before the retry above, is also kept: \S*t1-a1\.1\.patch/);
-    assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.patch'), 'utf8'), /careful first pass/);
+    // The redo applied v1 (carried forward) and then rewrote it: v1 is kept, as the base it was built on.
+    assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.base.patch'), 'utf8'), /careful first pass/);
+    assert.doesNotMatch(h.workerPrompts.get('t1')![2], /An earlier save/, 'not offered: the checkout had it already');
   } finally {
     h.cleanup();
   }
@@ -1530,7 +1530,7 @@ test('a last attempt that errors keeps the carried-forward work as partial with 
   let call = 0;
   const h = await makeHarness({
     workers: 1,
-    cfg: { maxAttempts: 2 },
+    cfg: { maxAttempts: 3 },
     planner: (n, { board, store }) => {
       if (n === 1) {
         store.update({ dod: TEST_PLAN.dod });
@@ -1540,19 +1540,20 @@ test('a last attempt that errors keeps the carried-forward work as partial with 
       return { declare: 'done' };
     },
     worker: (_t, cwd) => {
-      if (++call === 1) {
-        write(cwd, 'notes.md', 'two sources');
+      if (++call <= 2) {
+        write(cwd, 'notes.md', call === 1 ? 'two sources' : 'three sources');
         return done();
       }
       return 'context-overflow'; // errors before changing anything: only the carried work is there
     },
-    verifier: () => ({ pass: false, issues: ['only two sources'] }),
+    verifier: (_t, { call }) => ({ pass: false, issues: [call === 1 ? 'only two sources' : 'no dates on the sources'] }),
   });
   try {
     assert.equal(await h.orch.run(), 'completed');
     const t = h.board.get('t1')!;
     assert.equal(t.result!.status, 'partial');
-    assert.ok(t.result!.followups.includes('Unresolved reviewer issue: only two sources'), JSON.stringify(t.result!.followups));
+    assert.ok(t.result!.followups.includes('Unresolved reviewer issue: no dates on the sources'), JSON.stringify(t.result!.followups));
+    assert.ok(!t.result!.followups.some((f) => /only two sources/.test(f)), 'an issue the next attempt fixed is not listed');
   } finally {
     h.cleanup();
   }
@@ -1586,6 +1587,43 @@ test('an outage that outlasts the work time is named in the stop reason, and wra
     assert.match(h.store.meta.stopReason!, /^deadline reached while the model server was unreachable \(for /);
     assert.equal(h.finalPrompts.length, 0);
     assert.ok(h.events().some((e) => e.type === 'final_verify_skipped' && /unreachable/.test(String(e.reason))));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a merge-conflicted attempt whose redo is rejected: its save is kept and offered to the next attempt', async () => {
+  const calls = new Map<string, number>();
+  const h = await makeHarness({
+    workers: 2,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('edit one', { touches: ['one'] }), task('edit two', { touches: ['two'] })]); // both really edit shared.txt
+        return;
+      }
+      return { declare: 'both applied' };
+    },
+    worker: async (t, cwd) => {
+      const n = (calls.get(t.id) ?? 0) + 1;
+      calls.set(t.id, n);
+      const f = path.join(cwd, 'shared.txt');
+      const existing = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : 'base\n';
+      await sleep(t.id === 't1' ? 10 : 80); // t1 merges first, t2 conflicts
+      write(cwd, 'shared.txt', `${existing}${t.id}-${n === 1 ? 'the verified first attempt' : 'redo ' + n}\n`);
+      return done();
+    },
+    // t2's redo (its 2nd verification) is rejected; everything else passes.
+    verifier: (t, { call }) => (t.id === 't2' && call === 3 ? { pass: false, issues: ['redo lost detail'] } : { pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h).filter((o) => o.startsWith('t2')), ['t2:retry', 't2:retry', 't2:done']);
+    const kept = h.ws.displacedPatches('t2');
+    assert.equal(kept.length, 1);
+    assert.match(fs.readFileSync(kept[0], 'utf8'), /the verified first attempt/);
+    assert.match(h.workerPrompts.get('t2')![2], new RegExp(`An earlier save of this task's work, from before the retry above, is also kept: \\S*${path.basename(kept[0]).replace(/\./g, '\\.')}`));
   } finally {
     h.cleanup();
   }

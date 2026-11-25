@@ -89,7 +89,8 @@ function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   if (meta.status === 'running' || meta.status === 'paused') return `⏳ **Still ${meta.status}** (${pass}/${total} done-criteria met so far)`;
   if (total === 0) return '⚠️ **Finished, but no definition of done was recorded**';
   const fail = meta.dod.filter((d) => d.status === 'fail').length;
-  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)`;
+  const late = meta.redTeam?.late && meta.redTeam.taskIds.length ? `, but the red team found ${meta.redTeam.taskIds.length} material problem${meta.redTeam.taskIds.length === 1 ? '' : 's'} too late to fix (see Red team)` : '';
+  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)${late}`;
   if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.`;
   return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
 }
@@ -202,7 +203,7 @@ export function renderReport(input: ReportInput): string {
     h('Red-team findings');
     for (const f of meta.redTeam.findings) out.push(`- ${f.trim()}`);
     notChecked(out, meta.redTeam.notChecked, 'Not tried before the red team had to stop');
-    if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}`);
+    if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}${meta.redTeam.late ? ' (queued too late to run: not done)' : ''}`);
   }
 
   // 5. Follow-ups workers reported. The planner may already have turned some into later tasks and the report

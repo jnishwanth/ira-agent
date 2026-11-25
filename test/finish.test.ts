@@ -734,6 +734,50 @@ test('a red team that finishes too late to fix anything does not reopen a verifi
     assert.equal(h.finalPrompts.length, 1, 'no second verification of an unchanged branch');
     assert.ok(h.board.all().some((t) => t.title.startsWith('Fix:') && t.status === 'pending'), 'the fix task is left for review');
     assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'));
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /✅ \*\*Objective met\*\* \(2\/2 done-criteria verified\), but the red team found 1 material problem too late to fix/);
+    assert.match(report, /Fix tasks: t2 \(queued too late to run: not done\)/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a red team that loses the server runs again once it is back, without verifying the unchanged branch again', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.redPrompts.length, 2, 'the red team ran again');
+    assert.equal(h.finalPrompts.length, 1, 'the verdict was reused');
+    assert.ok(h.events().some((e) => e.type === 'final_verify_reused'));
+    assert.equal(h.store.meta.redTeam.ran, true);
   } finally {
     h.cleanup();
   }
