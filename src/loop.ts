@@ -443,6 +443,7 @@ export class Orchestrator {
 
   private reopen(note: string) {
     this.declared = undefined;
+    this.reuseVerdict = false;
     this.plannerDirty = true;
     this.emptyPlans = 0;
     this.plannerNotes.push(note);
@@ -464,7 +465,7 @@ export class Orchestrator {
       if (reuse) this.event('final_verify_reused', { head: head?.slice(0, 8) });
       const r: { ok: boolean; problems: string[]; server?: boolean; verified?: boolean } = reuse ?? (await this.finalVerify(this.declared, { signal: this.hardStop.signal }));
       // A verification that failed open (no report) is not a verdict to reuse.
-      if (!reuse && !r.server && r.verified && head) this.lastVerify = { head, ok: r.ok, problems: r.problems };
+      if (!reuse && !r.server) this.lastVerify = r.verified && head ? { head, ok: r.ok, problems: r.problems } : undefined;
       // Stopped while checking: an aborted verification has no verdicts, which must not read as a pass, and neither the
       // red team nor a reopen should follow. run() then wraps up as stopped.
       if (this.stopping) return 'done';
@@ -578,7 +579,15 @@ export class Orchestrator {
           this.verifiedHead = undefined;
         } else if (o.endsAt !== undefined) {
           this.verifiedHead = undefined;
-          store.update((m) => void (m.finalVerify = { notChecked: ['every done-criterion: the model server went away during this check'] }));
+          // Earlier verdicts were for an earlier branch state (or this check would not have run): unknown now, kept as notes.
+          store.update((m) => {
+            m.finalVerify = { notChecked: ['every done-criterion: the model server went away during this check'] };
+            for (const d of m.dod) {
+              if (d.status === 'unknown') continue;
+              d.evidence = `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. Not re-checked: the model server went away.`;
+              d.status = 'unknown';
+            }
+          });
         }
       }
       if (report) {
@@ -806,7 +815,7 @@ export class Orchestrator {
    * retry started the research over.
    */
   private salvageChat(task: Task, run: AgentRunResult): string[] {
-    const text = run.lastText?.trim() ?? '';
+    const text = run.longestText?.trim() ?? '';
     if (text.length < 1000) return [];
     const file = this.d.ws.chatPath(task.id, task.attempts);
     try {
@@ -822,8 +831,7 @@ export class Orchestrator {
   private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; attempt: number; files?: boolean; displaced?: string[] } | undefined> {
     const { ws } = this.d;
     const found = await this.findCarry(task);
-    // Only saves displaced under the attempt carried: older ones were built on by the attempts since.
-    const displaced = found ? ws.displacedPatches(task.id, found.attempt) : [];
+    const displaced = found ? ws.displacedPatches(task.id) : [];
     return found && displaced.length ? { ...found, displaced } : found;
   }
 
@@ -871,7 +879,7 @@ export class Orchestrator {
       const feedback = overflow
         ? [`Your previous attempt ended when its conversation outgrew the model's context window (${run.error}). A tool result was too big: do not fetch raw data files (JSON, CSV) or whole long pages (use web_fetch with find, or a narrower URL), read large files in line ranges, and keep findings in files as you go.`]
         : [`The session failed with an error: ${run.error}. Try again.`];
-      errorFail = () => this.failTask(task, `agent error: ${run.error}`, feedback, end);
+      errorFail = async () => this.failTask(task, `agent error: ${run.error}`, [...feedback, ...((await ws.changedFiles(task.id).catch(() => ['?'])).length === 0 ? this.salvageChat(task, run) : [])], end);
       // Before the last attempt, retry (its patch carries forward). On the last one, keep whatever passes the gate, like
       // any session that ends without a result: run 2026-11-24-0443's t14 errored on its last attempt with 15k chars of
       // REPORT.md fixes in its worktree, and they never landed.
@@ -886,10 +894,10 @@ export class Orchestrator {
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
       if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`, ...this.salvageChat(task, run)], end);
-      // Carried-forward work keeps what a reviewer said about it (the issues live only in feedback otherwise): the issues of
-      // the attempt just before this one, and only if its work was carried into this checkout.
+      // Carried-forward work keeps what a reviewer said about it (the issues live only in feedback otherwise): the latest
+      // failure's issues, if its work was carried into this checkout (a rejection always saves the rejected work).
       const last = (task.lastFeedback ?? []).filter((f) => f.startsWith('Reviewer: '));
-      const reviewer = carriedAttempt === task.attempts - 1 ? last.slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`) : [];
+      const reviewer = carriedAttempt !== undefined ? last.slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`) : [];
       finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`, ...reviewer] };
     }
 

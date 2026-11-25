@@ -898,3 +898,80 @@ test('the "too late to fix" note is on every outcome headline, not only "Objecti
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('an older verdict is not reused once a later check of the same head failed open', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt) && !board.all().some((t) => t.title === 'fix d2')) return void board.add([task('fix d2', { touches: ['fixed.txt'] })]);
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'fix d2') return done('could not'); // fails: the head stays the same
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }, { id: 'd2', status: 'fail', evidence: 'not yet' }] } : c.call === 2 ? ('no-report' as const) : passAll(c)),
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.finalPrompts.length, 3, 'checked again instead of reusing round 1');
+    assert.ok(!h.events().some((e) => e.type === 'final_verify_reused'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up check lost to the server: verdicts from an earlier branch state become unknown, so the headline does not claim them', async () => {
+  let up = true;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => up,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (n === 2) return { declare: 'done' };
+      // after the red team's fix: never declares again, so the run stalls and wrap-up checks the new head
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title.startsWith('Fix') ? 'fix.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => {
+      if (c.call === 1) return passAll(c);
+      up = false;
+      return 'server-error';
+    },
+    redTeam: () => [finding('Crashes on empty input', 'high')],
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.match(h.store.meta.dod[0].evidence!, /^Earlier round: pass: .*Not re-checked: the model server went away\./);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
+  } finally {
+    h.cleanup();
+  }
+});

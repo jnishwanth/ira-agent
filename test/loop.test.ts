@@ -1484,7 +1484,7 @@ test('resume with a leftover worktree git cannot read: its files are copied and 
   }
 });
 
-test('a requeued attempt whose redo builds on its save: the old save is kept quietly, not offered again', async () => {
+test('a requeued attempt that is redone and rejected keeps both saves, and the next attempt is told about the earlier one', async () => {
   let outage = false;
   let call = 0;
   const h = await makeHarness({
@@ -1520,9 +1520,8 @@ test('a requeued attempt whose redo builds on its save: the old save is kept qui
   try {
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(outcomes(h), ['t1:requeued', 't1:retry', 't1:done']);
-    // The redo kept every line of v1 and added to it: v1 is kept as the base, and not offered.
-    assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.base.patch'), 'utf8'), /careful first pass/);
-    assert.doesNotMatch(h.workerPrompts.get('t1')![2], /An earlier save/, 'not offered: the checkout had it already');
+    assert.match(fs.readFileSync(path.join(path.dirname(h.ws.patchPath('t1', 1)), 't1-a1.1.patch'), 'utf8'), /careful first pass/);
+    assert.match(h.workerPrompts.get('t1')![2], /Earlier saves of this task's work are also kept \(they may already be in this checkout\): \S*t1-a1\.1\.patch/);
   } finally {
     h.cleanup();
   }
@@ -1625,7 +1624,7 @@ test('a merge-conflicted attempt whose redo is rejected: its save is kept and of
     const kept = h.ws.displacedPatches('t2');
     assert.equal(kept.length, 1);
     assert.match(fs.readFileSync(kept[0], 'utf8'), /the verified first attempt/);
-    assert.match(h.workerPrompts.get('t2')![2], new RegExp(`An earlier save of this task's work, from before the retry above, is also kept: \\S*${path.basename(kept[0]).replace(/\./g, '\\.')}`));
+    assert.match(h.workerPrompts.get('t2')![2], new RegExp(`Earlier saves of this task's work are also kept \\(they may already be in this checkout\\): \\S*${path.basename(kept[0]).replace(/\./g, '\\.')}`));
   } finally {
     h.cleanup();
   }
@@ -1660,6 +1659,37 @@ test('an attempt that puts its findings in chat instead of a file: the text is k
     assert.equal(fs.readFileSync(saved, 'utf8').trim(), findings.trim());
     assert.match(h.workerPrompts.get('t1')![1], new RegExp(`put its findings in its last message instead of a file \\(\\d+ chars, saved at ${saved.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\)`));
     assert.ok(h.events().some((e) => e.type === 'chat_salvaged' && e.id === 't1'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('findings left in chat are kept when the session then errors (before the last attempt)', async () => {
+  let call = 0;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd, { agent }) => {
+      if (++call === 1) {
+        agent.turn(2000, { stopReason: 'stop', content: [{ type: 'text', text: 'Findings. '.repeat(150) }] });
+        return 'context-overflow';
+      }
+      write(cwd, 'notes.md', 'from the saved text');
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(fs.existsSync(h.ws.chatPath('t1', 1)));
+    assert.match(h.workerPrompts.get('t1')![1], /put its findings in its last message instead of a file/);
   } finally {
     h.cleanup();
   }

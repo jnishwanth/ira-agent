@@ -41,8 +41,11 @@ export interface AgentRunResult {
   /** True if finish_task came only after the budget-exhausted finalize prompt. */
   finalized: boolean;
   error?: string;
-  /** The text of the session's last assistant message that had any (what it "said" at the end, outside tool calls). */
-  lastText?: string;
+  /**
+   * The longest text any assistant message of the session produced (outside tool calls): what it said instead of writing,
+   * if it did. The longest, not the last: a short closing line after the finalize prompt must not hide the findings.
+   */
+  longestText?: string;
 }
 
 export interface RunOptions {
@@ -157,9 +160,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let softAt: number | undefined;
   let hardStopped = false;
   let lastError: string | undefined;
+  let longestText: string | undefined; // see AgentRunResult.longestText
   // Set while a save (write/edit or the result tool) is being generated (seen in the stream) or executed: until each of
   // those calls ends, not until the whole turn does, so a long bash in the same message is not held (review, Nov 24).
-  let lastText: string | undefined;
   let savingSince: number | undefined;
   let savesRunning = new Set<string>();
   const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
@@ -205,7 +208,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const m = e.message;
       usage.turns++;
       const text = Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === 'text' && typeof c.text === 'string').map((c: any) => c.text).join('') : '';
-      if (text.trim()) lastText = text;
+      if (text.trim().length > (longestText?.trim().length ?? 0)) longestText = text;
       usage.input += m.usage?.input ?? 0;
       usage.output += m.usage?.output ?? 0;
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
@@ -246,7 +249,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       lastError = err?.message ?? String(err);
     }
   };
-  const result = (reason: EndReason, extra: Partial<AgentRunResult> = {}): AgentRunResult => ({ reason, usage, steered, finalized: false, ...(lastText ? { lastText } : {}), ...extra });
+  const result = (reason: EndReason, extra: Partial<AgentRunResult> = {}): AgentRunResult => ({ reason, usage, steered, finalized: false, ...(longestText ? { longestText } : {}), ...extra });
 
   try {
     await prompt(o.prompt);

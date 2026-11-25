@@ -201,31 +201,28 @@ export class Workspace {
     const file = this.patchPath(taskId, attempt);
     // Never overwrite an earlier save: a free conflict retry, a requeue or a resume reuses the attempt number, and the save
     // already there may be the better work (a verified attempt that hit a merge conflict, then a redo that failed).
-    // Copy, then write: a crash between the two leaves both (and the next save sees the copy and does not repeat it). A save
-    // whose every added line is still in the new one (an ordinary requeue that built on it) is kept as `.base` and not
-    // offered to the next attempt; one the redo rewrote or dropped parts of is offered.
+    // Copy, then write: a crash between the two leaves both (and the next save sees the copy and does not repeat it).
+    // Every displaced save is kept and offered: telling from the patches alone whether the new save still has all of an
+    // old one (deletions, renames, lines in other files) is unreliable, and hiding verified work is worse than a retry
+    // spending a few tool calls on a save it already has.
     if (fs.existsSync(file)) {
       const old = fs.readFileSync(file, 'utf8');
       if (old !== patch) {
-        const name = (k: number, base: boolean) => file.replace(/\.patch$/, `.${k}${base ? '.base' : ''}.patch`);
-        const same = (f: string) => fs.existsSync(f) && fs.readFileSync(f, 'utf8') === old;
+        const name = (k: number) => file.replace(/\.patch$/, `.${k}.patch`);
         let k = 1;
         let kept = false;
-        for (; fs.existsSync(name(k, false)) || fs.existsSync(name(k, true)); k++) kept ||= same(name(k, false)) || same(name(k, true));
-        if (!kept) fs.copyFileSync(file, name(k, patchContains(patch, old)));
+        for (; fs.existsSync(name(k)); k++) kept ||= fs.readFileSync(name(k), 'utf8') === old;
+        if (!kept) fs.copyFileSync(file, name(k));
       }
     }
     atomicWriteString(file, patch);
     return file;
   }
 
-  /**
-   * Saves of `attempt` (all attempts if omitted) that a later save under the same number displaced and does not contain
-   * (savePatch keeps them as `<id>-a<n>.<k>.patch`; the contained `.base` ones are not listed), oldest first.
-   */
-  displacedPatches(taskId: string, attempt?: number): string[] {
+  /** Saves that a later save under the same attempt number displaced (kept as `<id>-a<n>.<k>.patch`), oldest first. */
+  displacedPatches(taskId: string): string[] {
     try {
-      const re = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-a(${attempt ?? '\\d+'})\\.(\\d+)\\.patch$`);
+      const re = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-a(\\d+)\\.(\\d+)\\.patch$`);
       const key = (f: string) => re.exec(f)!.slice(1, 3).map(Number);
       return fs
         .readdirSync(this.attemptsDir)
@@ -343,11 +340,4 @@ async function uniqueBranch(repo: string, wanted: string): Promise<string> {
   let name = wanted;
   for (let i = 2; (await git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${name}`], { allowFail: true })).ok; i++) name = `${wanted}-${i}`;
   return name;
-}
-
-/** Every line `old` adds is also added by `next`: a save built on `old` that dropped nothing of it. */
-export function patchContains(next: string, old: string): boolean {
-  const added = (p: string) => p.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'));
-  const have = new Set(added(next));
-  return added(old).every((l) => have.has(l));
 }

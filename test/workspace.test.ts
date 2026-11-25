@@ -205,17 +205,9 @@ test('savePatch never overwrites an earlier save under the same attempt number; 
   assert.deepEqual(displaced.map((f) => path.basename(f)), ['t1-a1.1.patch']);
   assert.match(fs.readFileSync(displaced[0], 'utf8'), /the verified attempt/);
   assert.deepEqual(ws.displacedPatches('t10'), [], 'another task’s saves are not listed');
-  // Numeric order, oldest first (a1.10 after a1.2), and a save a checkout was built on is kept but not listed.
+  // Numeric order, oldest first (a1.10 after a1.2).
   for (const k of [2, 10]) fs.writeFileSync(first!.replace(/\.patch$/, `.${k}.patch`), `save ${k}`);
-  fs.writeFileSync(first!.replace(/\.patch$/, '.3.base.patch'), 'base');
   assert.deepEqual(ws.displacedPatches('t1').map((f) => path.basename(f)), ['t1-a1.1.patch', 't1-a1.2.patch', 't1-a1.10.patch']);
-});
-
-test('patchContains: a save that kept every line the old one added contains it; a rewrite does not', async () => {
-  const { patchContains } = await import('../src/workspace.js');
-  const old = '--- a/n.md\n+++ b/n.md\n@@ -0,0 +1 @@\n+v1 line\n';
-  assert.equal(patchContains('--- a/n.md\n+++ b/n.md\n@@ -0,0 +1,2 @@\n+v1 line\n+v2 line\n', old), true);
-  assert.equal(patchContains('--- a/n.md\n+++ b/n.md\n@@ -0,0 +1 @@\n+v2 rewrite\n', old), false);
 });
 
 test('savePatch after a crash between copy and write does not keep the same save twice', async () => {

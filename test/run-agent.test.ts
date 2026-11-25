@@ -632,13 +632,14 @@ test('describeServer: Kapitsa (owned_by "nace", no Server header) is named kapit
   }
 });
 
-test('runAgent returns the last assistant text (a later turn without text does not erase it)', async () => {
+test('runAgent returns the longest assistant text: a short closing line or a turn without text does not hide the findings', async () => {
   const { runAgent } = await import('../src/agent/run-agent.js');
   const agent = new FakeAgent(async (_t, a) => {
     a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'first' }] });
-    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'the findings' }] });
+    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'the findings, at length' }] });
+    a.turn(10, { stopReason: 'stop', content: [{ type: 'text', text: 'Could not save.' }] });
     a.turn(10, { stopReason: 'stop', content: [{ type: 'thinking', thinking: 'hm' }] });
   });
   const r = await runAgent(agent, { prompt: 'go', budgets: { outputTokens: 10_000, toolCalls: 100, wallClockMs: 10_000, steerAt: 0.75, finalizeGraceMs: 100 }, isDone: () => true, guard: { finalizing: false }, tickMs: 10 });
-  assert.equal(r.lastText, 'the findings');
+  assert.equal(r.longestText, 'the findings, at length');
 });
