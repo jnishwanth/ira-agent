@@ -1,3 +1,5 @@
+import { bashLines, lineTargets } from './bash.js';
+
 /**
  * Run one agent session to completion under token / tool-call / wall-clock budgets.
  *
@@ -91,9 +93,6 @@ export const STEER_TEXT =
 /** Tools that save work to disk. Aborting while one of these (or the session's result tool) is generated or executed loses that work. */
 const SAVE_TOOLS = new Set(['write', 'edit']);
 
-/** A heredoc start on a command line: `<<EOF`, `<<-'EOF'`, `<<\EOF` (a word delimiter, so not `<<<` or a shift). */
-const HEREDOC = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1/;
-
 /** How long a bash call that writes a file is held while it runs: a write takes milliseconds; anything chained after it
  * (a test, a benchmark) has the file written by then and must not hold an abort for minutes. */
 export const BASH_WRITE_HOLD_MS = 60_000;
@@ -106,23 +105,13 @@ export const BASH_WRITE_HOLD_MS = 60_000;
  * is a save like write/edit. A redirect-looking `>` inside a body (`if n > 3:`), `2>&1` and `/dev/null` are not writes.
  */
 export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; body: string }> {
-  const lines = (typeof command === 'string' ? command : '').split('\n');
   const out: Array<{ kind: 'file' | 'script'; body: string }> = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const m = HEREDOC.exec(line);
-    if (!m || line[m.index - 1] === '<') continue;
-    let end = lines.findIndex((l, j) => j > i && l.replace(/^\t+/, '').trim() === m[2]);
-    if (end < 0) end = lines.length;
-    const body = lines.slice(i + 1, end).join('\n');
-    const rest = (line.slice(0, m.index) + ' ' + line.slice(m.index + m[0].length)).replace(/\d?>&\d/g, ' ');
-    const target = `(?!/dev/null)["'$\\w./~-]`;
-    const redirect = new RegExp(`(^|[\\s;&|(])>>?\\s*${target}`).test(rest);
-    const tee = new RegExp(`(^|[\\s;&|(])tee\\s+(-a\\s+)?${target}`).test(rest);
-    const script = /(^|[\s;&|(])(python3?|node)(\s+-)?\s*($|[;&|)])/.test(rest.trimEnd() + ' ') && /,\s*['"][wa]b?\+?['"]|write_(text|bytes)\(|(write|append)File(Sync)?\(/.test(body);
-    if (redirect || tee) out.push({ kind: 'file', body });
+  for (const { line, body } of bashLines(command)) {
+    if (body === undefined) continue;
+    const toFile = lineTargets(line).some((t) => !t.startsWith('/dev/'));
+    const script = /(^|[\s;&|(])(python3?|node)(\s+-)?\s*($|[;&|)])/.test(line.trimEnd() + ' ') && /,\s*['"][wa]b?\+?['"]|write_(text|bytes)\(|(write|append)File(Sync)?\(/.test(body);
+    if (toFile) out.push({ kind: 'file', body });
     else if (script) out.push({ kind: 'script', body });
-    i = end;
   }
   return out;
 }

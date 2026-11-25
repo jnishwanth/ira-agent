@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
+import { changesDirectory, writeTargets } from './bash.js';
 
 export interface GuardState {
   /** Set by the watchdog when the budget is spent: only the session's result tool (`finalizeTools`) may run. */
@@ -31,6 +32,7 @@ const real = (p: string): string => {
 };
 
 const TEMP_ROOTS = ['/tmp', '/private/tmp', '/private/var/folders'];
+const DEVICES = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty']);
 
 /** Resolve a (possibly relative, possibly not-yet-existing) path against root, following symlinks of the nearest existing parent. */
 export function resolveForWrite(root: string, p: string): string {
@@ -87,6 +89,17 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
         const hit = deny.find((r) => r.test(cmd));
         if (hit) {
           return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in ${resultTool}.`);
+        }
+        // Best-effort: the write tool's confinement for bash redirects and tee (Inkling-2-mini writes every file through
+        // bash, Nov 25). Seatbelt stays the hard boundary; a target the text cannot place (one that starts with a variable
+        // other than $HOME, or a relative one after a cd) is left to it.
+        const cd = changesDirectory(cmd);
+        for (const written of writeTargets(cmd)) {
+          const raw = written.replace(/^\$(HOME\b|\{HOME\})/, '~');
+          if (/^[$`]/.test(raw) || (cd && !/^[/~]/.test(raw))) continue;
+          const target = resolveForWrite(root, raw);
+          if (DEVICES.has(target) || target.startsWith('/dev/fd/') || isInside(root, target) || TEMP_ROOTS.some((t) => isInside(t, target))) continue;
+          return block(tool, cmd, `${BLOCK_REASONS.outside} (${root}). This command would write ${target}, which is outside it.`);
         }
       }
 
