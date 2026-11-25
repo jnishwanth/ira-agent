@@ -695,3 +695,21 @@ test('collectRunStats: per-turn thinking against the role budget shows whether t
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('renderStats: prompt cache hit per role (engines differ in which sessions keep their prefix)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    fs.writeFileSync(p.events, [{ ts: iso(0), type: 'daemon_start', thinking: {} }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    for (const [folder, cacheRead] of [['planner-1', 100], ['t1-a1', 900]] as const) {
+      fs.mkdirSync(path.join(p.sessions, folder), { recursive: true });
+      fs.writeFileSync(path.join(p.sessions, folder, 's.jsonl'), [header(), assistant(0, 100, { input: 100, cacheRead })].join('\n') + '\n');
+    }
+    const out = renderStats([collectRunStats(meta.runDir)]);
+    assert.match(out, /── planner[\s\S]*?prompt cache hit\s+50%/);
+    assert.match(out, /── worker[\s\S]*?prompt cache hit\s+90%/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

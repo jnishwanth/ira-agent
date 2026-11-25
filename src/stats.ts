@@ -914,6 +914,9 @@ export function renderStats(runs: RunStats[]): string {
     // Output per second of a turn, request start to message end: prompt processing + decode, as the role experiences it.
     // With requests in flight it shares the server, so compare runs at similar 'mean in flight'.
     row('tok/s per turn', of((s) => (s.genMs > 0 ? (s.output / (s.genMs / 1000)).toFixed(1) : 'n/a')));
+    // Per role, because engines differ in what they keep: Splash's persistent cache serves every session's shared prefix,
+    // Kapitsa keeps a conversation per slot, and sessions on 2 slots evict each other (a worker's first turn re-prefills).
+    row('prompt cache hit', of((s) => (s.cacheRead + s.input > 0 ? pct(s.cacheRead, s.cacheRead + s.input) : 'n/a')));
     row(
       'thinking',
       of(
