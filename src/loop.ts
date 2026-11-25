@@ -786,6 +786,25 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * An attempt that changed no files but ended with a long message put its work in chat: keep it, and point the retry at
+   * it. Kapitsa run 2026-11-25-0856's t2 spent 22 min and 27 page fetches, then its notes came back as 6k chars of text
+   * (its server's tool-call parser broke on a literal "<tool_call>" in the notes, a topic about tool calls), and the
+   * retry started the research over.
+   */
+  private salvageChat(task: Task, run: AgentRunResult): string[] {
+    const text = run.lastText?.trim() ?? '';
+    if (text.length < 1000) return [];
+    const file = this.d.ws.chatPath(task.id, task.attempts);
+    try {
+      atomicWriteString(file, text + '\n');
+    } catch {
+      return [];
+    }
+    this.event('chat_salvaged', { id: task.id, chars: text.length, file: path.basename(file) });
+    return [`Your previous attempt put its findings in its last message instead of a file (${text.length} chars, saved at ${file}). Read that file and write what is useful into your files first, instead of researching it again.`];
+  }
+
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
   private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; files?: boolean; displaced?: string[] } | undefined> {
     const { ws } = this.d;
@@ -848,11 +867,11 @@ export class Orchestrator {
     const changed = await ws.changedFiles(task.id);
     const gate = await gateTask(task, changed, cwd, store.meta.check, this.d.check, ws.wsDir);
     for (const w of gate.warnings) journal.event('warning', { id: task.id, warning: w });
-    if (!gate.ok) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], gate.feedback, end);
+    if (!gate.ok) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], [...gate.feedback, ...(changed.length === 0 ? this.salvageChat(task, run) : [])], end);
 
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
-      if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
+      if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`, ...this.salvageChat(task, run)], end);
       // Carried-forward work keeps what a reviewer said about it (the issues live only in feedback otherwise): the issues of
       // the attempt just before this one, and only if its work was carried into this checkout.
       const last = (task.lastFeedback ?? []).filter((f) => f.startsWith('Reviewer: '));

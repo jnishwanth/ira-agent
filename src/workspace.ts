@@ -164,6 +164,11 @@ export class Workspace {
     return path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
   }
 
+  /** Where an attempt's findings go when it put them in chat instead of a file (loop.salvageChat). */
+  chatPath(taskId: string, attempt: number): string {
+    return path.join(this.attemptsDir, `${taskId}-a${attempt}-chat.md`);
+  }
+
   /** Where saveStale copies an attempt's files when git cannot diff its worktree. */
   filesCopyPath(taskId: string, attempt: number): string {
     return path.join(this.attemptsDir, `${taskId}-a${attempt}-files`);

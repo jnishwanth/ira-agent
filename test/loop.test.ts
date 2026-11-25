@@ -1628,3 +1628,37 @@ test('a merge-conflicted attempt whose redo is rejected: its save is kept and of
     h.cleanup();
   }
 });
+
+test('an attempt that puts its findings in chat instead of a file: the text is kept and the retry pointed at it', async () => {
+  let call = 0;
+  const findings = '## Constrained decoding\n' + 'A finding with a source. '.repeat(80);
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['notes.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd, { agent }) => {
+      if (++call === 1) {
+        agent.turn(2000, { stopReason: 'stop', content: [{ type: 'text', text: findings }] }); // the notes, as text
+        return done('researched');
+      }
+      write(cwd, 'notes.md', 'written from the saved text');
+      return done();
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const saved = h.ws.chatPath('t1', 1);
+    assert.equal(fs.readFileSync(saved, 'utf8').trim(), findings.trim());
+    assert.match(h.workerPrompts.get('t1')![1], new RegExp(`put its findings in its last message instead of a file \\(\\d+ chars, saved at ${saved.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\)`));
+    assert.ok(h.events().some((e) => e.type === 'chat_salvaged' && e.id === 't1'));
+  } finally {
+    h.cleanup();
+  }
+});
