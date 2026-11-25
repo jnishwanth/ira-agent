@@ -263,3 +263,28 @@ export function heredocBody(command: unknown): string | undefined {
   const files = bashWrites(command).filter((w) => w.kind === 'file');
   return files.length ? files.map((w) => w.body).join('\n') : undefined;
 }
+
+/**
+ * The URLs a command downloads with curl or wget as direct arguments, and whether it saves them to a file (`-o f`,
+ * `-O`, wget's default). Not a status check (`-I`/`--head`, `-o /dev/null`, `-w '%{http_code}'`): that opens no page.
+ * URLs passed through a variable (`for u in ...; curl "$u"`) are not seen. The Nov 25 L1 run's planner told every worker
+ * to "OPEN each page with the shell" (`curl -sL <URL> | sed ...`): 118 curl reads, which the opened-page count missed.
+ */
+export function fetchedUrls(command: unknown): { urls: string[]; toFile: boolean } {
+  const toks = lexBash(command);
+  const urls: string[] = [];
+  let toFile = false;
+  for (const k of commandStarts(toks)) {
+    const name = base(toks[k].word!);
+    if (name !== 'curl' && name !== 'wget') continue;
+    const args: string[] = [];
+    for (let j = k + 1; j < toks.length && !(toks[j].op !== undefined && SEPARATOR.test(toks[j].op!)); j++) if (toks[j].word !== undefined) args.push(toks[j].word!);
+    const flag = (re: RegExp) => args.some((a) => re.test(a));
+    const out = args.findIndex((a) => a === '-o' || a === '--output' || a === '-O' || a === '--output-document');
+    const outTarget = out >= 0 ? args[out + 1] : undefined;
+    if (flag(/^(-I|--head|--spider|-\w*I\w*)$/) || flag(/^-w$|^--write-out$/) || outTarget === '/dev/null') continue;
+    if (name === 'wget' || out >= 0 || flag(/^-\w*O\w*$|^--remote-name$/)) toFile = true;
+    for (const a of args) if (/^https?:\/\/[^\s$`]+$/.test(a)) urls.push(a);
+  }
+  return { urls, toFile };
+}

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, citedUrls, classifyError, healthLines, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
+import { busyMs, citationKey, citedUrls, classifyError, healthLines, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -768,4 +768,22 @@ test('collectRunStats: no planner cap check when top-ups ran with another budget
       fs.rmSync(home, { recursive: true, force: true });
     }
   }
+});
+
+test('readSession: a page read with curl in bash counts as opened, but not a failed or empty read', () => {
+  const page = 'x'.repeat(500);
+  const read = call('bash', { command: "curl -sL https://arxiv.org/abs/2405.15793 | sed 's/<[^>]*>//g' | head -c 6000" });
+  const saved = call('bash', { command: 'curl -sL https://www.example.com/b/ -o b.html' });
+  const empty = call('bash', { command: 'curl -sL https://c.example/c' });
+  const failed = call('bash', { command: 'curl -sL https://d.example/d' });
+  const s = readSession([
+    header(),
+    assistant(0, 1_000, { output: 10, calls: [read, saved, empty, failed] }),
+    result(1_100, read, page),
+    result(1_200, saved, ''),
+    result(1_300, empty, 'curl: (6)'),
+    result(1_400, failed, page, { isError: true }),
+  ]);
+  assert.deepEqual(s.openedUrls.sort(), [citationKey('https://arxiv.org/abs/2405.15793'), citationKey('https://example.com/b')].sort());
+  assert.equal(s.curlPages, 2);
 });

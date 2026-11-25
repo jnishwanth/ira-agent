@@ -96,3 +96,15 @@ test('guard: bash writes are confined like the write tool (best effort); unresol
     }
   }
 });
+
+test('fetchedUrls: pages curl/wget download as direct arguments; status checks and loop variables are not reads', async () => {
+  const { fetchedUrls } = await import('../src/agent/bash.js');
+  assert.deepEqual(fetchedUrls("mkdir -p notes && curl -sL --max-time 40 https://arxiv.org/abs/2405.15793 | sed 's/<[^>]*>//g' | head -c 6000"), { urls: ['https://arxiv.org/abs/2405.15793'], toFile: false });
+  assert.deepEqual(fetchedUrls("cd /tmp && curl -sL 'https://arxiv.org/html/2505.09388v1' -o qwen3rep.html"), { urls: ['https://arxiv.org/html/2505.09388v1'], toFile: true });
+  assert.deepEqual(fetchedUrls('wget -q https://example.com/a.html'), { urls: ['https://example.com/a.html'], toFile: true });
+  assert.deepEqual(fetchedUrls('/usr/bin/curl -s https://a.example/x https://b.example/y'), { urls: ['https://a.example/x', 'https://b.example/y'], toFile: false });
+  for (const status of ['curl -sIL https://a.example/x', 'curl -s -o /dev/null -w "%{http_code}" https://a.example/x', 'curl --head https://a.example/x', 'wget --spider https://a.example/x'])
+    assert.deepEqual(fetchedUrls(status).urls, [], status);
+  assert.deepEqual(fetchedUrls('for u in "https://a.example/x"; do curl -s "$u"; done').urls, [], 'a loop variable is not seen');
+  assert.deepEqual(fetchedUrls('echo https://a.example/x').urls, [], 'not a download');
+});

@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
-import { bashWrites, heredocBody } from './agent/bash.js';
+import { bashWrites, fetchedUrls, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
@@ -94,8 +94,10 @@ export interface SessionStats {
   bigResults: number;
   /** Requests the server refused because the prompt exceeded the context window. */
   contextOverflows: number;
-  /** Pages web_fetch opened successfully (normalized URLs): what a citation can rest on. */
+  /** Pages opened successfully, by web_fetch or by curl/wget in bash (normalized URLs): what a citation can rest on. */
   openedUrls: string[];
+  /** Of those, pages read with curl/wget in bash (bash.ts fetchedUrls). */
+  curlPages: number;
   /** Tasks this session's add_tasks calls created (from their "Added: …" replies). */
   tasksAdded: number;
   /** Reasoning tokens of each assistant turn that reported them (the thinking budget applies per request). */
@@ -243,6 +245,7 @@ const emptySession = (): SessionStats => ({
   bigResults: 0,
   contextOverflows: 0,
   openedUrls: [],
+  curlPages: 0,
   tasksAdded: 0,
   turnThinking: [],
 });
@@ -262,6 +265,7 @@ const emptyRole = (): RoleStats => ({
   largestWrite: 0,
   bigWrites: 0,
   bigResults: 0,
+  curlPages: 0,
   contextOverflows: 0,
   tasksAdded: 0,
   thinkingLevels: [],
@@ -390,6 +394,7 @@ export function readSession(lines: string[]): SessionStats {
   const seen = new Set<string>();
   const callTurn = new Map<string, { output: number; counted: boolean }>(); // call id -> the message that generated it
   const writesByCall = new Set<string>(); // bash calls that write files from heredocs (bashWrites): saves, like write/edit
+  const fetchesByCall = new Map<string, { urls: string[]; toFile: boolean }>(); // bash calls that curl/wget pages
   for (const line of lines) {
     let e: any;
     try {
@@ -425,6 +430,10 @@ export function readSession(lines: string[]): SessionStats {
         calls.set(c.id, `${c.name}\0${stable(c.arguments)}`);
         callTurn.set(c.id, turn);
         if (c.name === 'bash' && bashWrites(c.arguments?.command).length) writesByCall.add(c.id);
+        if (c.name === 'bash') {
+          const f = fetchedUrls(c.arguments?.command);
+          if (f.urls.length) fetchesByCall.set(c.id, f);
+        }
         const body = c.name === 'bash' ? heredocBody(c.arguments?.command) : undefined;
         if (c.name === 'write' || c.name === 'edit' || body !== undefined) {
           const n = body !== undefined ? body.length : writtenChars(c.arguments);
@@ -455,6 +464,12 @@ export function readSession(lines: string[]): SessionStats {
         const key = `${call}\0${text}`;
         if (seen.has(key)) s.wastedRepeats++;
         else seen.add(key);
+      }
+      // A curl/wget read counts as opened when it succeeded with a page's worth of output, or saved the page to a file.
+      const fetched = fetchesByCall.get(m.toolCallId);
+      if (fetched && !m.isError && (fetched.toFile || text.trim().length >= 200)) {
+        for (const u of fetched.urls) s.openedUrls.push(citationKey(u));
+        s.curlPages += fetched.urls.length;
       }
       if (m.toolName === 'web_fetch') {
         const d = m.details ?? {};
@@ -602,6 +617,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.largestWrite = Math.max(r.largestWrite, s.largestWrite);
   r.bigWrites += s.bigWrites;
   r.bigResults += s.bigResults;
+  r.curlPages += s.curlPages;
   r.contextOverflows += s.contextOverflows;
   r.tasksAdded += s.tasksAdded;
   for (const t of s.turnThinking) r.maxTurnThinking = Math.max(r.maxTurnThinking, t);
@@ -916,6 +932,7 @@ export function renderStats(runs: RunStats[]): string {
   row('prompt cache hit', (r) => pct(r.total.cacheRead, r.total.cacheRead + r.total.input));
   // ok / not ok is the one split every run can make: older runs recorded only how many pages were ok.
   row('web pages ok / not ok', (r) => `${r.total.pages.ok} / ${notOk(r.total.pages)}`);
+  if (runs.some((r) => r.total.curlPages)) row('pages read with curl/wget', (r) => String(r.total.curlPages));
   for (const k of PAGE_OUTCOMES.filter((k) => k !== 'ok' && runs.some((r) => r.total.pages[k] > 0))) {
     row(`  not ok: ${k === 'unknown' ? 'reason n/a' : k}`, (r) => String(r.total.pages[k]));
   }
