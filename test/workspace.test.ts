@@ -163,6 +163,26 @@ test('savePatch after a merge conflict keeps the committed attempt, and it carri
   assert.equal(await ws.applyPatch('t3', p3!), true, 'a committed attempt carries forward');
 });
 
+test('saveStale: clears a dead daemon’s index.lock and aborts its rebase before saving; copies the files if git cannot diff', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-savestale'), slug: 'savestale', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes.md', 'an hour of notes\n');
+  const gitDir = sh(dir, 'git rev-parse --git-dir');
+  fs.writeFileSync(path.resolve(dir, gitDir, 'index.lock'), '');
+  const p = await ws.saveStale('t1', 1);
+  assert.ok(p && p.endsWith('t1-a1.patch'));
+  assert.match(fs.readFileSync(p!, 'utf8'), /an hour of notes/);
+  // A worktree git cannot read at all: the files are copied before createTaskWorktree deletes it.
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d2, 'draft.md', 'half a report\n');
+  fs.writeFileSync(path.join(d2, '.git'), 'gitdir: /nonexistent\n');
+  const copy = await ws.saveStale('t2', 1);
+  assert.ok(copy && copy.endsWith('t2-a1-files'));
+  assert.equal(fs.readFileSync(path.join(copy!, 'draft.md'), 'utf8'), 'half a report\n');
+  assert.ok(!fs.existsSync(path.join(copy!, '.git')));
+  assert.equal(await ws.saveStale('t9', 1), undefined, 'no worktree: nothing to save');
+});
+
 test('diff is truncated for verifier prompts', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

@@ -137,6 +137,8 @@ export class Orchestrator {
   /** A final verification was attempted (even if it produced no report): wrap-up must not repeat it. */
   private finalVerifyAttempted = false;
   private readonly hardStop = new AbortController();
+  /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
+  private readonly userStop = new AbortController();
   /** Fires when the run starts winding down: in-flight workers are steered to finish, the planner is dropped. */
   private readonly softStop = new AbortController();
   /** Per-task wrap-up signal: the endgame tells individual workers to save and finish. */
@@ -145,6 +147,8 @@ export class Orchestrator {
   private plannerStop?: AbortController;
   private endgameLogged = false;
   private endgamePlans = 0;
+  /** The running planner was started by the endgame (asked for a writer), not by planReason. */
+  private plannerForEndgame = false;
   private readonly evidence: Evidence;
 
   constructor(private d: LoopDeps) {
@@ -182,7 +186,13 @@ export class Orchestrator {
     // The work loop checks the STOP flag every tick, but final verification and the red team (up to ~40 min together)
     // run outside it: `ira stop --now` must work there too.
     const watch = setInterval(() => {
-      if (!this.hardStop.signal.aborted && store.stopRequested() && this.stopNow()) this.hardStop.abort();
+      if (!store.stopRequested()) return;
+      // A plain stop lets the current check finish and then wraps up (finishChecks looks at `stopping`); --now ends it.
+      this.stopping ??= 'stopped by user';
+      if (this.stopNow() && !this.userStop.signal.aborted) {
+        this.userStop.abort();
+        this.hardStop.abort();
+      }
     }, this.d.tickMs ?? 1000);
     try {
       try {
@@ -224,6 +234,7 @@ export class Orchestrator {
           if (reason) {
             if (eg) this.endgamePlans++;
             this.startPlanner(reason);
+            this.plannerForEndgame = !!eg;
           }
         }
       }
@@ -269,9 +280,8 @@ export class Orchestrator {
   }
 
   /**
-   * Pause until the model server answers again. The wait lasts as long as there is work time left (at least
-   * `pauseMaxMs`): a fixed 30 min ended runs with hours to go. STOP and the deadline are checked while waiting (the work
-   * loop is not ticking), so `ira stop` works and the report still lands on time. Sets `stopping` when it gives up.
+   * Pause until the model server answers again, for up to `pauseMaxMs`. STOP and the deadline are checked while waiting
+   * (the work loop is not ticking), so `ira stop` works and the report still lands on time. Sets `stopping` when it gives up.
    */
   private async awaitServer(): Promise<boolean> {
     const { cfg, store } = this.d;
@@ -289,7 +299,7 @@ export class Orchestrator {
     try {
       ok = this.d.waitServer
         ? await this.d.waitServer(signal)
-        : await waitForServer('', { maxMs: Math.max(cfg.server.pauseMaxMs, store.msUntilDeadline() - this.reserveMs()), pollMs: cfg.server.pollMs, signal, check: this.d.serverUp });
+        : await waitForServer('', { maxMs: cfg.server.pauseMaxMs, pollMs: cfg.server.pollMs, signal, check: this.d.serverUp });
     } finally {
       clearInterval(watch);
     }
@@ -366,6 +376,12 @@ export class Orchestrator {
     const writers = [...board.byStatus('pending').filter((t) => !doomed.has(t.id)), ...board.running()].filter(writes);
     if (writers.length === 0) {
       if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
+      // Starts are held below until a writer exists, so a planner started just before the endgame (up to its 20-min
+      // budget) would idle every slot: drop it, and the endgame planner is asked on the next tick.
+      if (this.planner && !this.plannerForEndgame && this.plannerStop && !this.plannerStop.signal.aborted) {
+        this.plannerStop.abort();
+        this.event('endgame_planner_dropped', { reason: 'no task writes the missing deliverables' });
+      }
       return {
         // Nothing new starts until the writer exists: a non-writer that took the free slot first would hold it while the
         // writer waits (it is steered to finish, but its finalize step and verification still take minutes).
@@ -429,6 +445,9 @@ export class Orchestrator {
     if (cfg.finalVerify.enabled) {
       store.update({ phase: 'final-verify' });
       const r = await this.finalVerify(this.declared, { signal: this.hardStop.signal });
+      // Stopped while checking: an aborted verification has no verdicts, which must not read as a pass, and neither the
+      // red team nor a reopen should follow. run() then wraps up as stopped.
+      if (this.stopping) return 'done';
       if (!r.ok && this.verifyRounds < cfg.finalVerify.maxFixRounds && this.timeForFixes()) {
         this.verifyRounds++;
         this.reopen(`FINAL VERIFICATION FAILED (round ${this.verifyRounds}). Fix these, then declare completion again:\n${r.problems.map((p) => `  - ${p}`).join('\n')}`);
@@ -491,7 +510,7 @@ export class Orchestrator {
           this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
           return { ok: problems.length === 0, problems };
         }
-        signal = AbortSignal.timeout(times.hardMs);
+        signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
         wallClockMs = times.budgetMs;
       }
       const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations);
@@ -653,15 +672,19 @@ export class Orchestrator {
       } finally {
         handle?.dispose();
         this.planner = undefined;
+        this.plannerForEndgame = false;
       }
     })();
   }
 
   // ---------------------------------------------------------------------------------- workers
   private startWorker(task: Task) {
-    const p = this.runTask(task)
+    const p: Promise<void> = this.runTask(task)
       .catch(async (err: any) => {
         this.event('task_crash', { id: task.id, error: String(err?.stack ?? err) });
+        // A crash after the attempt settled (pending again, or already running as a new attempt) must leave the task
+        // alone: the worktree may be the new attempt's.
+        if (this.running.get(task.id) !== p || this.d.board.get(task.id)?.status !== 'running') return void this.persist();
         // Keep the attempt's work before anything else: the next attempt carries the patch forward.
         const saved = await this.d.ws.saveStale(task.id, task.attempts).catch(() => undefined);
         if (saved) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(saved) });
@@ -670,7 +693,9 @@ export class Orchestrator {
         } catch { /* task already settled */ }
         this.persist();
       })
-      .finally(() => this.running.delete(task.id));
+      .finally(() => {
+        if (this.running.get(task.id) === p) this.running.delete(task.id);
+      });
     this.running.set(task.id, p);
   }
 
@@ -784,7 +809,9 @@ export class Orchestrator {
       }
       if (v.outcome === 'fail') {
         // A retry only helps if there is time for it; late in the run, keep the work and record the issues.
-        if (task.attempts < task.maxAttempts && this.timeForFixes()) {
+        // Nor for a task the endgame told to finish: its retry would never start (only writers may), and the writer can
+        // use its files.
+        if (task.attempts < task.maxAttempts && this.timeForFixes() && !soft?.aborted) {
           return this.failTask(task, `verifier rejected the work: ${v.issues[0]}`, v.issues.map((i) => `Reviewer: ${i}`), end);
         }
         res = { ...res, status: 'partial', followups: [...res.followups, ...v.issues.map((i) => `Unresolved reviewer issue: ${i}`)] };

@@ -200,8 +200,18 @@ export class Workspace {
   async saveStale(taskId: string, attempt: number): Promise<string | undefined> {
     const dir = this.taskDir(taskId);
     if (!fs.existsSync(dir)) return undefined;
+    // A daemon killed mid-git (changedFiles and diff run `git add -A`) leaves index.lock, and every later add fails.
+    const gitDir = (await git(dir, ['rev-parse', '--git-dir'], { allowFail: true })).stdout.trim();
+    if (gitDir) fs.rmSync(path.resolve(dir, gitDir, 'index.lock'), { force: true });
     await git(dir, ['rebase', '--abort'], { allowFail: true });
-    return this.savePatch(taskId, attempt).catch(() => undefined);
+    try {
+      return await this.savePatch(taskId, attempt);
+    } catch {
+      // git cannot diff it: keep the files themselves, since createTaskWorktree deletes the worktree next.
+      const copy = this.patchPath(taskId, attempt).replace(/\.patch$/, '-files');
+      fs.cpSync(dir, copy, { recursive: true, filter: (src) => path.basename(src) !== '.git' && path.basename(src) !== 'node_modules' });
+      return copy;
+    }
   }
 
   /** Commit everything in the task worktree. Returns the sha, or undefined if there was nothing to commit. */

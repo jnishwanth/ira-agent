@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { done, makeHarness, passAll, write, type Harness } from './helpers/harness.js';
+import { sleep } from './helpers/fake-agent.js';
 
 /** Fresh objects every time: final verification mutates criterion statuses in place. */
 const dod2 = () => [
@@ -544,8 +545,77 @@ test('`ira stop --now` during final verification stops it at once (the work loop
   });
   try {
     const t0 = Date.now();
-    await h.orch.run();
+    assert.equal(await h.orch.run(), 'stopped', 'an aborted verification is not a pass');
     assert.ok(Date.now() - t0 < 3000, `ended after ${Date.now() - t0} ms`);
+    assert.equal(h.store.meta.stopReason, 'stopped by user');
+    assert.ok(!h.store.meta.redTeam.ran, 'no red team after a stop');
+    assert.ok(fs.existsSync(h.store.paths.report));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a plain `ira stop` during final verification lets it finish, then wraps up as stopped without a red team', async () => {
+  let redTeams = 0;
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async (c) => {
+      fs.writeFileSync(h.store.paths.stopFlag, '');
+      await sleep(300);
+      return passAll(c);
+    },
+    redTeam: () => {
+      redTeams++;
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.equal(h.store.meta.stopReason, 'stopped by user');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass'], 'the check it was running finished');
+    assert.equal(redTeams, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('`ira stop --now` also ends wrap-up’s final verification, which runs on its own timeout', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 6000,
+    cfg: { wrapUp: { reserveMinMs: 5000, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 4000, finalVerifyMaxMs: 4000 }, budgets: { finalizeGraceMs: 150 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+      }
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async ({ agent }) => {
+      setTimeout(() => fs.writeFileSync(h.store.paths.stopFlag, 'now'), 200);
+      await agent.idle(6000);
+      return 'no-report' as const;
+    },
+  });
+  try {
+    const t0 = Date.now();
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.ok(Date.now() - t0 < 2500, `ended after ${Date.now() - t0} ms`);
     assert.ok(fs.existsSync(h.store.paths.report));
   } finally {
     h.cleanup();

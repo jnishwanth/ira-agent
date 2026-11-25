@@ -1260,32 +1260,39 @@ test('server pause: `ira stop` during it ends the run promptly, not after the pa
   }
 });
 
-test('server pause: with work time left the run waits past pauseMaxMs for the server to return', async () => {
-  const back = Date.now() + 600;
-  let calls = 0;
-  const h = await makeHarness({
-    workers: 1,
-    cfg: { server: { pauseMaxMs: 100, pollMs: 20 } },
-    serverUp: async () => Date.now() > back,
-    planner: (n, { board, store }) => {
-      if (n === 1) {
-        store.update({ dod: TEST_PLAN.dod });
-        board.add([task('needs model', { touches: ['out.txt'] })]);
-        return;
+test('server pause: by default the run waits out an outage (the old 30-min limit ended runs with hours left); a short pauseMaxMs gives up', async () => {
+  for (const pauseMaxMs of [undefined, 100]) {
+    const back = Date.now() + 600;
+    let calls = 0;
+    const h = await makeHarness({
+      workers: 1,
+      cfg: { server: { ...(pauseMaxMs ? { pauseMaxMs } : {}), pollMs: 20 } },
+      serverUp: async () => Date.now() > back,
+      planner: (n, { board, store }) => {
+        if (n === 1) {
+          store.update({ dod: TEST_PLAN.dod });
+          board.add([task('needs model', { touches: ['out.txt'] })]);
+          return;
+        }
+        return { declare: 'done' };
+      },
+      worker: (_t, cwd) => {
+        if (++calls === 1) return 'server-error';
+        write(cwd, 'out.txt', 'done');
+        return done();
+      },
+    });
+    try {
+      if (!pauseMaxMs) {
+        assert.equal(await h.orch.run(), 'completed');
+        assert.ok(h.events().some((e) => e.type === 'server_up'));
+      } else {
+        assert.equal(await h.orch.run(), 'stopped');
+        assert.match(h.store.meta.stopReason!, /model server unreachable for/);
       }
-      return { declare: 'done' };
-    },
-    worker: (_t, cwd) => {
-      if (++calls === 1) return 'server-error';
-      write(cwd, 'out.txt', 'done');
-      return done();
-    },
-  });
-  try {
-    assert.equal(await h.orch.run(), 'completed');
-    assert.ok(h.events().some((e) => e.type === 'server_up'));
-  } finally {
-    h.cleanup();
+    } finally {
+      h.cleanup();
+    }
   }
 });
 
@@ -1313,6 +1320,138 @@ test('resume after a dead daemon: the interrupted attempt’s uncommitted work i
     assert.ok(h.events().some((e) => e.type === 'stale_worktree_saved' && e.id === 't1'));
     assert.ok(h.events().some((e) => e.type === 'carry_forward' && e.applied === true));
     assert.match(fs.readFileSync(path.join(h.ws.wsDir, 'wip.md'), 'utf8'), /an hour of notes/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('endgame with no writer drops a planner that was already running, so the endgame planner is asked at once', async () => {
+  let normalAborted = false;
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 4000,
+    cfg: { maxAttempts: 1, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame from ~2.5 s
+    planner: async (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('synth', { touches: ['REPORT.md'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+      if (/ENDGAME/.test(prompt)) return void board.add([task('write report again', { touches: ['REPORT.md'] })]);
+      // A normal planner call ("no open tasks", after synth failed at ~1 s) that is still reading when the endgame starts.
+      const t0 = Date.now();
+      while (Date.now() - t0 < 3000 && !h.events().some((e) => e.type === 'endgame_planner_dropped')) await sleep(5);
+      normalAborted = h.events().some((e) => e.type === 'endgame_planner_dropped');
+    },
+    worker: async (t, cwd) => {
+      if (t.title === 'synth') {
+        await sleep(1000); // fails for good before the endgame
+        return done('nothing');
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.ok(normalAborted, 'the running planner was dropped');
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')), 'the endgame planner added a writer in time');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('endgame: a steered non-writer whose rushed review rejects it is kept as partial, so its files reach the writer', async () => {
+  let writerSawNotes = false;
+  const h: Harness = await makeHarness({
+    workers: 1,
+    // Early in a real endgame there is still "time for fixes" (more than the reserve + 10 min of work left), which is when
+    // a rejection used to queue a retry that could never start. So: 11 min of work left, an 11-min endgame that starts
+    // ~1.5 s in, and a run started 30 min ago (the endgame is at most 30% of the run).
+    deadlineMs: 11 * 60_000 + 1500,
+    cfg: { maxAttempts: 2, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, verifierGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 11 * 60_000, endgameFraction: 0, endgameMaxMs: 11 * 60_000 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+        board.add([task('research', { touches: ['notes.md'] }), task('synth', { touches: ['REPORT.md'], deps: ['t1'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.title === 'research') {
+        for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5);
+        write(cwd, 'notes.md', 'findings');
+        return done();
+      }
+      writerSawNotes = fs.existsSync(path.join(cwd, 'notes.md'));
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+    verifier: (t) => (t.title === 'research' ? { pass: false, issues: ['only two sources'] } : { pass: true }),
+  });
+  try {
+    h.store.update({ startedAt: new Date(Date.now() - 30 * 60_000).toISOString() });
+    await h.orch.run();
+    assert.ok(h.events().some((e) => e.type === 'endgame_steer' && e.id === 't1'), 'steered by the endgame');
+    const t1 = h.board.get('t1')!;
+    assert.equal(t1.status, 'done');
+    assert.equal(t1.result!.status, 'partial');
+    assert.ok(t1.result!.followups.some((f) => /only two sources/.test(f)));
+    assert.ok(writerSawNotes, 'the writer started with its notes on the branch');
+    assert.deepEqual(outcomes(h), ['t1:done', 't2:done'], 'no retry of the non-writer');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a crash in settle saves the attempt’s work for the retry; a crash after complete leaves the task done', async () => {
+  let attempts = 0;
+  let sawWip = false;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 2 },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([task('research', { touches: ['wip.md'] }), task('other', { touches: ['b.md'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'research') {
+        if (++attempts === 2) sawWip = fs.existsSync(path.join(cwd, 'wip.md'));
+        write(cwd, 'wip.md', `attempt ${attempts}`);
+      } else write(cwd, 'b.md', 'b');
+      return done();
+    },
+  });
+  try {
+    const ws = h.ws as any;
+    const changed = ws.changedFiles.bind(ws);
+    let threw = false;
+    ws.changedFiles = async (id: string) => {
+      if (id === 't1' && !threw) {
+        threw = true;
+        throw new Error('index.lock exists'); // an internal error after the worker wrote its files
+      }
+      return changed(id);
+    };
+    const remove = ws.removeTaskWorktree.bind(ws);
+    let removed = 0;
+    ws.removeTaskWorktree = async (id: string) => {
+      await remove(id);
+      if (id === 't2' && h.board.get('t2')?.status === 'done' && removed++ === 0) throw new Error('EACCES'); // after complete
+    };
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(h.events().some((e) => e.type === 'task_crash' && e.id === 't1'));
+    assert.ok(h.events().some((e) => e.type === 'stale_worktree_saved' && e.id === 't1'));
+    assert.ok(sawWip, 'the retry started from the crashed attempt’s files');
+    assert.ok(h.events().some((e) => e.type === 'task_crash' && e.id === 't2'));
+    assert.equal(h.board.get('t2')!.status, 'done', 'merged work is not turned back into a retry');
+    assert.equal(h.events().filter((e) => e.type === 'task_start' && e.id === 't2').length, 1);
   } finally {
     h.cleanup();
   }
