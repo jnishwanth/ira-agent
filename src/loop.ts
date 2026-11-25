@@ -65,7 +65,8 @@ export interface SessionFactory {
   redTeam(input: { cwd: string; prompt: string }): Promise<RedTeamHandle>;
   verifier(input: { task: Task; cwd: string; prompt: string }): Promise<VerifierHandle>;
   worker(input: { task: Task; cwd: string; prompt: string }): Promise<WorkerHandle>;
-  planner(input: { prompt: string; cwd: string }): Promise<PlannerHandle>;
+  /** `topup`: a plan exists already (not the first planning call). */
+  planner(input: { prompt: string; cwd: string; topup: boolean }): Promise<PlannerHandle>;
 }
 
 export function persistBoard(store: RunStore, board: Board): void {
@@ -142,6 +143,9 @@ export class Orchestrator {
   private plannerNotes: string[] = [];
   private plannerDirty = true;
   private emptyPlans = 0;
+  /** Attempts that left the board's running state (done, retry or failed; not requeued) since the planner last started:
+   * planAhead asks at most once per one. Counted at the board change, which comes before the task_end event. */
+  private finishedSincePlan = 0;
   private replannedForFailures = false;
   private declared?: string;
   private stopping?: string;
@@ -733,12 +737,17 @@ export class Orchestrator {
     // Queued = ready to start once conflicts clear. A slot idle only because a task runs alone is not a reason to
     // plan (that run called the planner 8 times with 9 tasks queued, and its follow-ups pushed the deliverable back).
     if (this.plannerDirty && board.ready().length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
+    // planAhead: plan while the last queued tasks still run, so the next free worker does not wait for the planner.
+    // Running on the board: a finished task stays in this.running through its cleanup, and then nothing runs.
+    if (cfg.planAhead && this.finishedSincePlan > 0 && board.byStatus('pending').length === 0 && board.byStatus('running').length > 0)
+      return `Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.${notes}`;
     return undefined;
   }
 
   private startPlanner(reason: string, forEndgame = false) {
     const { board, store, ws, factory } = this.d;
     this.plannerDirty = false;
+    this.finishedSincePlan = 0;
     this.plannerNotes = [];
     const liveBefore = board.byStatus('pending').length + this.running.size;
     const stop = (this.plannerStop = new AbortController());
@@ -750,7 +759,7 @@ export class Orchestrator {
       try {
         const snapshot = await ws.snapshot().catch(() => undefined);
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
-        handle = await factory.planner({ prompt, cwd: ws.wsDir });
+        handle = await factory.planner({ prompt, cwd: ws.wsDir, topup: store.meta.dod.length > 0 });
         this.recordSession('planner', handle);
         run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
@@ -976,6 +985,7 @@ export class Orchestrator {
       merged = ir.sha;
     }
     board.complete(task.id, res, merged);
+    this.finishedSincePlan++; // here, not at task_end: the next task may start (and planAhead ask) before that is logged
     this.persist(); // merged: a crash from here on must not run it again
     await ws.removeTaskWorktree(task.id);
     store.update({ consecutiveFailures: 0 });
@@ -1030,6 +1040,7 @@ export class Orchestrator {
     const patch = await ws.savePatch(task.id, task.attempts);
     await ws.removeTaskWorktree(task.id);
     const t = board.fail(task.id, reason, { feedback, consumeAttempt: !free });
+    this.finishedSincePlan++;
     if (t.status === 'failed') {
       store.update((m) => void (m.consecutiveFailures += 1));
       this.plannerDirty = true;

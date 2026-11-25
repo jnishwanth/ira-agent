@@ -223,7 +223,7 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
     session('preflight', [header(), assistant(-60_000, -30_000, { output: 30 })]); // before daemon_start: the user was still there
     const moved = '/somewhere/else/.ira/sessions'; // events keep absolute paths; the run folder has moved since
     const events = [
-      { ts: iso(0), type: 'daemon_start', thinking: { planner: { level: 'medium', budget: 8192 } }, model: { provider: 'splash', id: 'm' }, server: { version: 'Splash 1.7.0', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' } },
+      { ts: iso(0), type: 'daemon_start', thinking: { planner: { level: 'medium', budget: 8192 } }, experiments: { planAhead: true }, model: { provider: 'splash', id: 'm' }, server: { version: 'Splash 1.7.0', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' } },
       { ts: iso(1), type: 'session', role: 'planner', file: `${moved}/planner-1/x.jsonl` },
       { ts: iso(2), type: 'session', role: 'worker', id: 't1', attempt: 1, file: `${moved}/t1-a1/x.jsonl` },
       { ts: iso(3), type: 'session', id: 't2', file: `${moved}/t2-a1/x.jsonl` }, // an older run's event: workers only, no role
@@ -261,6 +261,8 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
 
     assert.equal(s.setup?.server?.version, 'Splash 1.7.0', 'the setup comes from daemon_start');
     assert.equal(s.setup?.thinking?.planner?.level, 'medium');
+    assert.deepEqual(s.setup?.experiments, { planAhead: true }, 'experiment switches come from daemon_start');
+    assert.match(renderStats([s]), /^experiments\s+planAhead$/m);
     assert.equal(s.setupChanged, false);
     fs.appendFileSync(p.events, JSON.stringify({ ts: iso(3_600_001), type: 'daemon_start', thinking: { planner: { level: 'high', budget: 8192 } } }) + '\n');
     assert.equal(collectRunStats(meta.runDir).setupChanged, true, 'a resumed daemon with other settings is flagged');

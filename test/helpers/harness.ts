@@ -64,6 +64,8 @@ export interface Harness {
   orch: Orchestrator;
   plannerCalls: number;
   plannerPrompts: string[];
+  /** Each planner call's `topup` (a plan existed already). */
+  plannerTopups: boolean[];
   workerPrompts: Map<string, string[]>;
   verifierPrompts: string[];
   finalPrompts: string[];
@@ -87,7 +89,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   o.seed?.(board, store);
   const journal = new Journal(store.paths);
 
-  const h = { plannerCalls: 0, plannerPrompts: [] as string[], workerPrompts: new Map<string, string[]>(), verifierPrompts: [] as string[], finalPrompts: [] as string[], redPrompts: [] as string[], maxConcurrent: 0 };
+  const h = { plannerCalls: 0, plannerPrompts: [] as string[], plannerTopups: [] as boolean[], workerPrompts: new Map<string, string[]>(), verifierPrompts: [] as string[], finalPrompts: [] as string[], redPrompts: [] as string[], maxConcurrent: 0 };
   let live = 0;
 
   const factory: SessionFactory = {
@@ -162,8 +164,9 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       });
       return { agent, guard: { finalizing: false }, verdict: () => verdict, sessionFile: () => `fake-${task.id}-verify-${call}.jsonl`, dispose() {} };
     },
-    async planner({ prompt }): Promise<PlannerHandle> {
+    async planner({ prompt, topup }): Promise<PlannerHandle> {
       h.plannerPrompts.push(prompt);
+      h.plannerTopups.push(topup);
       const call = ++h.plannerCalls;
       let declared: string | undefined;
       let acted = false;
@@ -204,6 +207,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     orch,
     get plannerCalls() { return h.plannerCalls; },
     get plannerPrompts() { return h.plannerPrompts; },
+    get plannerTopups() { return h.plannerTopups; },
     get workerPrompts() { return h.workerPrompts; },
     get verifierPrompts() { return h.verifierPrompts; },
     get finalPrompts() { return h.finalPrompts; },

@@ -42,6 +42,18 @@ export interface IraConfig {
   redTeam: { enabled: boolean; maxFixTasks: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   failurePolicy: { replanAfter: number; wrapUpAfter: number };
   /**
+   * Experiment (off by default): also ask the planner when a task has finished since it last ran, nothing is pending and
+   * tasks are still running, so the next free worker finds work instead of waiting for a planner call. At most one call
+   * per finished task.
+   */
+  planAhead: boolean;
+  /**
+   * Experiment (unset by default): the thinking for planner calls made once a plan exists (top-ups; the first plan keeps
+   * `thinking.planner`). On a template that puts the level in the system prompt (Qwen3.8), top-up sessions then share
+   * a second prompt prefix, so the first top-up misses the prefix cache.
+   */
+  plannerTopupThinking?: RoleThinking;
+  /**
    * `workerGraceMs`: once wrap-up starts, in-flight workers are told to finish; after this long they are cut off and finalized.
    * `hardStopMs`: everything still running is aborted this long before the deadline.
    * `finalVerify{Fraction,MinMs,MaxMs}`: the wrap-up verification's window, clamp(fraction × run, min, max). It ends with a
@@ -113,6 +125,9 @@ export const DEFAULT_CONFIG: IraConfig = {
   finalVerify: { enabled: true, maxFixRounds: 2, budgets: { outputTokens: 15_000, toolCalls: 40, wallClockMs: 15 * 60_000 } },
   redTeam: { enabled: true, maxFixTasks: 3, budgets: { outputTokens: 20_000, toolCalls: 40, wallClockMs: 20 * 60_000 } },
   failurePolicy: { replanAfter: 5, wrapUpAfter: 8 },
+  // Both A/B'd on 3 h runs (user decision, Nov 25): worker slots sat idle 21% of the time while the planner ran, and the
+  // planner took 19-27% of all output on 3 h runs, mostly top-ups adding 1-3 tasks each.
+  planAhead: false,
   // finalVerifyMinMs 11 min = the 8 min of checking runs had before + the 3-min graceful stop (run A's last turn took 2.4 min).
   // finalVerifyFraction 0.04 (chosen with the user, Nov 24) grows the window with the run: 8 h -> 19 min, 12 h -> 29 min.
   // finalVerifyMaxMs 30 min: a cap so a day-long run does not spend an hour verifying; no final verification so far needed more
@@ -161,6 +176,8 @@ export function deepMerge<T>(base: T, over: unknown): T {
  */
 export function thinkingOverrides(cfg: IraConfig): string[] {
   const out: string[] = [];
+  if (cfg.planAhead) out.push('planAhead=true (default false)');
+  if (cfg.plannerTopupThinking) out.push(`planner top-up level=${cfg.plannerTopupThinking.level} budget=${cfg.plannerTopupThinking.budget} (default: as the planner)`);
   for (const role of Object.keys(DEFAULT_CONFIG.thinking) as Role[]) {
     const d = DEFAULT_CONFIG.thinking[role];
     const c = cfg.thinking[role];
@@ -183,6 +200,10 @@ export function validateConfig(c: IraConfig): string[] {
   for (const k of ['endgameMinMs', 'endgameMaxMs'] as const) if (!num(c.wrapUp[k], 0)) errs.push(`wrapUp.${k} must be a number >= 0`);
   if (!num(c.wrapUp.endgameFraction, 0, 0.3)) errs.push('wrapUp.endgameFraction must be a number in [0, 0.3]');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
+  if (typeof c.planAhead !== 'boolean') errs.push('planAhead must be true or false');
+  const top = c.plannerTopupThinking;
+  if (top !== undefined && (!['minimal', 'low', 'medium', 'high'].includes(top?.level) || !(typeof top?.budget === 'number' && top.budget > 0)))
+    errs.push('plannerTopupThinking must be { level: minimal|low|medium|high, budget: > 0 }');
   const w = c.wrapUp;
   // A window no longer than the graceful stop leaves the final verifier no time to check anything. (Before Nov 24,
   // finalVerifyMaxMs capped only the checking time; an old 8-min value is still valid: 5 min checking + the 3-min stop.)

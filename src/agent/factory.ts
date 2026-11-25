@@ -88,7 +88,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
       return { agent: session, guard: guard.state, findings: () => sink.findings, notChecked: () => sink.notChecked, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
-    async planner({ cwd }) {
+    async planner({ cwd, topup }) {
       const ctx: PlannerCtx = { board: run.board, store: run.store, persist: run.persist, declared: {}, actions: { count: 0 } };
       // While finalizing, the planner may still make its board edits: with the default (finish_task) it could add nothing.
       const guard = makeGuard({ root: cwd, denyBash, finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT });
@@ -101,6 +101,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         extensions: [guard.extension],
         web: false,
         name: `planner-${Date.now()}`,
+        thinking: topup ? env.cfg.plannerTopupThinking : undefined,
       });
       return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },

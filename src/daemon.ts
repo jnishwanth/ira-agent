@@ -30,12 +30,15 @@ export async function runDaemon(runDir: string): Promise<number> {
   const sleepOn = sleepManager.start(true);
   // What this daemon runs with. Recorded on every daemon start, not once per run: a resumed daemon reloads
   // config.json and may find a different Splash (it was upgraded between runs once, unrecorded).
+  // Experiments only when on, so a run without them records what it always did.
+  const experiments = { ...(cfg.planAhead ? { planAhead: true } : {}), ...(cfg.plannerTopupThinking ? { plannerTopupThinking: cfg.plannerTopupThinking } : {}) };
   const setup = await (async () => {
+    const recorded = { thinking: cfg.thinking, ...(Object.keys(experiments).length ? { experiments } : {}) };
     try {
       const model = resolveModel(cfg);
-      return { thinking: cfg.thinking, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id, { engineHint: model.provider }) };
+      return { ...recorded, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id, { engineHint: model.provider }) };
     } catch {
-      return { thinking: cfg.thinking };
+      return recorded;
     }
   })();
   journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version, ...setup });

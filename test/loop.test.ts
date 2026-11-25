@@ -1782,3 +1782,74 @@ test('endgame ends once the main deliverable exists: notes still missing do not 
     h.cleanup();
   }
 });
+
+test('planAhead: a finished task with nothing pending and a task still running asks the planner then, once per finished task; off by default', async () => {
+  for (const planAhead of [false, true]) {
+    const seen: string[] = []; // the board at each plan-ahead call
+    const h = await makeHarness({
+      workers: 2,
+      cfg: { planAhead },
+      planner: (n, { board, store, prompt }) => {
+        if (/Nothing is queued behind/.test(prompt)) seen.push(`done ${board.byStatus('done').map((t) => t.id)} running ${board.byStatus('running').map((t) => t.id)}`);
+        if (n === 1) {
+          store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
+          board.add([task('quick', { touches: ['q'] }), task('slow', { touches: ['s'] })]);
+          return;
+        }
+        if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
+        if (n === 2 && planAhead) board.add([task('next', { touches: ['n'] })]); // planned while "slow" runs
+      },
+      worker: async (t, cwd) => {
+        await sleep(t.title === 'slow' ? 400 : 20);
+        write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
+        return done(t.title);
+      },
+    });
+    try {
+      assert.equal(await h.orch.run(), 'completed');
+      if (!planAhead) {
+        assert.deepEqual(seen, [], 'off: no plan-ahead calls');
+        const order = h.events().filter((e) => e.type === 'planner_start' || e.type === 'task_end').map((e) => (e.type === 'task_end' ? `end:${e.id}` : 'plan'));
+        assert.deepEqual(order, ['plan', 'end:t1', 'end:t2', 'plan'], 'off: the planner waits for the board to empty');
+      } else {
+        // t1 done -> plan (adds t3) -> t3 done -> plan (adds nothing) -> t2 done -> the board is empty: plan (declares).
+        // Not one call per tick, and none once the last task is done (it is still being cleaned up then).
+        assert.deepEqual(seen, ['done t1 running t2', 'done t1,t3 running t2']);
+        assert.equal(h.plannerCalls, 4);
+        assert.deepEqual(h.plannerTopups, [false, true, true, true], 'every call once a plan exists is a top-up');
+      }
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('planAhead: work still pending (waiting on a running task) is not a dry queue', async () => {
+  const seen: string[][] = []; // what was pending at each plan-ahead call
+  const h = await makeHarness({
+    workers: 2,
+    cfg: { planAhead: true },
+    planner: (n, { board, store, prompt }) => {
+      if (/Nothing is queued behind/.test(prompt)) seen.push(board.byStatus('pending').map((t) => t.id));
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
+        board.add([task('quick', { touches: ['q'] }), task('slow', { touches: ['s'] }), task('after slow', { touches: ['a'], deps: ['t2'] })]);
+        return;
+      }
+      if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
+    },
+    worker: async (t, cwd) => {
+      await sleep(t.title === 'slow' ? 300 : t.title === 'after slow' ? 150 : 20);
+      write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
+      return done(t.title);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    // t1 ends while t3 waits for t2: no call. t2 ends and t3 runs with nothing behind it: one call (for two finished
+    // tasks). (Not checked by event order: a task's task_end is logged after its merge, when the next may have started.)
+    assert.deepEqual(seen, [[]], 'one plan-ahead call, made when nothing was pending');
+  } finally {
+    h.cleanup();
+  }
+});

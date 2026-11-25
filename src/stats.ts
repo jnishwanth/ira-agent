@@ -60,6 +60,8 @@ export interface Level {
 /** What a daemon ran with, from its `daemon_start` event. Runs from before this was recorded have none. */
 export interface RunSetup {
   thinking?: Partial<Record<Role, { level: string; budget: number }>>;
+  /** Experiment switches that were on (config planAhead, plannerTopupThinking). */
+  experiments?: { planAhead?: boolean; plannerTopupThinking?: { level: string; budget: number } };
   model?: { provider: string; id: string };
   server?: { engine?: string; version?: string; contextLength?: number; efforts?: string[]; defaultEffort?: string };
 }
@@ -663,7 +665,7 @@ function daemonWindows(events: any[], alive: boolean, now: number): Interval[] {
  * A daemon that started while Splash was still loading records no efforts; that is not a change.
  */
 function sameSetup(a: RunSetup, b: RunSetup): boolean {
-  if (stable(a.thinking) !== stable(b.thinking) || stable(a.model) !== stable(b.model)) return false;
+  if (stable(a.thinking) !== stable(b.thinking) || stable(a.model) !== stable(b.model) || stable(a.experiments ?? {}) !== stable(b.experiments ?? {})) return false;
   for (const key of ['engine', 'version', 'contextLength', 'efforts', 'defaultEffort'] as const) {
     const x = a.server?.[key];
     const y = b.server?.[key];
@@ -782,6 +784,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     .filter((e) => e.type === 'daemon_start' && e.thinking)
     .map((e): RunSetup => ({
       thinking: e.thinking,
+      experiments: e.experiments,
       model: e.model,
       server: e.server,
     }));
@@ -838,6 +841,12 @@ export function renderStats(runs: RunStats[]): string {
   row('server', (r) => r.setup?.server?.version ?? r.setup?.server?.engine ?? 'n/a');
   row('model', (r) => (r.setup?.model?.id ? clip(r.setup.model.id.replace(/^.*\//, ''), 30) : 'n/a'));
   row('context window', (r) => (r.setup?.server?.contextLength ? `${Math.round(r.setup.server.contextLength / 1024)}k` : 'n/a'));
+  if (runs.some((r) => r.setup?.experiments))
+    row('experiments', (r) => {
+      const x = r.setup?.experiments;
+      const on = [x?.planAhead ? 'planAhead' : '', x?.plannerTopupThinking ? `top-up ${x.plannerTopupThinking.level}/${x.plannerTopupThinking.budget}` : ''].filter(Boolean);
+      return on.length ? on.join(', ') : 'none';
+    });
   if (runs.some((r) => r.setupChanged))
     row('setup changed on resume', (r) => (r.setupChanged ? 'yes' : 'no'));
   row('wall clock', (r) =>

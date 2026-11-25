@@ -293,3 +293,16 @@ test('validateConfig rejects endgame settings that would turn the endgame on for
   assert.ok(bad({ endgameMaxMs: -1 }).some((e) => /endgameMaxMs/.test(e)));
   assert.ok(bad({ endgameTaskFactor: -1 }).some((e) => /endgameTaskFactor/.test(e)));
 });
+
+test('experiments: planAhead and plannerTopupThinking are validated, and named at start when on', () => {
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  assert.equal(cfg.planAhead, false);
+  assert.equal(cfg.plannerTopupThinking, undefined);
+  assert.deepEqual(validateConfig(cfg), []);
+  assert.deepEqual(validateConfig({ ...cfg, planAhead: 'yes' as any }), ['planAhead must be true or false']);
+  for (const bad of [{ level: 'max', budget: 4096 }, { level: 'medium', budget: '8192' }, { level: 'medium' }])
+    assert.equal(validateConfig({ ...cfg, plannerTopupThinking: bad as any }).length, 1, JSON.stringify(bad));
+  const on = { ...cfg, planAhead: true, plannerTopupThinking: { level: 'medium' as const, budget: 8192 } };
+  assert.deepEqual(validateConfig(on), []);
+  assert.deepEqual(thinkingOverrides(on), ['planAhead=true (default false)', 'planner top-up level=medium budget=8192 (default: as the planner)']);
+});
