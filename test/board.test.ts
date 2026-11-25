@@ -302,3 +302,15 @@ test('cannotStart: pending tasks behind a failed or cancelled dependency, transi
   assert.deepEqual(b.cannotStart().map((t) => t.id), ['t2', 't3'], 'qa directly, polish through qa');
   assert.deepEqual(b.blocked().map((t) => t.id), ['t2'], 'blocked() stays direct');
 });
+
+test('update rejects a dependency that would create a cycle (direct or transitive), and names it', () => {
+  const b = new Board();
+  b.add([nt('a')]);
+  b.add([nt('b', { deps: ['t1'] })]);
+  b.add([nt('c', { deps: ['t2'] })]);
+  assert.throws(() => b.update('t1', { deps: ['t2'] }), /dependency t2 would create a cycle: t1 → t2 → t1/);
+  assert.throws(() => b.update('t1', { deps: ['t3'] }), /cycle: t1 → t3 → t2 → t1/);
+  assert.deepEqual(b.get('t1')!.deps, [], 'nothing changed');
+  b.update('t3', { deps: ['t1', 't2'] }); // a diamond is fine
+  assert.deepEqual(b.get('t3')!.deps, ['t1', 't2']);
+});

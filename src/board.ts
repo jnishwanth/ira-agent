@@ -327,9 +327,27 @@ export class Board {
     if (patch.deps) {
       const unknown = patch.deps.filter((d) => !this.tasks.has(d) || d === id);
       if (unknown.length) throw new Error(`invalid dependency id(s) ${unknown.join(', ')}`);
+      // A cycle never shows as blocked or doomed: its tasks just never start, and with nothing else to run the run
+      // "stalls" with time left. Only update can close one (add takes deps on existing tasks only).
+      for (const d of patch.deps) {
+        const loop = this.pathTo(d, id);
+        if (loop) throw new Error(`dependency ${d} would create a cycle: ${id} → ${loop.join(' → ')}`);
+      }
     }
     Object.assign(t, patch, patch.touches ? { touches: normTouches(patch.touches) } : {});
     return t;
+  }
+
+  /** A dependency path from `from` to `to` (inclusive), or undefined if `from` does not (transitively) depend on `to`. */
+  private pathTo(from: string, to: string, seen = new Set<string>()): string[] | undefined {
+    if (from === to) return [to];
+    if (seen.has(from)) return undefined;
+    seen.add(from);
+    for (const d of this.tasks.get(from)?.deps ?? []) {
+      const rest = this.pathTo(d, to, seen);
+      if (rest) return [from, ...rest];
+    }
+    return undefined;
   }
 
   private must(id: string): Task {

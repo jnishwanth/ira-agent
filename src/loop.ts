@@ -341,6 +341,9 @@ export class Orchestrator {
     if (writers.length === 0) {
       if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
       return {
+        // Nothing new starts until the writer exists: a non-writer that took the free slot first would hold it while the
+        // writer waits (it is steered to finish, but its finalize step and verification still take minutes).
+        only: () => false,
         planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
       };
     }

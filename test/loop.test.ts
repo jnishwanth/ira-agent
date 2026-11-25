@@ -233,6 +233,8 @@ test('merge conflict between concurrent tasks: loser retries on the new base WIT
     assert.match(shared, /t1-line/);
     assert.match(shared, /t2-line-attempt2/);
     assert.match(h.workerPrompts.get('t2')![1], /conflicted with work merged in the meantime \(files: shared\.txt\)/);
+    // The conflicted attempt was already committed; its work is saved (not empty) and the retry is pointed at it.
+    assert.match(h.workerPrompts.get('t2')![1], /previous attempt's (changes are already in this checkout|work is saved at \S*t2-a1\.patch)/);
   } finally {
     h.cleanup();
   }
@@ -1185,7 +1187,9 @@ test('endgame: a review task touching the missing deliverable is not its writer,
   try {
     await h.orch.run();
     assert.ok(h.plannerPrompts.some((p) => /ENDGAME/.test(p)), 'the planner was asked for a writer');
-    // Not asserted: that the new writer runs. The review still takes the free slot while the planner adds the writer (non-writers may start when no writer exists yet): a separate gap, logged in SESSION.md.
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')), 'the new writer delivered the report');
+    const starts = h.events().filter((e) => e.type === 'task_start').map((e) => e.id);
+    assert.ok(starts.indexOf('t3') < starts.indexOf('t2') || !starts.includes('t2'), `the review did not take the slot before the writer: ${starts}`);
   } finally {
     h.cleanup();
   }
