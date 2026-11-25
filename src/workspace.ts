@@ -161,6 +161,11 @@ export class Workspace {
     return path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
   }
 
+  /** Where saveStale copies an attempt's files when git cannot diff its worktree. */
+  filesCopyPath(taskId: string, attempt: number): string {
+    return path.join(this.attemptsDir, `${taskId}-a${attempt}-files`);
+  }
+
   /**
    * Apply a saved attempt patch to the task's worktree (uncommitted, like the worker's own edits). Falls back to a
    * three-way apply when the run branch moved; on failure the worktree is left clean. Returns whether it applied.
@@ -201,16 +206,31 @@ export class Workspace {
     const dir = this.taskDir(taskId);
     if (!fs.existsSync(dir)) return undefined;
     // A daemon killed mid-git (changedFiles and diff run `git add -A`) leaves index.lock, and every later add fails.
+    // Only this worktree's own lock (never an enclosing repo's, if its .git file is gone), and only a stale one: a git
+    // command still running would hold it for seconds, not half a minute.
     const gitDir = (await git(dir, ['rev-parse', '--git-dir'], { allowFail: true })).stdout.trim();
-    if (gitDir) fs.rmSync(path.resolve(dir, gitDir, 'index.lock'), { force: true });
+    const lock = gitDir ? path.resolve(dir, gitDir, 'index.lock') : '';
+    if (lock && /[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]index\.lock$/.test(lock)) {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) fs.rmSync(lock, { force: true });
+      } catch {
+        // no lock
+      }
+    }
     await git(dir, ['rebase', '--abort'], { allowFail: true });
     try {
       return await this.savePatch(taskId, attempt);
     } catch {
-      // git cannot diff it: keep the files themselves, since createTaskWorktree deletes the worktree next.
-      const copy = this.patchPath(taskId, attempt).replace(/\.patch$/, '-files');
-      fs.cpSync(dir, copy, { recursive: true, filter: (src) => path.basename(src) !== '.git' && path.basename(src) !== 'node_modules' });
-      return copy;
+      // git cannot diff it: keep the files themselves, since createTaskWorktree deletes the worktree next. Never throws:
+      // a failed copy must not cost the task an attempt. Dependency and cache folders are left out (they can be huge).
+      const copy = this.filesCopyPath(taskId, attempt);
+      const skip = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.cache', 'target']);
+      try {
+        await fs.promises.cp(dir, copy, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
+        return copy;
+      } catch {
+        return undefined;
+      }
     }
   }
 

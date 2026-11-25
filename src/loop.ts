@@ -188,7 +188,8 @@ export class Orchestrator {
     const watch = setInterval(() => {
       if (!store.stopRequested()) return;
       // A plain stop lets the current check finish and then wraps up (finishChecks looks at `stopping`); --now ends it.
-      this.stopping ??= 'stopped by user';
+      // In wrap-up the outcome is already decided: only --now matters there.
+      if (store.meta.phase !== 'wrap-up') this.stopping ??= 'stopped by user';
       if (this.stopNow() && !this.userStop.signal.aborted) {
         this.userStop.abort();
         this.hardStop.abort();
@@ -233,8 +234,7 @@ export class Orchestrator {
           const reason = eg ? eg.planReason : this.planReason();
           if (reason) {
             if (eg) this.endgamePlans++;
-            this.startPlanner(reason);
-            this.plannerForEndgame = !!eg;
+            this.startPlanner(reason, !!eg);
           }
         }
       }
@@ -454,7 +454,7 @@ export class Orchestrator {
         return 'reopened';
       }
     }
-    if (cfg.redTeam.enabled && !store.meta.redTeam.ran && this.timeForFixes()) {
+    if (cfg.redTeam.enabled && !store.meta.redTeam.ran && !this.stopping && this.timeForFixes()) {
       store.update({ phase: 'red-team' });
       const added = await this.redTeam();
       if (added > 0) {
@@ -586,6 +586,8 @@ export class Orchestrator {
       store.addTokens(run.usage.input, run.usage.output);
       const findings = handle.findings() ?? [];
       this.event('red_team', { reason: run.reason, findings: findings.map((f) => `${f.severity}:${f.title}`), tokens: run.usage.output });
+      // Stopped by the user before it reported: its (missing) findings are not a clean bill.
+      if (this.stopping && !handle.findings()) store.update((m) => void (m.redTeam.stopped = true));
       const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
       const added = board.add(
         material.map((f) => ({
@@ -631,12 +633,13 @@ export class Orchestrator {
     return undefined;
   }
 
-  private startPlanner(reason: string) {
+  private startPlanner(reason: string, forEndgame = false) {
     const { board, store, ws, factory } = this.d;
     this.plannerDirty = false;
     this.plannerNotes = [];
     const liveBefore = board.byStatus('pending').length + this.running.size;
     const stop = (this.plannerStop = new AbortController());
+    this.plannerForEndgame = forEndgame;
     this.event('planner_start', { reason: reason.split('\n')[0] });
     this.planner = (async () => {
       let handle: PlannerHandle | undefined;
@@ -739,14 +742,21 @@ export class Orchestrator {
   }
 
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
-  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string } | undefined> {
+  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; files?: boolean } | undefined> {
     const { ws } = this.d;
     for (let a = task.attempts; a >= 1; a--) {
       const patch = ws.patchPath(task.id, a);
-      if (!fs.existsSync(patch)) continue;
-      const applied = await ws.applyPatch(task.id, patch);
-      this.event('carry_forward', { id: task.id, patch: path.basename(patch), applied });
-      return { applied, patch };
+      if (fs.existsSync(patch)) {
+        const applied = await ws.applyPatch(task.id, patch);
+        this.event('carry_forward', { id: task.id, patch: path.basename(patch), applied });
+        return { applied, patch };
+      }
+      // saveStale's fallback when git could not diff a leftover worktree: the files themselves, for the worker to reuse.
+      const files = ws.filesCopyPath(task.id, a);
+      if (fs.existsSync(files)) {
+        this.event('carry_forward', { id: task.id, patch: path.basename(files), applied: false });
+        return { applied: false, patch: files, files: true };
+      }
     }
     return undefined;
   }

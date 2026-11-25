@@ -621,3 +621,49 @@ test('`ira stop --now` also ends wrap-up’s final verification, which runs on i
     h.cleanup();
   }
 });
+
+test('`ira stop` during the red team: its findings do not reopen the run; --now records it as stopped, not clean', async () => {
+  for (const now of [false, true]) {
+    const h = await makeHarness({
+      workers: 1,
+      planner: (n, { board, store }) => {
+        if (n === 1) {
+          store.update({ dod: dod2() });
+          board.add([task('make out', { touches: ['out.txt'] })]);
+          return;
+        }
+        return { declare: 'done' };
+      },
+      worker: (_t, cwd) => {
+        write(cwd, 'out.txt', 'ready');
+        return done();
+      },
+      finalVerifier: passAll,
+      redTeam: async ({ agent }) => {
+        fs.writeFileSync(h.store.paths.stopFlag, now ? 'now' : '');
+        if (now) {
+          await agent.idle(6000);
+          return 'no-report' as const;
+        }
+        await sleep(300); // the watcher sees the flag while the red team is still working
+        return [finding('Crashes on empty input', 'high')];
+      },
+    });
+    try {
+      const t0 = Date.now();
+      assert.equal(await h.orch.run(), 'stopped', `now=${now}`);
+      assert.ok(Date.now() - t0 < 3000);
+      assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'), 'no fix task ran');
+      const report = fs.readFileSync(h.store.paths.report, 'utf8');
+      if (now) {
+        assert.equal(h.store.meta.redTeam.stopped, true);
+        assert.match(report, /\*\*Red team:\*\* stopped by the user before it reported/);
+      } else {
+        assert.doesNotMatch(report, /\*\*Red team:\*\* stopped/);
+        assert.equal(h.finalPrompts.length, 1, 'wrap-up does not verify a stopped run again');
+      }
+    } finally {
+      h.cleanup();
+    }
+  }
+});

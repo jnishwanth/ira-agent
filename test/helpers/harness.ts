@@ -27,7 +27,7 @@ export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; c
 /** `text` is the message the fake received (the first prompt, or with `finalVerifierHearsAll` also the steer/finalize/nudge texts). */
 export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
 export type RedTeamOutcome = Finding[] | { findings: Finding[]; notChecked: string[] } | 'no-report';
-export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string }) => Promise<RedTeamOutcome> | RedTeamOutcome;
+export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<RedTeamOutcome> | RedTeamOutcome;
 
 /** A final-verifier script that passes every criterion. */
 export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.dod.map((d) => ({ id: d.id, status: 'pass' as const, evidence: `verified ${d.id}` })) });
@@ -136,7 +136,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       let notChecked: string[] | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return;
-        const out = await o.redTeam!({ call, prompt, cwd });
+        const out = await o.redTeam!({ call, prompt, cwd, agent: ag });
         ag.tool();
         ag.turn(40);
         if (Array.isArray(out)) findings = out;

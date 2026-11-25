@@ -168,9 +168,17 @@ test('saveStale: clears a dead daemon’s index.lock and aborts its rebase befor
   const dir = await ws.createTaskWorktree('t1');
   write(dir, 'notes.md', 'an hour of notes\n');
   const gitDir = sh(dir, 'git rev-parse --git-dir');
-  fs.writeFileSync(path.resolve(dir, gitDir, 'index.lock'), '');
-  const p = await ws.saveStale('t1', 1);
-  assert.ok(p && p.endsWith('t1-a1.patch'));
+  const lock = path.resolve(dir, gitDir, 'index.lock');
+  // A fresh lock may belong to a git command still running: left alone, so git cannot diff and the files are copied.
+  fs.writeFileSync(lock, '');
+  const fresh = await ws.saveStale('t1', 1);
+  assert.ok(fresh && fresh.endsWith('t1-a1-files'), String(fresh));
+  assert.ok(fs.existsSync(lock));
+  // A stale one (a dead daemon's) is removed and the work saved as a patch.
+  const old = (Date.now() - 60_000) / 1000;
+  fs.utimesSync(lock, old, old);
+  const p = await ws.saveStale('t1', 2);
+  assert.ok(p && p.endsWith('t1-a2.patch'));
   assert.match(fs.readFileSync(p!, 'utf8'), /an hour of notes/);
   // A worktree git cannot read at all: the files are copied before createTaskWorktree deletes it.
   const d2 = await ws.createTaskWorktree('t2');

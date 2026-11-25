@@ -193,10 +193,11 @@ export function renderReport(input: ReportInput): string {
     out.push(`- **${t.id} ${t.title}**: ${t.error ?? 'failed'}`);
     const last = t.feedback.at(-1);
     if (last && last !== t.error) out.push(`  - last feedback: ${last.replace(/\n/g, ' ').slice(0, 300)}`);
-    out.push(`  - partial work (if any): \`.ira/attempts/${t.id}-a*.patch\``);
+    out.push(`  - partial work (if any): \`.ira/attempts/${t.id}-a*.patch\` (or \`${t.id}-a*-files/\`)`);
   }
   if (blockedOrCancelled.length) out.push(`\nCancelled: ${blockedOrCancelled.map((t) => `${t.id} ${t.title}`).join('; ')}`);
 
+  if (meta.redTeam.stopped) out.push('', '**Red team:** stopped by the user before it reported; it found nothing only because it did not finish.');
   if (meta.redTeam.findings.length || meta.redTeam.notChecked?.length) {
     h('Red-team findings');
     for (const f of meta.redTeam.findings) out.push(`- ${f.trim()}`);

@@ -1456,3 +1456,30 @@ test('a crash in settle saves the attempt’s work for the retry; a crash after 
     h.cleanup();
   }
 });
+
+test('resume with a leftover worktree git cannot read: its files are copied and the rerun is pointed at them', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { store }) => {
+      if (n === 1) return void store.update({ dod: TEST_PLAN.dod });
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.md', 'finished');
+      return done();
+    },
+  });
+  try {
+    h.board.add([task('long research', { touches: ['wip.md', 'out.md'] })]);
+    h.board.start('t1');
+    const dir = await h.ws.createTaskWorktree('t1');
+    write(dir, 'wip.md', 'an hour of notes');
+    fs.writeFileSync(path.join(dir, '.git'), 'gitdir: /nonexistent\n'); // the daemon died and left it unreadable
+    assert.equal(await h.orch.run(), 'completed');
+    const copy = h.ws.filesCopyPath('t1', 1);
+    assert.equal(fs.readFileSync(path.join(copy, 'wip.md'), 'utf8'), 'an hour of notes');
+    assert.match(h.workerPrompts.get('t1')![0], new RegExp(`files were saved to ${copy.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`));
+  } finally {
+    h.cleanup();
+  }
+});
