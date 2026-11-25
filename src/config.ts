@@ -71,6 +71,8 @@ export interface IraConfig {
     endgameMinMs: number;
     endgameFraction: number;
     endgameMaxMs: number;
+    /** The endgame lasts at least this many times the median duration of the tasks done so far (a slow setup's synthesis). */
+    endgameTaskFactor: number;
   };
   server: { pauseMaxMs: number; pollMs: number };
   /** Path of the pi web extension providing web_search/web_fetch. */
@@ -115,7 +117,9 @@ export const DEFAULT_CONFIG: IraConfig = {
   // finalVerifyFraction 0.04 (chosen with the user, Nov 24) grows the window with the run: 8 h -> 19 min, 12 h -> 29 min.
   // finalVerifyMaxMs 30 min: a cap so a day-long run does not spend an hour verifying; no final verification so far needed more
   // than its 8 min to check. verifierGraceMs 60 s: the value the task verifier's wrap-up grace always had (was inline in loop.ts).
-  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyFraction: 0.04, finalVerifyMinMs: 11 * 60_000, finalVerifyMaxMs: 30 * 60_000, finalVerifyMarginMs: 2 * 60_000, verifierGraceMs: 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000 },
+  // endgameTaskFactor 1.5: the synthesis takes about as long as a research task, plus room to start it; kapitsa-qwen's tasks
+  // took 20-30 min (Splash 11-19), so its fixed 25-min endgame was shorter than one task (Nov 25).
+  wrapUp: { reserveMinMs: 15 * 60_000, reserveFraction: 0.05, workerGraceMs: 3 * 60_000, hardStopMs: 3 * 60_000, finalVerifyFraction: 0.04, finalVerifyMinMs: 11 * 60_000, finalVerifyMaxMs: 30 * 60_000, finalVerifyMarginMs: 2 * 60_000, verifierGraceMs: 60_000, endgameMinMs: 25 * 60_000, endgameFraction: 0.15, endgameMaxMs: 60 * 60_000, endgameTaskFactor: 1.5 },
   // pauseMaxMs: how long to wait for a server that went away. The wait also ends at the wrap-up reserve, so 24 h means "as
   // long as there is work time" for any run up to a day (Nov 25: the old 30 min ended runs with hours left). Set it lower
   // to give up sooner.
@@ -173,6 +177,7 @@ export function validateConfig(c: IraConfig): string[] {
   if (c.budgets.steerAt <= 0 || c.budgets.steerAt >= 1) errs.push('budgets.steerAt must be in (0,1)');
   if (c.budgets.taskOutputTokens < 1000) errs.push('budgets.taskOutputTokens is too small to be useful (<1000)');
   if (c.failurePolicy.wrapUpAfter <= c.failurePolicy.replanAfter) errs.push('failurePolicy.wrapUpAfter must exceed replanAfter');
+  if (!(c.wrapUp.endgameTaskFactor >= 0)) errs.push('wrapUp.endgameTaskFactor must be >= 0');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
   const w = c.wrapUp;
   // A window no longer than the graceful stop leaves the final verifier no time to check anything. (Before Nov 24,

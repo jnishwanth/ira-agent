@@ -116,6 +116,18 @@ export function wrapUpReserveMs(cfg: IraConfig, totalMs: number): number {
  * deliver a verdict (one capped thinking turn + the call). undefined = not enough time to verify at all: skip it.
  * The hard timeout must come after the budget: when both fell at the same instant, 2 of 8 runs lost their verdict.
  */
+/**
+ * How much work time before the reserve the endgame starts: the configured window (a share of the run, between its min
+ * and max), but at least `endgameTaskFactor` × the median duration of the tasks done so far (two or more), so a slow
+ * setup starts its synthesis in time; never more than 30% of the run.
+ */
+export function endgameWindowMs(w: IraConfig['wrapUp'], totalMs: number, doneDurationsMs: number[]): number {
+  const base = Math.max(w.endgameMinMs, w.endgameFraction * totalMs);
+  const d = doneDurationsMs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+  const typical = d.length >= 2 ? w.endgameTaskFactor * d[Math.floor(d.length / 2)] : 0;
+  return Math.min(Math.max(base, typical), Math.max(w.endgameMaxMs, typical), 0.3 * totalMs);
+}
+
 export function splitFinalVerify(windowMs: number, stopMs: number): { budgetMs: number; hardMs: number } | undefined {
   // The graceful stop is never shrunk: one cut short is how run A lost its verdict. Checking gets whatever is left; even a
   // few seconds are worth it, because the verifier can still mark criteria unchecked and list what is left (notChecked).
@@ -158,6 +170,7 @@ export class Orchestrator {
   private plannerStop?: AbortController;
   private endgameLogged = false;
   private endgamePlans = 0;
+  private endgameWindow = 0;
   /** The running planner was started by the endgame (asked for a writer), not by planReason. */
   private plannerForEndgame = false;
   private readonly evidence: Evidence;
@@ -344,10 +357,12 @@ export class Orchestrator {
 
   /** The last stretch of work time before the wrap-up reserve (see `endgame`). */
   private endgameMs(): number {
-    const { cfg, store } = this.d;
+    const { cfg, store, board } = this.d;
     const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    const w = cfg.wrapUp;
-    return Math.min(Math.max(w.endgameMinMs, w.endgameFraction * total), w.endgameMaxMs, 0.3 * total);
+    const done = board.byStatus('done').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
+    // Never shrinks: a fast task finishing must not end an endgame that has started.
+    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, done));
+    return this.endgameWindow;
   }
 
   /** Declared deliverable files that do not exist on the run branch yet. */

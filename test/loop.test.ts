@@ -1735,3 +1735,19 @@ test('endgame: the main deliverable comes first, so research tasks for declared 
     h.cleanup();
   }
 });
+
+test('endgameWindowMs: at least 1.5x the median task so far (a slow setup starts the synthesis in time), at most 30% of the run', async () => {
+  const { endgameWindowMs } = await import('../src/loop.js');
+  const { DEFAULT_CONFIG } = await import('../src/config.js');
+  const w = DEFAULT_CONFIG.wrapUp;
+  const min = (n: number) => n * 60_000;
+  // Splash on a 2 h run (tasks 11-19 min): the configured 25 min stands.
+  assert.equal(endgameWindowMs(w, min(120), [11, 13, 15, 19].map(min)), min(25));
+  // kapitsa-qwen (tasks 19.5-31 min): 1.5 x 28 = 42, capped at 30% of the run.
+  assert.equal(endgameWindowMs(w, min(120), [19.5, 28, 31].map(min)), min(36));
+  assert.equal(endgameWindowMs(w, min(240), [19.5, 28, 31].map(min)), min(42));
+  // One task is not enough to judge; nor are bad timestamps.
+  assert.equal(endgameWindowMs(w, min(120), [min(40), NaN, -5]), min(25));
+  // A 12 h run with quick tasks keeps the configured cap.
+  assert.equal(endgameWindowMs(w, min(720), [10, 12].map(min)), min(60));
+});
