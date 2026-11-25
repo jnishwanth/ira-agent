@@ -643,3 +643,41 @@ test('runAgent returns the closing text: messages after the last tool call, join
   const r = await runAgent(agent, { prompt: 'go', budgets: { outputTokens: 10_000, toolCalls: 100, wallClockMs: 10_000, steerAt: 0.75, finalizeGraceMs: 100 }, isDone: () => true, guard: { finalizing: false }, tickMs: 10 });
   assert.equal(r.closingText, 'the findings, part 1\n\npart 2. Could not save.');
 });
+
+test('bashWrites: a heredoc with a redirect, tee or an inline open() is a file write; other commands are not', async () => {
+  const { bashWrites } = await import('../src/agent/run-agent.js');
+  for (const cmd of ["cat > notes/a.md << 'EOF'\n# notes\nEOF", 'cat >> REPORT.md <<EOF\n## 2\nEOF', "tee notes/b.md <<'X'\nhi\nX", "python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"]) assert.equal(bashWrites(cmd), true, cmd);
+  for (const cmd of ['ls -la', 'cat notes/a.md', 'grep -n x a.md > /tmp/out', "python3 - << 'EOF'\nprint(1)\nEOF", undefined]) assert.equal(bashWrites(cmd), false, String(cmd));
+});
+
+test('save hold: a bash heredoc write being generated is held like write; a plain bash command is not held while it runs', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  const bashTurn = (ag: FakeAgent, command: string) => {
+    ag.turn(50, { stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'b1', name: 'bash', arguments: { command } }] });
+    ag.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'b1' });
+  };
+  for (const [command, expect] of [["cat > notes/a.md << 'EOF'\n" + 'x'.repeat(5000) + '\nEOF', 'written'], ['ls -la', 'aborted']] as const) {
+    const { sink, guard } = setup();
+    const soft = new AbortController();
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t === FINALIZE_TEXT) {
+        sink.calls++;
+        return;
+      }
+      await sleep(15);
+      ag.startToolCall('bash'); // starts streaming a command
+      await sleep(150); // past the 40 ms grace
+      if (ag.aborted) return void log.push('aborted mid-generation');
+      bashTurn(ag, command);
+      await sleep(150); // the command runs
+      log.push(ag.aborted ? 'aborted' : 'written');
+      ag.emit({ type: 'tool_execution_end', toolName: 'bash', toolCallId: 'b1', isError: false });
+      ag.turnEnd();
+      await ag.idle(500);
+    });
+    setTimeout(() => soft.abort(), 5);
+    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
+    assert.deepEqual(log, [expect], command.slice(0, 20));
+  }
+});

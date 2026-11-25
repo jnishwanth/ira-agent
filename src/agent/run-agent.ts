@@ -89,6 +89,17 @@ export const STEER_TEXT =
 /** Tools that save work to disk. Aborting while one of these (or the session's result tool) is generated or executed loses that work. */
 const SAVE_TOOLS = new Set(['write', 'edit']);
 
+/**
+ * A bash command that writes a file from text it carries: a heredoc with a redirect, `tee` or an inline script's open()
+ * (`cat > notes/a.md << 'EOF'`, `python3 - << 'EOF' … open(p, 'w')`). Inkling-2-mini writes every file this way (the
+ * Nov 25 comparison: 11k-char notes, REPORT.md in 10k sections with `cat >>`), so for the save hold and for ira stats such a
+ * call is a save like write/edit.
+ */
+export function bashWrites(command: unknown): boolean {
+  const cmd = typeof command === 'string' ? command : '';
+  return /<<-?\s*['"]?\w+/.test(cmd) && /(>|\btee\b|open\()/.test(cmd);
+}
+
 /** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
 const LEFTOVERS: Record<string, string> = {
   report_dod: ' Mark each criterion you did not get to as unchecked, and list the checks you meant to do under notChecked.',
@@ -202,7 +213,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const ev = e.assistantMessageEvent;
       if (savingSince === undefined && (ev?.type === 'toolcall_start' || ev?.type === 'toolcall_delta')) {
         const block = ev.partial?.content?.[ev.contentIndex];
-        if (block?.type === 'toolCall' && saves(block.name)) savingSince = Date.now();
+        // bash too: its command is not known until it is generated, and a heredoc write can be as long as any write. If it
+        // turns out not to write a file, message_end releases the hold before it runs.
+        if (block?.type === 'toolCall' && (saves(block.name) || block.name === 'bash')) savingSince = Date.now();
       }
     } else if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const m = e.message;
@@ -216,7 +229,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
       const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
-      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && saves(c.name)).map((c: any) => String(c.id)) : []);
+      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && (saves(c.name) || (c.name === 'bash' && bashWrites(c.arguments?.command)))).map((c: any) => String(c.id)) : []);
       // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
       // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
       // the budget abort landed between generation and execution: run 2026-11-24-1045 lost an 88k-char REPORT.md twice

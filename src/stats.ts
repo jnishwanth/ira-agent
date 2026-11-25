@@ -11,6 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
+import { bashWrites } from './agent/run-agent.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
@@ -386,6 +387,7 @@ export function readSession(lines: string[]): SessionStats {
   const calls = new Map<string, string>();
   const seen = new Set<string>();
   const callTurn = new Map<string, { output: number; counted: boolean }>(); // call id -> the message that generated it
+  const writesByCall = new Set<string>(); // bash calls that write a file (bashWrites): saves too
   for (const line of lines) {
     let e: any;
     try {
@@ -420,8 +422,10 @@ export function readSession(lines: string[]): SessionStats {
         s.toolCalls++;
         calls.set(c.id, `${c.name}\0${stable(c.arguments)}`);
         callTurn.set(c.id, turn);
-        if (c.name === 'write' || c.name === 'edit') {
-          const n = writtenChars(c.arguments);
+        const heredoc = c.name === 'bash' && bashWrites(c.arguments?.command);
+        if (heredoc) writesByCall.add(c.id);
+        if (c.name === 'write' || c.name === 'edit' || heredoc) {
+          const n = heredoc ? String(c.arguments.command).length : writtenChars(c.arguments);
           s.largestWrite = Math.max(s.largestWrite, n);
           if (n > BIG_WRITE_CHARS) s.bigWrites++;
         }
@@ -436,7 +440,7 @@ export function readSession(lines: string[]): SessionStats {
       }
       const kind = m.isError ? classifyError(m.toolName, text) : undefined;
       if (kind) s.errors[kind]++;
-      if (kind === 'aborted' && SAVE_LIKE.has(m.toolName)) {
+      if (kind === 'aborted' && (SAVE_LIKE.has(m.toolName) || writesByCall.has(m.toolCallId))) {
         s.lostSaves++;
         const turn = callTurn.get(m.toolCallId);
         if (turn && !turn.counted) {

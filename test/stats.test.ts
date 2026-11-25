@@ -738,3 +738,13 @@ test('parallelScaling and its health line: flagged when 2 in flight gave less th
   const ok = healthLines({ ...(collectRunStatsStub()), concurrency: [{ k: 1, ms: min(10), tokens: 18_000 }, { k: 2, ms: min(10), tokens: 27_000 }] } as any).join('\n');
   assert.doesNotMatch(ok, /Parallel requests/);
 });
+
+test('readSession: a bash heredoc that writes a file counts as a write, and as a lost save when it is aborted', () => {
+  const heredoc = call('bash', { command: "cat > notes/a.md << 'EOF'\n" + 'n'.repeat(12_000) + '\nEOF' });
+  const ls = call('bash', { command: 'ls -la' });
+  const s = readSession([header(), assistant(0, 1_000, { output: 3000, calls: [heredoc, ls] }), result(1_100, heredoc, 'Operation aborted', { isError: true }), result(1_200, ls, 'a.md')]);
+  assert.ok(s.largestWrite > 12_000);
+  assert.equal(s.bigWrites, 1);
+  assert.equal(s.lostSaves, 1);
+  assert.equal(s.lostTokens, 3000);
+});
