@@ -1,0 +1,38 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { findTraces, traceCount } from '../src/traces.js';
+
+const pad = (n: number) => `${'Body text for the reader. '.repeat(Math.ceil(n / 26)).slice(0, n)}\n`;
+
+test('findTraces: board task ids and talk about the work, not look-alikes', () => {
+  const text = [
+    '# Report',
+    'Retry layering (t6 quantification): aider retries three times.',
+    'Corroboration (added this task): two more sources agree.',
+    'As the planner asked, this covers MLX.',
+    'An EC2 t2.micro, a x-t2 part and a T1-weighted scan are not task ids; neither is t99, which is not on the board.',
+    'A task queue is ordinary prose.',
+  ].join('\n');
+  const t = findTraces('REPORT.md', text, ['t1', 't2', 't6'], []);
+  assert.deepEqual(t.process, ['Retry layering (t6 quantification): aider retries three times.', 'Corroboration (added this task): two more sources agree.', 'As the planner asked, this covers MLX.']);
+});
+
+test('findTraces: pointers to other workspace files, by path or by a unique name', () => {
+  const text = 'See notes/repair.md for the details, and 5-counter-evidence.md. The README.md of llama.cpp is upstream. REPORT.md is this file.';
+  const files = ['REPORT.md', 'notes/repair.md', 'notes/5-counter-evidence.md', 'notes/a/README.md', 'notes/b/README.md', 'notes/unused.md'];
+  assert.deepEqual(findTraces('REPORT.md', text, [], files).files, ['notes/repair.md', 'notes/5-counter-evidence.md'], 'README.md is not unique; the file itself and unmentioned ones do not count');
+});
+
+test('findTraces: a long document needs a summary or answer among its first top-level sections', () => {
+  const doc = (sections: string[]) => ['# Title', ...sections.flatMap((s) => [`## ${s}`, pad(1500)])].join('\n');
+  const body = ['1. Repair', '2. Constrained decoding', '3. Thinking budgets'];
+  assert.equal(findTraces('R.md', doc(['Executive summary', ...body]), [], []).noAnswerFirst, undefined, 'answer first');
+  assert.deepEqual(findTraces('R.md', doc([...body, 'Executive summary']), [], []).noAnswerFirst, { later: { heading: '## Executive summary', atPct: 75 } });
+  assert.deepEqual(findTraces('R.md', doc(body), [], []).noAnswerFirst, {}, 'none at all');
+  const subsections = ['# Title', ...body.flatMap((s) => [`## ${s}`, '### Recommendation', pad(1500)])].join('\n');
+  assert.deepEqual(findTraces('R.md', subsections, [], []).noAnswerFirst, {}, 'per-section recommendations are not the answer');
+  assert.equal(findTraces('R.md', ['# T', '## a', 'x', '## b', 'y', '## c', 'z'].join('\n'), [], []).noAnswerFirst, undefined, 'a short document is not judged');
+  const h1 = [...body, 'Summary'].flatMap((s) => [`# ${s}`, '## Recommendation', pad(1500)]).join('\n'); // sections at level 1
+  assert.deepEqual(findTraces('R.md', h1, [], []).noAnswerFirst, { later: { heading: '# Summary', atPct: 75 } }, 'the top level is the one the sections use');
+  assert.equal(traceCount(findTraces('R.md', doc(['Summary', ...body]), [], [])), 0);
+});

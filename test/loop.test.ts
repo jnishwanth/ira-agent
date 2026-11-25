@@ -1883,3 +1883,35 @@ test('planAhead: a retry is not a finished task (nothing new to plan around)', a
     h.cleanup();
   }
 });
+
+test('final verification: traces of the run in the main deliverable are shown to the final verifier and in RUN_REPORT.md', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md', 'notes/a.md'] });
+        board.add([task('write it', { touches: ['REPORT.md', 'notes'] })]);
+        return;
+      }
+      return { declare: 'REPORT.md exists' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'notes/a.md', 'findings\n');
+      write(cwd, 'REPORT.md', '# Report\nCorroboration (added this task) for t1, see notes/a.md.\n');
+      return done('wrote it');
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const prompt = h.finalPrompts[0];
+    assert.match(prompt, /# REPORT\.md for its reader/);
+    assert.match(prompt, /1 line names a task id or talks about the work itself:\n- Corroboration \(added this task\)/);
+    assert.match(prompt, /It points to working files: notes\/a\.md\./);
+    assert.match(prompt, /report the criterion that covers REPORT\.md as not met/);
+    assert.equal(h.store.meta.traces?.processCount, 1);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\*\*For its reader:\*\* REPORT\.md has 1 line naming tasks or the work itself, pointers to 1 working file/);
+  } finally {
+    h.cleanup();
+  }
+});

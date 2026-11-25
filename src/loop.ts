@@ -18,6 +18,7 @@ import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
 import { citationGaps, collectRunStats, healthLines, type CitationGaps } from './stats.js';
+import { processTraces, traceCount, type ProcessTraces } from './traces.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
@@ -587,6 +588,15 @@ export class Orchestrator {
       } catch (err: any) {
         this.event('citation_scan_error', { error: String(err?.message ?? err) });
       }
+      // The same idea for the reader: task ids, notes about the work, pointers to working files, an answer that comes last.
+      let traces: ProcessTraces | undefined;
+      try {
+        traces = processTraces(ws.wsDir, mainDeliverable(store.meta.deliverables), board.all().map((t) => t.id));
+        const t = traces;
+        store.update((m) => void (m.traces = t && traceCount(t) ? { path: t.path, processCount: t.process.length, process: t.process.slice(0, 10), files: t.files.slice(0, 10), ...(t.noAnswerFirst ? { noAnswerFirst: t.noAnswerFirst } : {}) } : undefined));
+      } catch (err: any) {
+        this.event('trace_scan_error', { error: String(err?.message ?? err) });
+      }
       let signal = o.signal;
       let wallClockMs: number | undefined;
       if (o.endsAt !== undefined) {
@@ -599,7 +609,7 @@ export class Orchestrator {
         signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
         wallClockMs = times.budgetMs;
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations);
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, traces);
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isExclusive, type Board, type Task } from '../board.js';
 import type { DodItem, RunMeta } from '../run.js';
 import type { CitationGaps } from '../stats.js';
+import { traceCount, type ProcessTraces } from '../traces.js';
 
 // Layout is chosen for Splash's prefix cache: [static system prompt] [per-run context] [per-task section].
 // The first two are byte-identical across every session of a role in a run, so only the task section is prefilled.
@@ -13,6 +14,7 @@ Rules
 - Your working directory is your private checkout. Change files only inside it (scratch space may go in /tmp). IRA commits your work for you: never run git commit, git push, git checkout, git reset, or install anything globally.
 - Read before you write. Make small, focused changes that follow the project's existing conventions.
 - Results go in FILES, never only in chat. For research, write findings into the files the task names and cite every claim with its source URL. Edit documents section by section; never rewrite a whole file to change part of it.
+- The run's main deliverable (the first one listed) is read on its own, by someone who never sees the run: answer first, and keep out task ids, notes about the work ("added in this task") and pointers to notes files. Cite the sources themselves.
 - Save as you go. Create your output file early and add to it every few sources or steps, so the work survives if your budget or the run's time runs out mid-task. Never hold everything back for one big write at the end.
 - Write a long document (a report, a synthesis) in parts: first write the file with all its headings and the first section, then add each further section with its own edit. Keep every write or edit under about 10,000 characters: one long write can outlast your whole budget, and nothing is saved until it ends.
 - Verify your own work: run the task's check command, tests or scripts and read the output before claiming success.
@@ -215,6 +217,17 @@ export function renderCitationGaps(c: CitationGaps): string {
   return [head, `Of ${c.cited} URLs cited in the deliverables, ${c.unopened.length} ${was(c.unopened.length)} never opened with web_fetch during this run (IRA's own fetch log):`, ...list(c.unopened), tail].join('\n');
 }
 
+/** Shown to the final verifier: traces of the run's own process in the main deliverable (src/traces.ts). */
+export function renderProcessTraces(t: ProcessTraces): string {
+  if (traceCount(t) === 0) return '';
+  const out = [`\n# ${t.path} for its reader (IRA's scan)`];
+  if (t.process.length) out.push(`${t.process.length} ${t.process.length === 1 ? 'line names a task id or talks' : 'lines name a task id or talk'} about the work itself:`, ...t.process.slice(0, 8).map((l) => `- ${l}`), ...(t.process.length > 8 ? [`- (+${t.process.length - 8} more)`] : []));
+  if (t.files.length) out.push(`It points to working files: ${t.files.slice(0, 10).join(', ')}${t.files.length > 10 ? ` (+${t.files.length - 10} more)` : ''}.`);
+  if (t.noAnswerFirst) out.push(`None of its first top-level sections is a summary or answer${t.noAnswerFirst.later ? `; "${t.noAnswerFirst.later.heading}" starts at ${t.noAnswerFirst.later.atPct}% of it` : ''}.`);
+  out.push(`${t.path} is read on its own. Task ids, notes about the work, an answer that comes last, and pointers the text relies on ("see notes/x.md") are defects: unless they are trivial, report the criterion that covers ${t.path} as not met and say what to fix. A list of where findings came from is fine.`);
+  return out.join('\n');
+}
+
 export function buildFinalVerifierPrompt(
   ctx: PromptContext,
   board: Board,
@@ -222,6 +235,7 @@ export function buildFinalVerifierPrompt(
   check: { cmd: string; ok: boolean; output: string } | undefined,
   web?: string,
   citations?: CitationGaps,
+  traces?: ProcessTraces,
 ): string {
   return [
     renderRunContext(ctx),
@@ -233,6 +247,7 @@ export function buildFinalVerifierPrompt(
       ? `\n# Run-level check (already executed for you at the final branch head)\n\`${check.cmd}\` ${check.ok ? 'PASSED' : 'FAILED'}\n\`\`\`\n${check.output.slice(-1500)}\n\`\`\``
       : '',
     citations ? renderCitationGaps(citations) : '',
+    traces ? renderProcessTraces(traces) : '',
     '\nVerify every done-criterion listed in the run context, then call report_dod.',
   ]
     .filter(Boolean)

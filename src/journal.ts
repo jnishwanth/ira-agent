@@ -152,6 +152,16 @@ export function renderReport(input: ReportInput): string {
     for (const u of g.unopened.slice(0, 10)) out.push(`- ${u}`);
     if (n > 10) out.push(`- (+${n - 10} more)`);
   }
+  if (meta.traces) {
+    const t = meta.traces;
+    const parts = [
+      t.processCount ? `${t.processCount} line${t.processCount === 1 ? '' : 's'} naming tasks or the work itself` : '',
+      t.files.length ? `pointers to ${t.files.length} working file${t.files.length === 1 ? '' : 's'}` : '',
+      t.noAnswerFirst ? (t.noAnswerFirst.later ? `the summary at ${t.noAnswerFirst.later.atPct}%` : 'no summary up front') : '',
+    ].filter(Boolean);
+    out.push('', `**For its reader:** ${t.path} has ${parts.join(', ')} (at final verification).`);
+    for (const l of t.process.slice(0, 5)) out.push(`- ${l}`);
+  }
 
   // 3. Deliverables and how to review
   h('What was produced');
