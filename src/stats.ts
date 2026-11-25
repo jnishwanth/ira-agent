@@ -1087,6 +1087,9 @@ export function healthLines(s: RunStats): string[] {
     const of = (ms?: number) => (ms === undefined ? 'never' : pct(ms, s.primary!.runMs));
     out.push(`${s.primary.path}: writer started at ${of(s.primary.writerStartMs)} of the run, landed at ${of(s.primary.landedMs)}`);
   }
+  const scaling = parallelScaling(s.concurrency ?? []);
+  if (scaling && scaling.gain < 1.1)
+    out.push(`Parallel requests did not pay: ${scaling.one.toFixed(1)} tok/s with 1 in flight, ${scaling.two.toFixed(1)} with 2 (this server may do better with --workers 1)`);
   if (s.citations) {
     const m = s.citations.primary;
     const all = `${s.citations.opened}/${s.citations.cited} (${pct(s.citations.opened, s.citations.cited)})`;
@@ -1135,4 +1138,21 @@ export function incidents(events: any[], endMs: number): Incidents {
   }
   if (downAt !== undefined && Number.isFinite(endMs)) out.serverDownMs += Math.max(0, endMs - downAt);
   return out;
+}
+
+/**
+ * Output throughput with 2 requests in flight against 1, when both were seen for at least 5 min: whether running workers
+ * in parallel paid on this server. Coarse: each request's tokens are spread over its whole span, prefill included, so a
+ * server that time-slices (Kapitsa: no batching, ~13.7 tok/s each while two share) can still show 1.28× here because its
+ * single-request stretches are prefill-heavy. It does catch a server that gets slower with concurrency (Kapitsa Inkling
+ * 25.4 → 12.2 tok/s, Nov 25); Splash Qwen batches (1.3–1.6×).
+ */
+export function parallelScaling(levels: Level[]): { one: number; two: number; gain: number } | undefined {
+  const rate = (k: number) => {
+    const l = levels.find((x) => x.k === k);
+    return l && l.ms >= 5 * 60_000 ? l.tokens / (l.ms / 1000) : undefined;
+  };
+  const one = rate(1);
+  const two = rate(2);
+  return one && two ? { one, two, gain: two / one } : undefined;
 }

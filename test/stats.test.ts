@@ -726,3 +726,15 @@ test('incidents: server outages and their time, salvaged chat, saved worktrees, 
 function collectRunStatsStub() {
   return { id: 'r', busyMs: 0, wallMs: 0, total: { output: 0, lostSaves: 0, lostTokens: 0, contextOverflows: 0 }, roles: {}, planner: { calls: 0 }, failures: { 'no-changes': 0, check: 0, verifier: 0, 'merge-conflict': 0, 'context-overflow': 0, 'agent-error': 0, other: 0 } };
 }
+
+test('parallelScaling and its health line: flagged when 2 in flight gave less than 1.1x the output of 1', async () => {
+  const { parallelScaling } = await import('../src/stats.js');
+  const min = (n: number) => n * 60_000;
+  assert.equal(parallelScaling([{ k: 1, ms: min(4), tokens: 9_000 }, { k: 2, ms: min(30), tokens: 50_000 }] as any), undefined, 'under 5 min of 1 in flight: no verdict');
+  const slow = [{ k: 1, ms: min(10), tokens: 25.4 * 600 }, { k: 2, ms: min(10), tokens: 12.2 * 600 }] as any;
+  assert.ok(Math.abs(parallelScaling(slow)!.gain - 12.2 / 25.4) < 1e-9);
+  const h = healthLines({ ...(collectRunStatsStub()), incidents: undefined, concurrency: slow } as any).join('\n');
+  assert.match(h, /Parallel requests did not pay: 25\.4 tok\/s with 1 in flight, 12\.2 with 2 \(this server may do better with --workers 1\)/);
+  const ok = healthLines({ ...(collectRunStatsStub()), concurrency: [{ k: 1, ms: min(10), tokens: 18_000 }, { k: 2, ms: min(10), tokens: 27_000 }] } as any).join('\n');
+  assert.doesNotMatch(ok, /Parallel requests/);
+});
