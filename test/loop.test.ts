@@ -1853,3 +1853,33 @@ test('planAhead: work still pending (waiting on a running task) is not a dry que
     h.cleanup();
   }
 });
+
+test('planAhead: a retry is not a finished task (nothing new to plan around)', async () => {
+  const seen: string[] = [];
+  const h = await makeHarness({
+    workers: 2,
+    cfg: { planAhead: true },
+    planner: (n, { board, store, prompt }) => {
+      if (/Nothing is queued behind/.test(prompt)) seen.push(`done ${board.byStatus('done').map((t) => t.id)}`);
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
+        board.add([task('flaky', { touches: ['f'] }), task('slow', { touches: ['s'] })]);
+        return;
+      }
+      if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
+    },
+    worker: async (t, cwd) => {
+      await sleep(t.title === 'slow' ? 500 : 30);
+      if (t.title === 'flaky' && t.attempts === 1) return done('wrote nothing'); // the gate sends it back: a retry
+      write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
+      return done(t.title);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(outcomes(h).includes('t1:retry'), 'the first attempt was retried');
+    assert.deepEqual(seen, ['done t1'], 'asked once, after t1 was done; not when its retry started');
+  } finally {
+    h.cleanup();
+  }
+});

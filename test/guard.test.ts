@@ -24,6 +24,19 @@ test('writeTargets: redirects and tee on command lines, quotes removed; heredoc 
   assert.deepEqual(writeTargets('echo "a -> /usr/bin" && grep -c x f'), []);
   assert.deepEqual(writeTargets('echo run tee notes.md; x=1 tee y.md < in.txt'), ['y.md'], 'tee only as a command');
   assert.deepEqual(writeTargets('echo ok >"$OUT/a b.md"'), ['$OUT/a b.md']);
+  // Review of af6eaff: quotes across lines and escaped quotes, comments, >& file, tee by path or after a prefix, shells.
+  assert.deepEqual(writeTargets('echo "a \\" b" > /etc/x'), ['/etc/x'], 'an escaped quote does not end the string');
+  assert.deepEqual(writeTargets('echo "usage \\"x > /Users/me/y\\""'), [], 'nor does it open a fake one');
+  assert.deepEqual(writeTargets('python3 -c "\nprint(1)\n" > /etc/x'), ['/etc/x'], 'a quoted string across lines');
+  assert.deepEqual(writeTargets("echo 'l1\nl2' > /outside"), ['/outside']);
+  assert.deepEqual(writeTargets('echo "use <<EOF" > a.md\necho x > /etc/y'), ['a.md', '/etc/y'], 'a quoted <<EOF is no heredoc');
+  assert.deepEqual(writeTargets('echo $((1 << 3)) > n.txt\necho y > m.txt'), ['n.txt', 'm.txt'], 'a shift is no heredoc');
+  assert.deepEqual(writeTargets('ls  # copy results > ~/notes.txt\necho x > ok.txt'), ['ok.txt'], 'a comment ends at the newline');
+  assert.deepEqual(writeTargets('echo hi >& /etc/x; echo hi >&2; echo hi >& 2'), ['/etc/x']);
+  assert.deepEqual(writeTargets('echo x | /usr/bin/tee /etc/x; ls | xargs tee f.md; env A=1 tee g.md'), ['/etc/x', 'f.md', 'g.md']);
+  assert.deepEqual(writeTargets("bash <<'EOF'\necho x > /etc/x\nEOF"), ['/etc/x'], 'a heredoc fed to a shell is commands');
+  assert.deepEqual(writeTargets("cat <<'EOF' > a.md\necho x > /etc/x\nEOF"), ['a.md'], 'one fed to cat is text');
+  assert.deepEqual(writeTargets('ls -la\ntee /etc/z < in.txt'), ['/etc/z'], 'a newline starts a command');
 });
 
 test('guard: bash writes are confined like the write tool (best effort); unresolvable targets are left to Seatbelt', () => {
@@ -43,6 +56,8 @@ test('guard: bash writes are confined like the write tool (best effort); unresol
       "cat > \"$OUT/f.md\" <<'EOF'\nx\nEOF", // a variable: Seatbelt decides
       "cd notes && cat > c.md <<'EOF'\nx\nEOF", // relative after a cd: unknown directory
       'cd /tmp/work && echo x > ../out.txt', // /tmp/out.txt, not the worktree's parent
+      'if [ -d sub ]; then cd sub; fi; echo x > ../out.txt', // a cd after a keyword still makes relative targets unknown
+      '{ cd sub && make > ../build.log; }',
       "cat > notes/d.md <<'EOF'\nthen run: echo x > /etc/hosts\nEOF", // a redirect inside the body is text
     ])
       assert.equal(verdict(root, cmd), undefined, cmd);

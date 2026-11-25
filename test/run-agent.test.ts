@@ -645,7 +645,7 @@ test('runAgent returns the closing text: messages after the last tool call, join
 });
 
 test('bashWrites: heredoc writes on any command line (chained, quoted targets, later lines, several); never from a body', async () => {
-  const { bashWrites, heredocBody } = await import('../src/agent/run-agent.js');
+  const { bashWrites, heredocBody } = await import('../src/agent/bash.js');
   const kinds = (cmd: unknown) => bashWrites(cmd).map((w) => w.kind);
   for (const cmd of [
     "cat > notes/a.md << 'EOF'\n# notes\nEOF",

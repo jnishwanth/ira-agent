@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
-import { bashWrites, heredocBody } from './agent/run-agent.js';
+import { bashWrites, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
@@ -794,6 +794,9 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   for (const [role, list] of Object.entries(turnThinking) as Array<[StatsRole, number[]]>) {
     const budget = setups[0]?.thinking?.[role as Role]?.budget;
     if (!budget || !list.length || !roles[role]) continue;
+    // Top-ups with their own budget (plannerTopupThinking): the turns are not told apart here, so no cap check.
+    const topup = setups[0]?.experiments?.plannerTopupThinking;
+    if (role === 'planner' && topup && topup.budget !== budget) continue;
     roles[role]!.thinkingCap = { turns: list.length, atCap: list.filter((t) => t >= 0.95 * budget && t <= 1.1 * budget).length, overCap: list.filter((t) => t > 1.1 * budget).length };
   }
 

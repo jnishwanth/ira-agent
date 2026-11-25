@@ -750,3 +750,22 @@ test('readSession: a bash heredoc that writes a file counts as a write, and as a
   assert.equal(s.lostSaves, 1);
   assert.equal(s.lostTokens, 3000);
 });
+
+test('collectRunStats: no planner cap check when top-ups ran with another budget (their turns are not told apart)', () => {
+  for (const [topupBudget, checked] of [[2048, false], [1000, true]] as const) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+    try {
+      const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+      const p = runPaths(meta.runDir);
+      const start = { ts: iso(0), type: 'daemon_start', thinking: { planner: { level: 'high', budget: 1000 } }, experiments: { plannerTopupThinking: { level: 'medium', budget: topupBudget } } };
+      fs.writeFileSync(p.events, [start, { ts: iso(0), type: 'session', role: 'planner', file: '/x/.ira/sessions/planner-1/p.jsonl' }].map((e) => JSON.stringify(e)).join('\n') + '\n');
+      const dir = path.join(p.sessions, 'planner-1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'p.jsonl'), [header(), assistant(0, 100, { reasoning: 2000 }), assistant(100, 200, { reasoning: 500 })].join('\n') + '\n');
+      const r = collectRunStats(meta.runDir);
+      assert.equal(!!r.roles.planner!.thinkingCap, checked, `top-up budget ${topupBudget}`);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+});

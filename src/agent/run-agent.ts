@@ -1,4 +1,4 @@
-import { bashLines, lineTargets } from './bash.js';
+import { bashWrites } from './bash.js';
 
 /**
  * Run one agent session to completion under token / tool-call / wall-clock budgets.
@@ -97,30 +97,6 @@ const SAVE_TOOLS = new Set(['write', 'edit']);
  * (a test, a benchmark) has the file written by then and must not hold an abort for minutes. */
 export const BASH_WRITE_HOLD_MS = 60_000;
 
-/**
- * The file writes a bash command carries in heredocs: on any command line (not inside a heredoc body), a heredoc fed to a
- * redirect or `tee` ('file': cat > notes/a.md << 'EOF', cat >> "REPORT.md" <<EOF, mkdir -p d && cat > d/x <<EOF), or to
- * python/node whose body opens a file for writing ('script'). Inkling-2-mini writes every file this way (the Nov 25
- * comparison: 11-17k-char notes, REPORT.md in ~10k sections with `cat >>`), so for the save hold and ira stats such a call
- * is a save like write/edit. A redirect-looking `>` inside a body (`if n > 3:`), `2>&1` and `/dev/null` are not writes.
- */
-export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; body: string }> {
-  const out: Array<{ kind: 'file' | 'script'; body: string }> = [];
-  for (const { line, body } of bashLines(command)) {
-    if (body === undefined) continue;
-    const toFile = lineTargets(line).some((t) => !t.startsWith('/dev/'));
-    const script = /(^|[\s;&|(])(python3?|node)(\s+-)?\s*($|[;&|)])/.test(line.trimEnd() + ' ') && /,\s*['"][wa]b?\+?['"]|write_(text|bytes)\(|(write|append)File(Sync)?\(/.test(body);
-    if (toFile) out.push({ kind: 'file', body });
-    else if (script) out.push({ kind: 'script', body });
-  }
-  return out;
-}
-
-/** The text a bash command's heredoc writes put in files (for ira stats), or undefined if it has none. */
-export function heredocBody(command: unknown): string | undefined {
-  const files = bashWrites(command).filter((w) => w.kind === 'file');
-  return files.length ? files.map((w) => w.body).join('\n') : undefined;
-}
 
 /** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
 const LEFTOVERS: Record<string, string> = {

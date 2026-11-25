@@ -143,8 +143,8 @@ export class Orchestrator {
   private plannerNotes: string[] = [];
   private plannerDirty = true;
   private emptyPlans = 0;
-  /** Attempts that left the board's running state (done, retry or failed; not requeued) since the planner last started:
-   * planAhead asks at most once per one. Counted at the board change, which comes before the task_end event. */
+  /** Tasks that finished (done or failed for good; not a retry or requeue) since the planner last started: planAhead
+   * asks at most once per one. Counted at the board change, which comes before the task_end event. */
   private finishedSincePlan = 0;
   private replannedForFailures = false;
   private declared?: string;
@@ -1040,7 +1040,7 @@ export class Orchestrator {
     const patch = await ws.savePatch(task.id, task.attempts);
     await ws.removeTaskWorktree(task.id);
     const t = board.fail(task.id, reason, { feedback, consumeAttempt: !free });
-    this.finishedSincePlan++;
+    if (t.status === 'failed') this.finishedSincePlan++; // a retry goes back to pending: nothing new to plan around
     if (t.status === 'failed') {
       store.update((m) => void (m.consecutiveFailures += 1));
       this.plannerDirty = true;

@@ -78,7 +78,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const home = iraHome();
   const cfg = loadConfig(home);
   const overrides = thinkingOverrides(cfg);
-  if (overrides.length) console.error(`note: thinking differs from the defaults (${path.join(home, 'config.json')}): ${overrides.join(', ')}`);
+  if (overrides.length) console.error(`note: settings differ from the defaults (${path.join(home, 'config.json')}): ${overrides.join(', ')}`);
   const model = resolveModel(cfg);
   if (!(await isServerUp(model.serverUrl))) {
     console.error(`The model server is not ready at ${model.serverUrl}/ready.\nStart it first (e.g. \`splash serve --model ${model.id}\`) and retry.`);

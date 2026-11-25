@@ -1,131 +1,214 @@
 /**
- * Reading bash commands the way IRA needs to (the save hold, ira stats, the guard): which lines are commands and which
- * are heredoc bodies, and which files the commands write. Best-effort text analysis, not a shell parser: callers must
- * fail safe when it misses a form.
+ * Reading bash commands the way IRA needs to (the guard, the save hold, ira stats): which text is commands and which
+ * is heredoc bodies, and which files the commands write. One pass over the whole command, so quotes, escapes and
+ * comments work across lines. Best-effort text analysis, not a shell: callers must fail safe when it misses a form.
  */
 
-/** A heredoc start on a command line: `<<EOF`, `<<-'EOF'`, `<<\EOF` (a word delimiter, so not `<<<` or a shift). */
-export const HEREDOC = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1/;
-
-export interface BashLine {
-  /** The command line, with its heredoc operator (if any) replaced by a space. */
-  line: string;
-  /** The text of the heredoc this line starts, if it starts one. */
-  body?: string;
-}
-
-/** The command lines of a bash command; each heredoc's body is attached to the line that starts it, never read as commands. */
-export function bashLines(command: unknown): BashLine[] {
-  const lines = (typeof command === 'string' ? command : '').split('\n');
-  const out: BashLine[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const m = HEREDOC.exec(line);
-    if (!m || line[m.index - 1] === '<') {
-      out.push({ line });
-      continue;
-    }
-    let end = lines.findIndex((l, j) => j > i && l.replace(/^\t+/, '').trim() === m[2]);
-    if (end < 0) end = lines.length;
-    out.push({ line: line.slice(0, m.index) + ' ' + line.slice(m.index + m[0].length), body: lines.slice(i + 1, end).join('\n') });
-    i = end;
-  }
-  return out;
-}
-
-/** A shell word (quotes removed, `quoted` if any part was quoted) or an operator (`|`, `&&`, `;`, `>`, `2>>`, `>&2`, ...). */
+/** A word (quotes removed), an operator (`|`, `&&`, `;`, `>`, `2>>`, `>&2`, a newline as `\n`), or a heredoc. */
 export interface ShellToken {
   word?: string;
   op?: string;
+  /** A heredoc (`op` is `<<` or `<<-`): its delimiter and the text it feeds the command. */
+  heredoc?: { delim: string; body: string };
 }
 
 const OP = /^(\d*>>?&\d*-?|\d*>>?\|?|&>>?|\d*<<<|\d*<>?|\|\||\||&&|;;?|&|\(|\))/;
+const SEPARATOR = /^(\n|\|\||\||&&|;;?|&|\()$/;
+/** Words after which the next word is still the command: `then cd x`, `{ cd x; }`, `env A=1 tee f`, `xargs tee f`. */
+const PREFIX = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '{', '!', 'time', 'command', 'builtin', 'exec', 'env', 'nice', 'nohup', 'xargs', 'stdbuf']);
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
+const base = (w: string) => w.replace(/^.*\//, '');
 
-/** Split one command line into words and operators, honoring quotes and backslashes (not a full shell grammar). */
-export function lexLine(line: string): ShellToken[] {
+/** Split a bash command into tokens. Heredoc bodies are attached to their `<<` token, never read as commands. */
+export function lexBash(command: unknown): ShellToken[] {
+  const s = typeof command === 'string' ? command : '';
   const out: ShellToken[] = [];
+  const pending: ShellToken[] = []; // heredocs whose bodies start after the next unquoted newline
   let i = 0;
-  while (i < line.length) {
-    if (/\s/.test(line[i])) {
+
+  const readWord = (): string => {
+    let w = '';
+    while (i < s.length && !/[\s;&|<>()]/.test(s[i])) {
+      const c = s[i];
+      if (c === "'") {
+        const e = s.indexOf("'", i + 1);
+        const stop = e < 0 ? s.length : e;
+        w += s.slice(i + 1, stop);
+        i = stop + 1;
+      } else if (c === '"') {
+        i++;
+        while (i < s.length && s[i] !== '"') {
+          if (s[i] === '\\' && i + 1 < s.length) {
+            const n = s[i + 1];
+            w += n === '\n' ? '' : /["\\$`]/.test(n) ? n : '\\' + n;
+            i += 2;
+          } else w += s[i++];
+        }
+        i++;
+      } else if (c === '\\' && i + 1 < s.length) {
+        if (s[i + 1] !== '\n') w += s[i + 1];
+        i += 2;
+      } else {
+        w += c;
+        i++;
+      }
+    }
+    return w;
+  };
+
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\n') {
+      out.push({ op: '\n' });
+      i++;
+      for (const h of pending) {
+        const lines: string[] = [];
+        while (i < s.length) {
+          const nl = s.indexOf('\n', i);
+          const line = s.slice(i, nl < 0 ? s.length : nl);
+          i = nl < 0 ? s.length : nl + 1;
+          if ((h.op === '<<-' ? line.replace(/^\t+/, '') : line).trim() === h.heredoc!.delim) break;
+          lines.push(line);
+        }
+        h.heredoc!.body = lines.join('\n');
+      }
+      pending.length = 0;
+      continue;
+    }
+    if (c === '\\' && s[i + 1] === '\n') {
+      i += 2; // a line continuation
+      continue;
+    }
+    if (/\s/.test(c)) {
       i++;
       continue;
     }
-    const op = OP.exec(line.slice(i));
-    if (op && !(/^\d/.test(op[1]) && i > 0 && !/[\s;&|()]/.test(line[i - 1]))) {
+    if (c === '#' && (i === 0 || /[\s;&|()]/.test(s[i - 1]))) {
+      const nl = s.indexOf('\n', i); // a comment: up to the newline, which still ends the line
+      i = nl < 0 ? s.length : nl;
+      continue;
+    }
+    if (s.startsWith('<<', i) && s[i + 2] !== '<') {
+      const op = s[i + 2] === '-' ? '<<-' : '<<';
+      i += op.length;
+      while (s[i] === ' ' || s[i] === '\t') i++;
+      const delim = readWord();
+      if (/^[A-Za-z_][\w.-]*$/.test(delim)) {
+        const tok: ShellToken = { op, heredoc: { delim, body: '' } };
+        out.push(tok);
+        pending.push(tok);
+      } else {
+        out.push({ op: '<<' }, { word: delim }); // `1 << 3`: a shift, not a heredoc
+      }
+      continue;
+    }
+    const op = OP.exec(s.slice(i));
+    if (op) {
       out.push({ op: op[1] });
       i += op[1].length;
       continue;
     }
-    let word = '';
-    while (i < line.length && !/[\s;&|<>()]/.test(line[i])) {
-      const c = line[i];
-      if (c === "'" || c === '"') {
-        const end = line.indexOf(c, i + 1);
-        const stop = end < 0 ? line.length : end;
-        word += line.slice(i + 1, stop).replace(c === '"' ? /\\(["\\$`])/g : /$^/, '$1');
-        i = stop + 1;
-      } else if (c === '\\' && i + 1 < line.length) {
-        word += line[i + 1];
-        i += 2;
-      } else {
-        word += c;
-        i++;
-      }
-    }
-    out.push({ word });
+    out.push({ word: readWord() });
   }
   return out;
 }
 
 /** Whether a redirect operator takes the next word (a file): `>`, `2>>`, `&>`, `<`, `<<<`; not `>&2` or `2>&1`. */
-const takesWord = (op: string) => /[<>]/.test(op) && !/&\d*-?$/.test(op);
+const takesWord = (t: ShellToken) => !t.heredoc && t.op !== undefined && /[<>]/.test(t.op) && !/&\d*-?$/.test(t.op);
 
-/** The words that start commands: the first word, and the first after `|`, `&&`, `||`, `;`, `&` or `(`. */
+/** Indexes of the words that start commands: the first word, and the first after a separator, a prefix or an assignment. */
 function commandStarts(toks: ShellToken[]): number[] {
   const starts: number[] = [];
   let expect = true;
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.op !== undefined) {
-      if (/^(\|\||\||&&|;;?|&|\()$/.test(t.op)) expect = true;
-      else if (takesWord(t.op)) k++; // a redirect's word is its file, not a command
+      if (SEPARATOR.test(t.op)) expect = true;
+      else if (takesWord(t)) k++; // a redirect's word is its file, not a command
       continue;
     }
-    if (expect && !/^\w+=/.test(t.word!)) {
-      starts.push(k);
-      expect = false;
-    }
+    if (!expect) continue;
+    if (PREFIX.has(t.word!) || /^\w+=/.test(t.word!)) continue;
+    starts.push(k);
+    expect = false;
   }
   return starts;
 }
 
-/** Files one command line writes: redirect targets (`> f`, `>> f`, `2> f`, `&> f`; not `>&2`) and `tee`'s file arguments. */
-export function lineTargets(line: string): string[] {
-  const toks = lexLine(line);
+/** The command a token belongs to: the start of its segment (back to the last separator), or -1. */
+function commandOf(toks: ShellToken[], k: number, starts: number[]): number {
+  let start = -1;
+  for (const s of starts) if (s <= k) start = s;
+  for (let j = k; j > start; j--) if (toks[j].op !== undefined && SEPARATOR.test(toks[j].op!)) return -1;
+  return start;
+}
+
+function targetsOf(toks: ShellToken[]): string[] {
   const out: string[] = [];
+  const starts = commandStarts(toks);
   toks.forEach((t, k) => {
-    if (t.op !== undefined && />/.test(t.op) && takesWord(t.op) && toks[k + 1]?.word !== undefined) out.push(toks[k + 1].word!);
+    const next = toks[k + 1]?.word;
+    if (t.op === undefined || next === undefined) return;
+    if (/>/.test(t.op) && takesWord(t)) out.push(next);
+    else if (/^>>?&$/.test(t.op) && !/^(\d+|-)$/.test(next)) out.push(next); // csh-style `>& file`
   });
-  for (const k of commandStarts(toks)) {
-    if (toks[k].word !== 'tee') continue;
+  for (const k of starts) {
+    if (base(toks[k].word!) !== 'tee') continue;
     for (let j = k + 1; j < toks.length && toks[j].word !== undefined; j++) if (!toks[j].word!.startsWith('-')) out.push(toks[j].word!);
   }
+  // A heredoc fed to a shell is commands too.
+  toks.forEach((t, k) => {
+    const cmd = t.heredoc ? commandOf(toks, k, starts) : -1;
+    if (cmd >= 0 && SHELLS.has(base(toks[cmd].word!))) out.push(...writeTargets(t.heredoc!.body));
+  });
   return out;
 }
 
 /**
- * Files the command lines redirect output to or pass to `tee`, as written (quotes removed; variables and globs left as
- * they are for the caller to judge). Heredoc bodies are not read, and neither is anything inside quotes: `sed
- * '/<h1>/,/<\/h1>/p'` redirects nothing.
+ * Files the command writes: redirect targets (`> f`, `>> f`, `2> f`, `&> f`, `>& f`; not `>&2`) and `tee`'s files, as
+ * written (quotes removed; variables and globs left for the caller to judge), including in a heredoc fed to a shell.
+ * Quoted text, comments and heredoc bodies are not commands: `sed '/<h1>/,/<\/h1>/p'` redirects nothing.
  */
 export function writeTargets(command: unknown): string[] {
-  return bashLines(command).flatMap(({ line }) => lineTargets(line));
+  return targetsOf(lexBash(command));
 }
 
-/** Whether the command changes directory: relative targets then name a directory the text cannot tell. */
+/** Whether the command may change directory (any `cd`/`pushd` word, failing open): relative targets then name a
+ * directory the text cannot tell. */
 export function changesDirectory(command: unknown): boolean {
-  return bashLines(command).some(({ line }) => {
-    const toks = lexLine(line);
-    return commandStarts(toks).some((k) => toks[k].word === 'cd' || toks[k].word === 'pushd');
+  return lexBash(command).some((t) => t.word === 'cd' || t.word === 'pushd' || (t.heredoc !== undefined && changesDirectory(t.heredoc.body)));
+}
+
+/**
+ * The file writes a bash command carries in heredocs: a heredoc on a line that redirects to a file or `tee`s one
+ * ('file': cat > notes/a.md << 'EOF', cat >> "REPORT.md" <<EOF, mkdir -p d && cat > d/x <<EOF), or one fed as the
+ * script to python/node whose body opens a file for writing ('script'). Inkling-2-mini writes every file this way (the
+ * Nov 25 comparison: 11-17k-char notes, REPORT.md in ~10k sections with `cat >>`), so for the save hold and ira stats
+ * such a call is a save like write/edit. `/dev/null` and other devices are not files.
+ */
+export function bashWrites(command: unknown): Array<{ kind: 'file' | 'script'; body: string }> {
+  const toks = lexBash(command);
+  const starts = commandStarts(toks);
+  const out: Array<{ kind: 'file' | 'script'; body: string }> = [];
+  let lineStart = 0;
+  toks.forEach((t, k) => {
+    if (t.op === '\n') lineStart = k + 1;
+    if (!t.heredoc) return;
+    let lineEnd = toks.findIndex((x, j) => j > k && x.op === '\n');
+    if (lineEnd < 0) lineEnd = toks.length;
+    const toFile = targetsOf(toks.slice(lineStart, lineEnd)).some((f) => !f.startsWith('/dev/'));
+    const cmd = commandOf(toks, k, starts);
+    const args = cmd < 0 ? [] : toks.slice(cmd + 1, k).filter((x) => x.word !== undefined).map((x) => x.word!);
+    const asScript = cmd >= 0 && /^(python3?|node)$/.test(base(toks[cmd].word!)) && args.every((a) => a === '-' || a.startsWith('-'));
+    const writes = /,\s*['"][wa]b?\+?['"]|write_(text|bytes)\(|(write|append)File(Sync)?\(/.test(t.heredoc.body);
+    if (toFile) out.push({ kind: 'file', body: t.heredoc.body });
+    else if (asScript && writes) out.push({ kind: 'script', body: t.heredoc.body });
   });
+  return out;
+}
+
+/** The text a bash command's heredoc writes put in files (for ira stats), or undefined if it has none. */
+export function heredocBody(command: unknown): string | undefined {
+  const files = bashWrites(command).filter((w) => w.kind === 'file');
+  return files.length ? files.map((w) => w.body).join('\n') : undefined;
 }
