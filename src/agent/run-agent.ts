@@ -89,15 +89,47 @@ export const STEER_TEXT =
 /** Tools that save work to disk. Aborting while one of these (or the session's result tool) is generated or executed loses that work. */
 const SAVE_TOOLS = new Set(['write', 'edit']);
 
+/** A heredoc start on a command line: `<<EOF`, `<<-'EOF'`, `<<\EOF` (a word delimiter, so not `<<<` or a shift). */
+const HEREDOC = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1/;
+
 /**
- * A bash command that writes a file from text it carries: a heredoc with a redirect, `tee` or an inline script's open()
- * (`cat > notes/a.md << 'EOF'`, `python3 - << 'EOF' … open(p, 'w')`). Inkling-2-mini writes every file this way (the
- * Nov 25 comparison: 11k-char notes, REPORT.md in 10k sections with `cat >>`), so for the save hold and for ira stats such a
- * call is a save like write/edit.
+ * Whether a bash command writes a file from text it carries. Inkling-2-mini writes every file this way (the Nov 25
+ * comparison: 11-17k-char notes as `cat > notes/x.md << 'EOF'`, REPORT.md in ~10k sections with `cat >>`), so for the save
+ * hold and for ira stats such a call is a save like write/edit.
+ * - 'file': a pure write, `cat > f <<EOF` / `cat >> f` / `tee [-a] f <<EOF`, nothing chained on its line or after the
+ *   closing delimiter (it runs in milliseconds, so its execution can be held too);
+ * - 'script': `python3 - <<EOF` / `node - <<EOF` whose body opens a file for writing (an edit; its run is not held: a
+ *   script may also compute for minutes);
+ * - undefined otherwise. Only the command line is read for redirects, never the heredoc body (`if n > 3:` is not one).
  */
-export function bashWrites(command: unknown): boolean {
+export function bashWrite(command: unknown): 'file' | 'script' | undefined {
   const cmd = typeof command === 'string' ? command : '';
-  return /<<-?\s*['"]?\w+/.test(cmd) && /(>|\btee\b|open\()/.test(cmd);
+  const nl = cmd.indexOf('\n');
+  if (nl < 0) return undefined;
+  const first = cmd.slice(0, nl);
+  const m = HEREDOC.exec(first);
+  if (!m || first[m.index - 1] === '<') return undefined;
+  const lines = cmd.slice(nl + 1).split('\n');
+  const end = lines.findIndex((l) => l.replace(/^\t+/, '').trim() === m[2]);
+  const body = (end < 0 ? lines : lines.slice(0, end)).join('\n');
+  const after = end < 0 ? '' : lines.slice(end + 1).join('\n').trim();
+  const line = first.slice(0, m.index) + ' ' + first.slice(m.index + m[0].length);
+  const alone = !/[;&|]/.test(line) && !after;
+  if (alone && /^\s*cat\s/.test(line) && /(^|\s)>>?\s*[\w./~-]/.test(line)) return 'file';
+  if (alone && /^\s*tee\s+(-a\s+)?[\w./~-]/.test(line)) return 'file';
+  if (/^\s*(python3?|node)\s+-\s*$/.test(line) && /\bopen\([^)]*['"][wa]|write(File|FileSync)|appendFile/.test(body)) return 'script';
+  return undefined;
+}
+
+/** The text a pure heredoc write puts in its file (for ira stats), or undefined if `command` is not one. */
+export function heredocBody(command: unknown): string | undefined {
+  if (bashWrite(command) !== 'file') return undefined;
+  const cmd = command as string;
+  const nl = cmd.indexOf('\n');
+  const m = HEREDOC.exec(cmd.slice(0, nl))!;
+  const lines = cmd.slice(nl + 1).split('\n');
+  const end = lines.findIndex((l) => l.replace(/^\t+/, '').trim() === m[2]);
+  return (end < 0 ? lines : lines.slice(0, end)).join('\n');
 }
 
 /** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
@@ -164,6 +196,11 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   const texts = { ...wrapUpTexts(resultTool), ...Object.fromEntries(Object.entries(o.texts ?? {}).filter(([, v]) => v !== undefined)) };
   // A result is work too: while the result tool is being written, a budget/wrap-up abort waits like it does for write/edit.
   const saves = (name: string) => SAVE_TOOLS.has(name) || name === resultTool || !!o.saveTools?.includes(name);
+  // What a call being generated may hold the abort for: a save, or any bash (a heredoc write is known only once streamed).
+  // While finalizing, only what the guard still lets run (the result tool, the planner's board edits): waiting for a
+  // write or a bash heredoc it will block saves nothing.
+  const holdable = (name: string) => (o.guard.finalizing ? name === resultTool || !!o.saveTools?.includes(name) : saves(name) || name === 'bash');
+  const generating = new Set<number>(); // content indexes of held calls still streaming
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
@@ -172,8 +209,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let hardStopped = false;
   let lastError: string | undefined;
   let closingText: string | undefined; // see AgentRunResult.closingText
-  // Set while a save (write/edit or the result tool) is being generated (seen in the stream) or executed: until each of
-  // those calls ends, not until the whole turn does, so a long bash in the same message is not held (review, Nov 24).
+  // Set while a save (write/edit, the result tool, a board edit, a bash heredoc write) is being generated (seen in the
+  // stream) or executed: until each of those calls ends, not until the whole turn does, so a long bash in the same message
+  // is not held (review, Nov 24). Any bash is held while it streams, until its command shows whether it writes (Nov 25).
   let savingSince: number | undefined;
   let savesRunning = new Set<string>();
   const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
@@ -213,9 +251,17 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const ev = e.assistantMessageEvent;
       if (savingSince === undefined && (ev?.type === 'toolcall_start' || ev?.type === 'toolcall_delta')) {
         const block = ev.partial?.content?.[ev.contentIndex];
-        // bash too: its command is not known until it is generated, and a heredoc write can be as long as any write. If it
-        // turns out not to write a file, message_end releases the hold before it runs.
-        if (block?.type === 'toolCall' && (saves(block.name) || block.name === 'bash')) savingSince = Date.now();
+        if (block?.type === 'toolCall' && holdable(block.name)) {
+          generating.add(ev.contentIndex);
+          savingSince = Date.now();
+        }
+      } else if (ev?.type === 'toolcall_end' && generating.has(ev.contentIndex)) {
+        // A bash call is held while it streams (its command is not known until then); once it is, one that writes no file
+        // no longer holds anything.
+        if (ev.toolCall?.name === 'bash' && !bashWrite(ev.toolCall.arguments?.command)) {
+          generating.delete(ev.contentIndex);
+          if (generating.size === 0) savingSince = undefined;
+        }
       }
     } else if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const m = e.message;
@@ -229,7 +275,9 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
       const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
-      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && (saves(c.name) || (c.name === 'bash' && bashWrites(c.arguments?.command)))).map((c: any) => String(c.id)) : []);
+      // A pure heredoc write runs in milliseconds and is held like write; a script that also writes is not (it may compute).
+      savesRunning = new Set(ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && (saves(c.name) || (c.name === 'bash' && bashWrite(c.arguments?.command) === 'file'))).map((c: any) => String(c.id)) : []);
+      generating.clear();
       // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
       // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
       // the budget abort landed between generation and execution: run 2026-11-24-1045 lost an 88k-char REPORT.md twice

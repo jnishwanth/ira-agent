@@ -644,10 +644,26 @@ test('runAgent returns the closing text: messages after the last tool call, join
   assert.equal(r.closingText, 'the findings, part 1\n\npart 2. Could not save.');
 });
 
-test('bashWrites: a heredoc with a redirect, tee or an inline open() is a file write; other commands are not', async () => {
-  const { bashWrites } = await import('../src/agent/run-agent.js');
-  for (const cmd of ["cat > notes/a.md << 'EOF'\n# notes\nEOF", 'cat >> REPORT.md <<EOF\n## 2\nEOF', "tee notes/b.md <<'X'\nhi\nX", "python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"]) assert.equal(bashWrites(cmd), true, cmd);
-  for (const cmd of ['ls -la', 'cat notes/a.md', 'grep -n x a.md > /tmp/out', "python3 - << 'EOF'\nprint(1)\nEOF", undefined]) assert.equal(bashWrites(cmd), false, String(cmd));
+test('bashWrite: a pure cat/tee heredoc is a file write, a python heredoc that opens a file a script; redirects in the body do not count', async () => {
+  const { bashWrite, heredocBody } = await import('../src/agent/run-agent.js');
+  const file = ["cat > notes/a.md << 'EOF'\n# notes\nEOF", 'cat >> REPORT.md <<EOF\n## 2\nEOF', 'cat <<\\EOF > a.md\nx\nEOF', "tee -a notes/b.md <<'X'\nhi\nX", 'cat > a.md <<-EOF\n\tx\n\tEOF'];
+  for (const cmd of file) assert.equal(bashWrite(cmd), 'file', cmd);
+  assert.equal(heredocBody("cat > notes/a.md << 'EOF'\n# notes\nline 2\nEOF"), '# notes\nline 2');
+  assert.equal(bashWrite("python3 - << 'EOF'\np='a.md'; open(p, 'w').write('x')\nEOF"), 'script');
+  const none = [
+    'ls -la',
+    'cat notes/a.md',
+    'grep -n x a.md > /tmp/out',
+    "python3 - << 'EOF'\nif n > 3: print(n)\nEOF", // a redirect-looking > in the body
+    'node - <<EOF\nconsole.log([1].map((x) => x))\nEOF', // => in the body
+    'cat <<EOF\nprinted, not written\nEOF', // to stdout
+    'cat > run.py <<EOF\nprint(1)\nEOF\npython3 run.py', // a write followed by a run: not a pure write
+    'cat > a.md <<EOF && make test\nx\nEOF',
+    'grep x <<< "$s" > out',
+    'echo $((1 << 3)) > n.txt',
+    undefined,
+  ];
+  for (const cmd of none) assert.equal(bashWrite(cmd), undefined, String(cmd));
 });
 
 test('save hold: a bash heredoc write being generated is held like write; a plain bash command is not held while it runs', async () => {
@@ -680,4 +696,46 @@ test('save hold: a bash heredoc write being generated is held like write; a plai
     await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
     assert.deepEqual(log, [expect], command.slice(0, 20));
   }
+});
+
+test('save hold: a bash call that turns out to write nothing stops holding as soon as its command is known', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  const { sink, guard } = setup();
+  const soft = new AbortController();
+  const log: string[] = [];
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      sink.calls++;
+      return;
+    }
+    await sleep(15);
+    ag.startToolCall('bash');
+    ag.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_end', contentIndex: 0, toolCall: { type: 'toolCall', id: 'b1', name: 'bash', arguments: { command: 'ls -la' } }, partial: { content: [] } } });
+    await sleep(150); // the message goes on streaming (more text, another call)
+    log.push(ag.aborted ? 'aborted' : 'held');
+  });
+  setTimeout(() => soft.abort(), 5);
+  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
+  assert.deepEqual(log, ['aborted']);
+});
+
+test('save hold: while finalizing, a bash heredoc the guard will block is not waited for', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  const { sink, guard } = setup();
+  let finalizeAt = 0;
+  const a = new FakeAgent(async (t, ag) => {
+    if (t === FINALIZE_TEXT) {
+      finalizeAt = Date.now();
+      ag.startToolCall('bash'); // Inkling saving the way it always does
+      await ag.idle(1000);
+      return;
+    }
+    ag.turn(5000); // past the budget at once
+    await ag.idle(1000);
+  });
+  const t0 = Date.now();
+  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 100, finalizeGraceMs: 60 }), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  assert.ok(finalizeAt > 0, 'finalized');
+  assert.ok(Date.now() - finalizeAt < 400, `finalize took ${Date.now() - finalizeAt} ms (grace 60)`);
+  assert.ok(Date.now() - t0 < 1500);
 });
