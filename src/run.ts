@@ -37,7 +37,7 @@ export interface RunMeta {
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
   finalVerify?: { notChecked: string[] };
   /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */
-  citations?: { cited: number; unopenedCount: number; unopened: string[] };
+  citations?: { cited: number; unopenedCount: number; unopened: string[]; primary?: { path: string; cited: number; unopenedCount: number; unopened: string[] } };
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

@@ -17,7 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
-import { citationGaps, collectRunStats, healthLines } from './stats.js';
+import { citationGaps, collectRunStats, healthLines, type CitationGaps } from './stats.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
@@ -493,11 +493,12 @@ export class Orchestrator {
       // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened. Before the
       // window is split: the scan reads every session log, and its time must not come out of the graceful stop.
       // It fails open: a malformed log line must not cost the run its verification.
-      let citations: { cited: number; unopened: string[] } | undefined;
+      let citations: CitationGaps | undefined;
       try {
         citations = citationGaps(store.paths.runDir, ws.wsDir, store.meta.deliverables);
         const c = citations;
-        store.update((m) => void (m.citations = { cited: c.cited, unopenedCount: c.unopened.length, unopened: c.unopened.slice(0, 30) }));
+        const keep = (g: { cited: number; unopened: string[] }) => ({ cited: g.cited, unopenedCount: g.unopened.length, unopened: g.unopened.slice(0, 30) });
+        store.update((m) => void (m.citations = { ...keep(c), ...(c.primary ? { primary: { path: c.primary.path, ...keep(c.primary) } } : {}) }));
       } catch (err: any) {
         this.event('citation_scan_error', { error: String(err?.message ?? err) });
       }

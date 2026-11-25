@@ -144,7 +144,7 @@ export interface RunStats {
    * URLs cited in the deliverables, and how many of them web_fetch actually opened during the run (A: 43/44, B: 49/51,
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
    */
-  citations?: { cited: number; opened: number };
+  citations?: { cited: number; opened: number; primary?: { path: string; cited: number; opened: number } };
   /**
    * The first declared deliverable (usually the report): when the first task that writes it started, and when one first
    * landed (done), from the first daemon start; `runMs` is the planned run length. E's synthesis started at 61% of it.
@@ -544,10 +544,27 @@ export function openedPages(runDir: string): Set<string> {
  * The URLs a run's deliverables cite that web_fetch never opened during the run: what a research objective's "cited to a
  * page that was actually opened" criterion turns on. D and E cited 13 and 16 such URLs, and nothing told the final verifier.
  */
-export function citationGaps(runDir: string, wsDir: string, deliverables: string[]): { cited: number; unopened: string[] } {
-  const links = citedLinks(wsDir, deliverables);
+export interface CitationGaps {
+  cited: number;
+  unopened: string[];
+  /**
+   * The same for the main deliverable (the first one declared) alone: what its claims rest on. Notes cite many more URLs
+   * (search results kept for later), and nearly every unopened URL is one of those: runs D, the Nov 25 confirm run and
+   * splash-qwen had 13, 28 and 15 across the deliverables, but 1, 5 and 6 in REPORT.md.
+   */
+  primary?: { path: string; cited: number; unopened: string[] };
+}
+
+export function citationGaps(runDir: string, wsDir: string, deliverables: string[]): CitationGaps {
   const opened = openedPages(runDir);
-  return { cited: links.size, unopened: [...links].filter(([k]) => !opened.has(k)).map(([, url]) => url) };
+  const gaps = (files: string[]) => {
+    const links = citedLinks(wsDir, files);
+    return { cited: links.size, unopened: [...links].filter(([k]) => !opened.has(k)).map(([, url]) => url) };
+  };
+  const all = gaps(deliverables);
+  const path = deliverablePath(deliverables[0] ?? '');
+  const main = path && deliverables.length > 1 ? gaps([path]) : undefined;
+  return main?.cited ? { ...all, primary: { path: path!, ...main } } : all;
 }
 
 /** Characters a write/edit call puts in the file: write's content, or every newText of an edit. */
@@ -734,7 +751,10 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     primary = { path: primaryPath, runMs: Date.parse(meta.deadline) - ts(firstStart), writerStartMs: started ? since(started) : undefined, landedMs: landed ? since(landed) : undefined };
   }
   const cited = citedUrls(p.ws, meta.deliverables ?? []);
-  const citations = cited.length ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length } : undefined;
+  const mainCited = primaryPath && (meta.deliverables?.length ?? 0) > 1 ? citedUrls(p.ws, [primaryPath]) : [];
+  const citations = cited.length
+    ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length, ...(mainCited.length ? { primary: { path: primaryPath!, cited: mainCited.length, opened: mainCited.filter((u) => opened.has(u)).length } } : {}) }
+    : undefined;
   const dod = { pass: 0, fail: 0, unknown: 0 };
   for (const d of meta.dod ?? []) dod[d.status === 'pass' || d.status === 'fail' ? d.status : 'unknown']++;
 
@@ -855,6 +875,12 @@ export function renderStats(runs: RunStats[]): string {
     row('deliverable landed', (r) => (r.primary ? at(r, r.primary.landedMs) : '—'));
   }
   row('cited URLs opened', (r) => (r.citations ? `${r.citations.opened}/${r.citations.cited} (${pct(r.citations.opened, r.citations.cited)})` : '—'));
+  if (runs.some((r) => r.citations?.primary)) {
+    row('  in the main deliverable', (r) => {
+      const m = r.citations?.primary;
+      return m ? `${m.opened}/${m.cited} (${pct(m.opened, m.cited)})` : '—';
+    });
+  }
   row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);
   // Work safety: each of these lost a deliverable or a task in a live run (E's report, D's context overflow).
   row('lost saves (tokens)', (r) => (r.total.lostSaves ? `${r.total.lostSaves} (${tok(r.total.lostTokens)})` : '0'));
@@ -1051,7 +1077,11 @@ export function healthLines(s: RunStats): string[] {
     const of = (ms?: number) => (ms === undefined ? 'never' : pct(ms, s.primary!.runMs));
     out.push(`${s.primary.path}: writer started at ${of(s.primary.writerStartMs)} of the run, landed at ${of(s.primary.landedMs)}`);
   }
-  if (s.citations) out.push(`Cited URLs opened during the run: ${s.citations.opened}/${s.citations.cited} (${pct(s.citations.opened, s.citations.cited)})`);
+  if (s.citations) {
+    const m = s.citations.primary;
+    const all = `${s.citations.opened}/${s.citations.cited} (${pct(s.citations.opened, s.citations.cited)})`;
+    out.push(m ? `Cited URLs opened during the run: ${m.path} ${m.opened}/${m.cited} (${pct(m.opened, m.cited)}); all deliverables ${all}` : `Cited URLs opened during the run: ${all}`);
+  }
   const lost: string[] = [];
   if (s.total.lostSaves) lost.push(`${s.total.lostSaves} save${s.total.lostSaves === 1 ? '' : 's'} aborted (${tok(s.total.lostTokens)} tokens)`);
   if (s.total.contextOverflows) lost.push(`${s.total.contextOverflows} context overflow${s.total.contextOverflows === 1 ? '' : 's'}`);

@@ -481,7 +481,7 @@ test('collectRunStats: cited URLs in the deliverables that web_fetch actually op
       ] } }),
     ].join('\n') + '\n');
     fs.writeFileSync(p.events, JSON.stringify({ ts: iso(0), type: 'daemon_start', thinking: {} }) + '\n');
-    assert.deepEqual(collectRunStats(meta.runDir).citations, { cited: 4, opened: 3 });
+    assert.deepEqual(collectRunStats(meta.runDir).citations, { cited: 4, opened: 3, primary: { path: 'REPORT.md', cited: 3, opened: 2 } });
     RunStore.open(meta.runDir).update({ deliverables: ['MISSING.md'] });
     assert.equal(collectRunStats(meta.runDir).citations, undefined, 'nothing written, nothing cited: no row value');
   } finally {

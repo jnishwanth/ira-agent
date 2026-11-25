@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isExclusive, type Board, type Task } from '../board.js';
 import type { DodItem, RunMeta } from '../run.js';
+import type { CitationGaps } from '../stats.js';
 
 // Layout is chosen for Splash's prefix cache: [static system prompt] [per-run context] [per-task section].
 // The first two are byte-identical across every session of a role in a run, so only the task section is prefilled.
@@ -191,19 +192,22 @@ export function buildVerifierPrompt(
 }
 
 /** Shown to the final verifier: of the URLs the deliverables cite, the ones web_fetch never opened in this run. */
-export function renderCitationGaps(c: { cited: number; unopened: string[] }): string {
+export function renderCitationGaps(c: CitationGaps): string {
   if (c.cited === 0) return '';
+  const head = "\n# Citations IRA could not match to an opened page";
+  const tail = 'A claim resting only on these rests on a page nobody opened. Weigh this in any criterion about opened sources; open the most important ones yourself if there is time.';
+  const list = (urls: string[]) => [...urls.slice(0, 20).map((u) => `- ${u}`), ...(urls.length > 20 ? [`- (+${urls.length - 20} more)`] : [])];
+  const was = (n: number) => (n === 1 ? 'was' : 'were');
+  const m = c.primary;
+  if (m) {
+    // The main deliverable's own gaps are what its claims rest on; the notes' are mostly search results kept for later.
+    const rest = Math.max(0, c.unopened.length - m.unopened.length);
+    const others = rest ? `The other deliverables (notes and the like) cite ${rest} more URL${rest === 1 ? '' : 's'} that ${was(rest)} never opened; they matter only where ${m.path} relies on them.` : '';
+    if (m.unopened.length === 0) return [`\n# Citations (IRA's fetch log)`, `All ${m.cited} URLs cited in ${m.path} were opened with web_fetch during this run.`, others].filter(Boolean).join('\n');
+    return [head, `Of ${m.cited} URLs cited in ${m.path}, ${m.unopened.length} ${was(m.unopened.length)} never opened with web_fetch during this run (IRA's own fetch log):`, ...list(m.unopened), others, tail].filter(Boolean).join('\n');
+  }
   if (c.unopened.length === 0) return `\n# Citations (IRA's fetch log)\nAll ${c.cited} URLs cited in the deliverables were opened with web_fetch during this run.`;
-  const shown = c.unopened.slice(0, 20);
-  return [
-    `\n# Citations IRA could not match to an opened page`,
-    `Of ${c.cited} URLs cited in the deliverables, ${c.unopened.length} were never opened with web_fetch during this run (IRA's own fetch log):`,
-    ...shown.map((u) => `- ${u}`),
-    c.unopened.length > shown.length ? `- (+${c.unopened.length - shown.length} more)` : '',
-    'A claim resting only on these rests on a page nobody opened. Weigh this in any criterion about opened sources; open the most important ones yourself if there is time.',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  return [head, `Of ${c.cited} URLs cited in the deliverables, ${c.unopened.length} ${was(c.unopened.length)} never opened with web_fetch during this run (IRA's own fetch log):`, ...list(c.unopened), tail].join('\n');
 }
 
 export function buildFinalVerifierPrompt(
@@ -212,7 +216,7 @@ export function buildFinalVerifierPrompt(
   evidence: string | undefined,
   check: { cmd: string; ok: boolean; output: string } | undefined,
   web?: string,
-  citations?: { cited: number; unopened: string[] },
+  citations?: CitationGaps,
 ): string {
   return [
     renderRunContext(ctx),

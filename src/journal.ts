@@ -140,9 +140,15 @@ export function renderReport(input: ReportInput): string {
   // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
   notChecked(out, meta.finalVerify?.notChecked, 'Not checked before verification had to stop');
   if (meta.citations?.cited) {
-    const n = meta.citations.unopenedCount ?? meta.citations.unopened.length; // run.json keeps only the first 30
-    out.push('', `**Citations:** ${meta.citations.cited - n} of ${meta.citations.cited} cited URLs were opened during the run${n ? '. Never opened (check these claims first):' : '.'}`);
-    for (const u of meta.citations.unopened.slice(0, 10)) out.push(`- ${u}`);
+    const c = meta.citations;
+    const count = (g: { unopened: string[]; unopenedCount?: number }) => g.unopenedCount ?? g.unopened.length; // run.json keeps only the first 30
+    // The main deliverable's own citations first: the notes cite many more URLs, mostly search results kept for later.
+    const g = c.primary ?? c;
+    const n = count(g);
+    const where = c.primary ? `URLs cited in ${c.primary.path}` : 'cited URLs';
+    const overall = c.primary ? ` (${c.cited - count(c)} of ${c.cited} across all deliverables)` : '';
+    out.push('', `**Citations:** ${g.cited - n} of ${g.cited} ${where} were opened during the run${overall}${n ? '. Never opened (check these claims first):' : '.'}`);
+    for (const u of g.unopened.slice(0, 10)) out.push(`- ${u}`);
     if (n > 10) out.push(`- (+${n - 10} more)`);
   }
 
