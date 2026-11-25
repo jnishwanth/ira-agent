@@ -1097,7 +1097,7 @@ export function healthLines(s: RunStats): string[] {
   if (s.total.contextOverflows) lost.push(`${s.total.contextOverflows} context overflow${s.total.contextOverflows === 1 ? '' : 's'}`);
   const failed = FAIL_KINDS.filter((k) => s.failures[k] > 0).map((k) => `${s.failures[k]} ${k}`);
   if (failed.length) lost.push(`failed attempts: ${failed.join(', ')}`);
-  const i = s.incidents;
+  const i = s.incidents ?? incidents([], NaN); // a RunStats from before incidents were counted (a saved --json)
   if (i.serverDowns) lost.push(`model server unreachable ${i.serverDowns} time${i.serverDowns === 1 ? '' : 's'} (${formatDuration(i.serverDownMs)} in all)`);
   if (i.chatSalvaged) lost.push(`${i.chatSalvaged} attempt${i.chatSalvaged === 1 ? '' : 's'} left findings in chat instead of files (saved for the retry)`);
   if (i.checksLost) lost.push(`${i.checksLost} final check${i.checksLost === 1 ? '' : 's'} lost to the server`);
