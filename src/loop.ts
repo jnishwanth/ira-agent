@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { Board, mayTouch, type Task, type TaskResult } from './board.js';
+import { Board, deliverablePath, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
@@ -366,8 +366,13 @@ export class Orchestrator {
     const { store, board } = this.d;
     const workLeft = store.msUntilDeadline() - this.reserveMs();
     if (workLeft > this.endgameMs()) return undefined;
-    const missing = this.missingDeliverables();
-    if (missing.length === 0) return undefined;
+    const missingAll = this.missingDeliverables();
+    if (missingAll.length === 0) return undefined;
+    // The main deliverable (the first declared) first. A research plan declares its notes files as deliverables too, and
+    // then every research task counted as "a writer": in kapitsa-qwen (2026-11-25-0856) the synthesis kept waiting on
+    // them, the slot that came free went to another research task, and the run ended with no report (0/5 criteria).
+    const primary = deliverablePath(store.meta.deliverables[0] ?? '');
+    const missing = primary && missingAll.includes(primary) ? [primary] : missingAll;
     // A review only inspects: it cannot create a missing deliverable, even if it may fix one (both Nov 24 research runs
     // had a QA review touching REPORT.md, which counted as "a writer" and kept the planner from being asked).
     const writes = (t: Task) => t.kind !== 'review' && mayTouch(t, missing);
@@ -418,7 +423,7 @@ export class Orchestrator {
     }
     if (!this.endgameLogged) {
       this.endgameLogged = true;
-      this.event('endgame', { workLeftMs: Math.round(workLeft), missing, writers: writers.map((t) => t.id) });
+      this.event('endgame', { workLeftMs: Math.round(workLeft), missing, alsoMissing: missingAll.filter((m) => !missing.includes(m)), writers: writers.map((t) => t.id) });
       this.d.journal.entry(`Endgame: ${formatDuration(Math.max(0, workLeft))} of work time left and ${missing.join(', ')} not written yet. Only ${writers.map((t) => t.id).join(', ')} may start now.`);
     }
     return { only: writes };

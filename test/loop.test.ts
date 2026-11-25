@@ -1694,3 +1694,44 @@ test('findings left in chat are kept when the session then errors (before the la
     h.cleanup();
   }
 });
+
+test('endgame: the main deliverable comes first, so research tasks for declared notes files are not its "writers"', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    deadlineMs: 4000,
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame from ~2.5 s
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        // As kapitsa-qwen's planner did: the notes are declared deliverables too, and the synthesis waits on all research.
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md — the answer', 'notes/a.md', 'notes/b.md'] });
+        board.add([task('research a', { touches: ['notes/a.md'] }), task('research b', { touches: ['notes/b.md'] }), task('synth', { touches: ['REPORT.md'], deps: ['t1', 't2'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.title === 'research a') {
+        for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5); // researches until told to finish
+        write(cwd, 'notes/a.md', 'notes');
+        return done();
+      }
+      if (t.title === 'research b') {
+        await sleep(3000); // would take the rest of the run
+        write(cwd, 'notes/b.md', 'notes');
+        return done();
+      }
+      write(cwd, 'REPORT.md', 'the report');
+      return done();
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.ok(fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')), 'the report was written');
+    const starts = h.events().filter((e) => e.type === 'task_start').map((e) => e.id);
+    assert.ok(!starts.includes('t2') || starts.indexOf('t3') < starts.indexOf('t2'), `synthesis before more research: ${starts}`);
+    const eg = h.events().find((e) => e.type === 'endgame')!;
+    assert.deepEqual([eg.missing, eg.alsoMissing], [['REPORT.md'], ['notes/a.md', 'notes/b.md']]);
+  } finally {
+    h.cleanup();
+  }
+});
