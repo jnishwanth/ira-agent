@@ -282,3 +282,14 @@ test('validateConfig: the final-verify window must leave time to check beyond th
   assert.equal(finalVerifyWindowMs(old, 4 * 3_600_000), 8 * 60_000, 'the min is clamped down to the max');
   assert.deepEqual(validateConfig(structuredClone(DEFAULT_CONFIG)), [], 'the defaults are valid');
 });
+
+test('validateConfig rejects endgame settings that would turn the endgame on for the whole run', async () => {
+  const { DEFAULT_CONFIG, validateConfig } = await import('../src/config.js');
+  const bad = (wrapUp: object) => validateConfig({ ...structuredClone(DEFAULT_CONFIG), wrapUp: { ...DEFAULT_CONFIG.wrapUp, ...wrapUp } } as any);
+  assert.deepEqual(bad({}), []);
+  assert.ok(bad({ endgameFraction: 0.5 }).some((e) => /endgameFraction/.test(e)));
+  assert.ok(bad({ endgameFraction: '0.15' }).some((e) => /endgameFraction/.test(e)));
+  assert.ok(bad({ endgameMinMs: NaN }).some((e) => /endgameMinMs/.test(e)));
+  assert.ok(bad({ endgameMaxMs: -1 }).some((e) => /endgameMaxMs/.test(e)));
+  assert.ok(bad({ endgameTaskFactor: -1 }).some((e) => /endgameTaskFactor/.test(e)));
+});

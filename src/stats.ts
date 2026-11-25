@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { Role } from './config.js';
 import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
-import { deliverablePath, mayTouch } from './board.js';
+import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 
 export const ERROR_KINDS = ['validation', 'blocked', 'aborted', 'no-match', 'timeout', 'exit', 'other'] as const;
@@ -564,7 +564,7 @@ export function citationGaps(runDir: string, wsDir: string, deliverables: string
     return { cited: links.size, unopened: [...links].filter(([k]) => !opened.has(k)).map(([, url]) => url) };
   };
   const all = gaps(deliverables);
-  const path = deliverablePath(deliverables[0] ?? '');
+  const path = mainDeliverable(deliverables);
   const main = path && deliverables.length > 1 ? gaps([path]) : undefined;
   return main?.cited ? { ...all, primary: { path: path!, ...main } } : all;
 }
@@ -732,7 +732,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   }
   // Tasks the planner itself created, from its add_tasks replies (not pre-flight's plan, not the red team's fix tasks).
   planner.tasks = roles.planner?.tasksAdded ?? 0;
-  const primaryPath = deliverablePath(meta.deliverables?.[0] ?? '');
+  const primaryPath = mainDeliverable(meta.deliverables);
   let primary: RunStats['primary'];
   if (primaryPath && firstStart) {
     const raw = (() => {

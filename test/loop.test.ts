@@ -1751,3 +1751,34 @@ test('endgameWindowMs: at least 1.5x the median task so far (a slow setup starts
   // A 12 h run with quick tasks keeps the configured cap.
   assert.equal(endgameWindowMs(w, min(720), [10, 12].map(min)), min(60));
 });
+
+test('endgame ends once the main deliverable exists: notes still missing do not hold the slots or ask the planner for them', async () => {
+  const h: Harness = await makeHarness({
+    workers: 2,
+    deadlineMs: 4000,
+    cfg: { maxAttempts: 1, wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // endgame from ~2.5 s
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md — the answer', 'notes/b.md'] });
+        board.add([task('synth', { touches: ['REPORT.md'] }), task('research b', { touches: ['notes/b.md'] })]);
+        return;
+      }
+      if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.title === 'synth') {
+        await sleep(2700); // lands inside the endgame
+        write(cwd, 'REPORT.md', 'the report');
+        return done();
+      }
+      for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5); // told to finish: ends without notes/b.md
+      return done('ran out');
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(!h.plannerPrompts.some((p) => /ENDGAME[\s\S]*notes\/b\.md/.test(p)), 'no endgame planner for the notes');
+  } finally {
+    h.cleanup();
+  }
+});

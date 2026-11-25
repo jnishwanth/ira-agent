@@ -177,7 +177,11 @@ export function validateConfig(c: IraConfig): string[] {
   if (c.budgets.steerAt <= 0 || c.budgets.steerAt >= 1) errs.push('budgets.steerAt must be in (0,1)');
   if (c.budgets.taskOutputTokens < 1000) errs.push('budgets.taskOutputTokens is too small to be useful (<1000)');
   if (c.failurePolicy.wrapUpAfter <= c.failurePolicy.replanAfter) errs.push('failurePolicy.wrapUpAfter must exceed replanAfter');
-  if (!(c.wrapUp.endgameTaskFactor >= 0)) errs.push('wrapUp.endgameTaskFactor must be >= 0');
+  // typeof: a JSON string ("0.15") compares as a number in JS and would slip past a plain >= check.
+  const num = (v: unknown, min: number, max = Infinity) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+  if (!num(c.wrapUp.endgameTaskFactor, 0)) errs.push('wrapUp.endgameTaskFactor must be a number >= 0');
+  for (const k of ['endgameMinMs', 'endgameMaxMs'] as const) if (!num(c.wrapUp[k], 0)) errs.push(`wrapUp.${k} must be a number >= 0`);
+  if (!num(c.wrapUp.endgameFraction, 0, 0.3)) errs.push('wrapUp.endgameFraction must be a number in [0, 0.3]');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
   const w = c.wrapUp;
   // A window no longer than the graceful stop leaves the final verifier no time to check anything. (Before Nov 24,

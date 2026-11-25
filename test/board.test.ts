@@ -334,3 +334,10 @@ test('worker prompt lists the three newest displaced saves and says how many old
   const p = buildWorkerPrompt(ctx, b.get('t1')!, { outputTokens: 1000, toolCalls: 5 }, { applied: true, patch: '/run/.ira/attempts/t1-a1.patch', displaced });
   assert.match(p, /also kept \(they may already be in this checkout\): \/run\/\.ira\/attempts\/t1-a1\.3\.patch, \S+t1-a1\.4\.patch, \S+t1-a1\.5\.patch \(and 2 older ones in \/run\/\.ira\/attempts\)/);
 });
+
+test('mainDeliverable: the first declared deliverable that names a file', async () => {
+  const { mainDeliverable } = await import('../src/board.js');
+  assert.equal(mainDeliverable(['A written verdict, cited', '`REPORT.md` — the answer', 'notes/']), 'REPORT.md');
+  assert.equal(mainDeliverable(['only prose']), undefined);
+  assert.equal(mainDeliverable(undefined), undefined);
+});

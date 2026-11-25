@@ -92,6 +92,15 @@ export function deliverablePath(text: string): string | undefined {
   return p && p !== '.' ? p : undefined;
 }
 
+/** The run's main deliverable: the first declared deliverable that names a file (a line of free text before it is skipped). */
+export function mainDeliverable(deliverables: string[] | undefined): string | undefined {
+  for (const d of deliverables ?? []) {
+    const p = deliverablePath(d);
+    if (p) return p;
+  }
+  return undefined;
+}
+
 /** A review task with no touches only inspects: it changes nothing and conflicts with nothing. */
 export function isInert(t: Pick<Task, 'kind' | 'touches'>): boolean {
   return t.kind === 'review' && t.touches.length === 0;

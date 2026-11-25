@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { Board, deliverablePath, mayTouch, type Task, type TaskResult } from './board.js';
+import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
@@ -111,23 +111,24 @@ export function wrapUpReserveMs(cfg: IraConfig, totalMs: number): number {
 }
 
 /**
- * How the final verifier spends a window of `windowMs`: checking until `budgetMs` (runAgent steers at 75% of it, then
- * finalizes: only report_dod is allowed), and the hard timeout at `hardMs`. `stopMs` is the graceful stop it needs to
- * deliver a verdict (one capped thinking turn + the call). undefined = not enough time to verify at all: skip it.
- * The hard timeout must come after the budget: when both fell at the same instant, 2 of 8 runs lost their verdict.
- */
-/**
- * How much work time before the reserve the endgame starts: the configured window (a share of the run, between its min
- * and max), but at least `endgameTaskFactor` × the median duration of the tasks done so far (two or more), so a slow
- * setup starts its synthesis in time; never more than 30% of the run.
+ * How much work time before the reserve the endgame starts: the configured window (a share of the run, at least its min),
+ * but at least `endgameTaskFactor` × the median duration of the work tasks done so far (two or more), so a slow setup
+ * starts its synthesis in time; never more than `endgameMaxMs` or 30% of the run. It can grow during a run: the endgame
+ * then starts on that tick, which is the point (the run is slower than the window assumed).
  */
 export function endgameWindowMs(w: IraConfig['wrapUp'], totalMs: number, doneDurationsMs: number[]): number {
   const base = Math.max(w.endgameMinMs, w.endgameFraction * totalMs);
   const d = doneDurationsMs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
   const typical = d.length >= 2 ? w.endgameTaskFactor * d[Math.floor(d.length / 2)] : 0;
-  return Math.min(Math.max(base, typical), Math.max(w.endgameMaxMs, typical), 0.3 * totalMs);
+  return Math.min(Math.max(base, typical), w.endgameMaxMs, 0.3 * totalMs);
 }
 
+/**
+ * How the final verifier spends a window of `windowMs`: checking until `budgetMs` (runAgent steers at 75% of it, then
+ * finalizes: only report_dod is allowed), and the hard timeout at `hardMs`. `stopMs` is the graceful stop it needs to
+ * deliver a verdict (one capped thinking turn + the call). undefined = not enough time to verify at all: skip it.
+ * The hard timeout must come after the budget: when both fell at the same instant, 2 of 8 runs lost their verdict.
+ */
 export function splitFinalVerify(windowMs: number, stopMs: number): { budgetMs: number; hardMs: number } | undefined {
   // The graceful stop is never shrunk: one cut short is how run A lost its verdict. Checking gets whatever is left; even a
   // few seconds are worth it, because the verifier can still mark criteria unchecked and list what is left (notChecked).
@@ -359,7 +360,8 @@ export class Orchestrator {
   private endgameMs(): number {
     const { cfg, store, board } = this.d;
     const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    const done = board.byStatus('done').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
+    // Work tasks only (the synthesis is one); a review is not a measure of how long writing takes.
+    const done = board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
     // Never shrinks: a fast task finishing must not end an endgame that has started.
     this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, done));
     return this.endgameWindow;
@@ -386,8 +388,11 @@ export class Orchestrator {
     // The main deliverable (the first declared) first. A research plan declares its notes files as deliverables too, and
     // then every research task counted as "a writer": in kapitsa-qwen (2026-11-25-0856) the synthesis kept waiting on
     // them, the slot that came free went to another research task, and the run ended with no report (0/5 criteria).
-    const primary = deliverablePath(store.meta.deliverables[0] ?? '');
-    const missing = primary && missingAll.includes(primary) ? [primary] : missingAll;
+    // Once it exists, the endgame is over: the declared notes still missing are not worth holding every slot for, and the
+    // planner must be free to declare completion.
+    const primary = mainDeliverable(store.meta.deliverables);
+    if (primary && !missingAll.includes(primary)) return undefined;
+    const missing = primary ? [primary] : missingAll;
     // A review only inspects: it cannot create a missing deliverable, even if it may fix one (both Nov 24 research runs
     // had a QA review touching REPORT.md, which counted as "a writer" and kept the planner from being asked).
     const writes = (t: Task) => t.kind !== 'review' && mayTouch(t, missing);
