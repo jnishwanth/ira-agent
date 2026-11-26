@@ -604,6 +604,7 @@ export class Orchestrator {
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       let signal = o.signal;
+      let heldStop: { signal: AbortSignal; holdMs: number } | undefined;
       let wallClockMs: number | undefined;
       if (o.endsAt !== undefined) {
         // Timed from here, once the session exists, not from the start of the window: a 3-min check timed from the start
@@ -613,7 +614,10 @@ export class Orchestrator {
           this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
           return { ok: problems.length === 0, problems };
         }
-        signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
+        // The window's end may wait for a report_dod in flight, up to the margin kept free before the deadline; the user's
+        // `ira stop --now` does not wait.
+        signal = this.userStop.signal;
+        heldStop = { signal: AbortSignal.timeout(times.hardMs), holdMs: cfg.wrapUp.finalVerifyMarginMs };
         wallClockMs = times.budgetMs;
       }
       const b = cfg.finalVerify.budgets;
@@ -624,6 +628,7 @@ export class Orchestrator {
         resultTool: 'report_dod',
         guard: handle.guard,
         signal,
+        heldStop,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
