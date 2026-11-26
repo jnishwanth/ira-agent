@@ -713,7 +713,7 @@ test('save hold: a bash heredoc write being generated is held like write; a plai
       await ag.idle(500);
     });
     setTimeout(() => soft.abort(), 5);
-    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
+    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40, holdBash: true });
     assert.deepEqual(log, [expect], command.slice(0, 20));
   }
 });
@@ -735,7 +735,7 @@ test('save hold: a bash call that turns out to write nothing stops holding as so
     log.push(ag.aborted ? 'aborted' : 'held');
   });
   setTimeout(() => soft.abort(), 5);
-  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40 });
+  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 40, holdBash: true });
   assert.deepEqual(log, ['aborted']);
 });
 
@@ -754,7 +754,7 @@ test('save hold: while finalizing, a bash heredoc the guard will block is not wa
     await ag.idle(1000);
   });
   const t0 = Date.now();
-  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 100, finalizeGraceMs: 60 }), isDone: () => sink.calls > 0, guard, tickMs: 5 });
+  await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 100, finalizeGraceMs: 60 }), isDone: () => sink.calls > 0, guard, tickMs: 5, holdBash: true });
   assert.ok(finalizeAt > 0, 'finalized');
   assert.ok(Date.now() - finalizeAt < 400, `finalize took ${Date.now() - finalizeAt} ms (grace 60)`);
   assert.ok(Date.now() - t0 < 1500);
@@ -777,7 +777,7 @@ test('save hold: a running bash write is held at most bashWriteHoldMs; a long ba
       await script(ag, log);
     });
     setTimeout(() => soft.abort(), 5);
-    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 20, bashWriteHoldMs: 80 });
+    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 20, bashWriteHoldMs: 80, holdBash: true });
     return log;
   };
   // cat > run.py, then a long benchmark in the same call: held while it starts, aborted once the cap passes.
@@ -796,4 +796,48 @@ test('save hold: a running bash write is held at most bashWriteHoldMs; a long ba
     log.push(ag.aborted ? 'aborted' : 'held');
   });
   assert.deepEqual(long, ['held']);
+});
+
+test('holdBash off (inspectors): a bash heredoc being generated does not hold the abort; dropSignal waits only for a save', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  {
+    const { sink, guard } = setup();
+    const soft = new AbortController();
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t !== 'go') {
+        if (t === FINALIZE_TEXT) sink.calls++;
+        return;
+      }
+      await sleep(15);
+      ag.startToolCall('bash'); // a final verifier writing a scratch script
+      await sleep(150);
+      log.push(ag.aborted ? 'aborted' : 'held');
+    });
+    setTimeout(() => soft.abort(), 5);
+    await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, softStop: soft.signal, softGraceMs: 20 });
+    assert.deepEqual(log, ['aborted'], 'not held without holdBash');
+  }
+  for (const [tool, expect] of [['add_tasks', ['written', 'stopped']], ['read', ['stopped early']]] as const) {
+    const { guard } = setup();
+    const drop = new AbortController();
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t !== 'go') return;
+      await sleep(15);
+      ag.startToolCall(tool); // a planner adding tasks, or just reading
+      setTimeout(() => drop.abort(), 5);
+      await sleep(100);
+      if (ag.aborted) return void log.push('stopped early');
+      ag.callTool(tool, 50);
+      log.push('written');
+      ag.turnEnd();
+      await ag.idle(500);
+      log.push(ag.aborted ? 'stopped' : 'kept running');
+    });
+    const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => false, guard, tickMs: 5, saveTools: ['add_tasks'], dropSignal: drop.signal });
+    assert.deepEqual(log, [...expect], tool);
+    assert.equal(r.reason, 'stopped');
+    assert.equal(r.finalized, false, 'no finalize step');
+  }
 });

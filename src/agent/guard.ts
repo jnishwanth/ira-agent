@@ -88,7 +88,9 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
         const cmd = String(input.command ?? '');
         const hit = deny.find((r) => r.test(cmd));
         if (hit) {
-          return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach, or report it in ${resultTool}.`);
+          // The planner's finalize tools are board edits, not a result tool to report a problem in.
+          const report = opts.finalizeHint ? '' : `, or report it in ${resultTool}`;
+          return block(tool, cmd, `${BLOCK_REASONS.policy} (publishing, privilege escalation and remote-code patterns are not allowed). Do not retry it or work around it; choose another approach${report}.`);
         }
         // Best-effort: the write tool's confinement for bash redirects and tee (Inkling-2-mini writes every file through
         // bash, Nov 25). Seatbelt stays the hard boundary; a target the text cannot place (one that starts with a variable

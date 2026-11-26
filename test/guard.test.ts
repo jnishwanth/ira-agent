@@ -108,3 +108,14 @@ test('fetchedUrls: pages curl/wget download as direct arguments; status checks a
   assert.deepEqual(fetchedUrls('for u in "https://a.example/x"; do curl -s "$u"; done').urls, [], 'a loop variable is not seen');
   assert.deepEqual(fetchedUrls('echo https://a.example/x').urls, [], 'not a download');
 });
+
+test('guard: the policy block names a result tool to report in only for roles that have one (not the planner)', () => {
+  const reason = (opts: Record<string, unknown>) => {
+    let handler: any;
+    makeGuard({ root: '/ira-guard-test', denyBash: ['\\bnpm publish\\b'], ...opts }).extension({ on: (n: string, h: any) => void (n === 'tool_call' && (handler = h)) } as any);
+    return handler({ toolName: 'bash', input: { command: 'npm publish' } }).reason as string;
+  };
+  assert.match(reason({}), /or report it in finish_task\.$/);
+  assert.match(reason({ finalizeTools: ['propose_plan'] }), /or report it in propose_plan\.$/);
+  assert.doesNotMatch(reason({ finalizeTools: ['add_tasks', 'update_task'], finalizeHint: 'make your board edits now' }), /report it in/);
+});

@@ -306,3 +306,11 @@ test('experiments: planAhead and plannerTopupThinking are validated, and named a
   assert.deepEqual(validateConfig(on), []);
   assert.deepEqual(settingOverrides(on), ['planAhead=true (default false)', 'planner top-up level=medium budget=8192 (default: as the planner)']);
 });
+
+test('validateConfig: wrap-up timings that would break a run are refused (a string, NaN or a negative)', () => {
+  for (const [k, v] of [['verifierGraceMs', '60000'], ['finalVerifyMinMs', NaN], ['finalVerifyMarginMs', -1], ['finalVerifyFraction', '0.04']] as const) {
+    const cfg = structuredClone(DEFAULT_CONFIG);
+    (cfg.wrapUp as any)[k] = v;
+    assert.ok(validateConfig(cfg).some((e) => e.includes(`wrapUp.${k}`)), `${k} = ${JSON.stringify(v)}`);
+  }
+});

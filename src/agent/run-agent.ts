@@ -74,6 +74,17 @@ export interface RunOptions {
   serverUp?: () => Promise<boolean>;
   /** How long a running bash call that writes a file holds an abort (default BASH_WRITE_HOLD_MS). */
   bashWriteHoldMs?: number;
+  /**
+   * Hold aborts for bash calls too, like write/edit (workers: Inkling-2-mini writes every file through bash). Off for the
+   * roles that cannot edit the workspace: an inspector's bash writes are scratch files, and holding its budget abort for
+   * them could push the wrap-up final verifier's finalize past its hard timeout and lose the verdict (review, Nov 26).
+   */
+  holdBash?: boolean;
+  /**
+   * Stop as soon as no save is in flight: no steer and no finalize step, but a board edit or a write being generated or
+   * run lands first (the endgame dropping a planner; a hard abort lost an add_tasks mid-stream, review Nov 26).
+   */
+  dropSignal?: AbortSignal;
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
   resultTool?: string;
   /** More tools whose call holds a budget abort while it is being generated or executed, like write/edit (the planner's board edits). */
@@ -165,7 +176,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   // What a call being generated may hold the abort for: a save, or any bash (a heredoc write is known only once streamed).
   // While finalizing, only what the guard still lets run (the result tool, the planner's board edits): waiting for a
   // write or a bash heredoc it will block saves nothing.
-  const holdable = (name: string) => (o.guard.finalizing ? name === resultTool || !!o.saveTools?.includes(name) : saves(name) || name === 'bash');
+  const holdable = (name: string) => (o.guard.finalizing ? name === resultTool || !!o.saveTools?.includes(name) : saves(name) || (!!o.holdBash && name === 'bash'));
   const generating = new Set<number>(); // content indexes of held calls still streaming
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
@@ -192,6 +203,11 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
 
   const check = () => {
+    if (o.dropSignal?.aborted && !hardStopped && !saving()) {
+      hardStopped = true;
+      void agent.abort().catch(() => {});
+      return;
+    }
     if (o.guard.finalizing || pending || hardStopped || o.isDone()) return;
     if (o.softStop?.aborted) {
       if (softAt === undefined) {
@@ -254,7 +270,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const calls = ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && holdable(c.name)) : [];
       savesRunning = new Set(calls.filter((c: any) => c.name !== 'bash' && saves(c.name)).map((c: any) => String(c.id)));
       bashWritesRunning.clear();
-      for (const c of calls) if (c.name === 'bash' && bashWrites(c.arguments?.command).length) bashWritesRunning.set(String(c.id), Date.now());
+      if (o.holdBash) for (const c of calls) if (c.name === 'bash' && bashWrites(c.arguments?.command).length) bashWritesRunning.set(String(c.id), Date.now());
       generating.clear();
       // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
       // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
@@ -283,6 +299,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   };
   o.signal?.addEventListener('abort', onAbort);
   if (o.signal?.aborted) onAbort();
+  o.dropSignal?.addEventListener('abort', check);
 
   // One prompt, tolerating rejection (abort and provider failures surface as lastError, not as exceptions).
   const prompt = async (text: string) => {
@@ -331,6 +348,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   } finally {
     clearInterval(tick);
     o.signal?.removeEventListener('abort', onAbort);
+    o.dropSignal?.removeEventListener('abort', check);
     unsub();
   }
 }

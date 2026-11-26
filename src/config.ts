@@ -209,6 +209,7 @@ export function validateConfig(c: IraConfig): string[] {
   // typeof: a JSON string ("0.15") compares as a number in JS and would slip past a plain >= check.
   const num = (v: unknown, min: number, max = Infinity) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
   if (!num(c.wrapUp.endgameTaskFactor, 0)) errs.push('wrapUp.endgameTaskFactor must be a number >= 0');
+  for (const k of ['verifierGraceMs', 'finalVerifyMinMs', 'finalVerifyMarginMs'] as const) if (!num(c.wrapUp[k], 0)) errs.push(`wrapUp.${k} must be a number >= 0`);
   for (const k of ['endgameMinMs', 'endgameMaxMs'] as const) if (!num(c.wrapUp[k], 0)) errs.push(`wrapUp.${k} must be a number >= 0`);
   if (!num(c.wrapUp.endgameFraction, 0, 0.3)) errs.push('wrapUp.endgameFraction must be a number in [0, 0.3]');
   for (const [role, t] of Object.entries(c.thinking)) if (!(t.budget > 0)) errs.push(`thinking.${role}.budget must be > 0`);
@@ -221,7 +222,7 @@ export function validateConfig(c: IraConfig): string[] {
   // A window no longer than the graceful stop leaves the final verifier no time to check anything. (Before Nov 24,
   // finalVerifyMaxMs capped only the checking time; an old 8-min value is still valid: 5 min checking + the 3-min stop.)
   if (!(w.finalVerifyMaxMs > c.budgets.finalizeGraceMs)) errs.push('wrapUp.finalVerifyMaxMs (the whole final-verify window, checking + stop) must exceed budgets.finalizeGraceMs (the stop)');
-  if (!(w.finalVerifyFraction >= 0 && w.finalVerifyFraction < 0.25)) errs.push('wrapUp.finalVerifyFraction must be in [0, 0.25)');
+  if (!num(w.finalVerifyFraction, 0) || !(w.finalVerifyFraction < 0.25)) errs.push('wrapUp.finalVerifyFraction must be in [0, 0.25)');
   for (const p of c.guard.denyBash) {
     try { new RegExp(p, 'i'); } catch { errs.push(`guard.denyBash has an invalid regex: ${p}`); }
   }

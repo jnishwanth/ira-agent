@@ -111,7 +111,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 /** Pre-flight session (runs in the user's terminal process, before the daemon exists). Read-only tools + ask_user/propose_plan. */
 export function piPreflightFactory(env: AgentEnv): PreflightFactory {
   return async ({ cwd, tools }) => {
-    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash });
+    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash, finalizeTools: ['propose_plan'] });
     const session = await createRoleSession(env, {
       role: 'preflight',
       cwd,

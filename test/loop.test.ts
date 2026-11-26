@@ -1448,6 +1448,7 @@ test('a crash in settle saves the attempt’s work for the retry; a crash after 
     assert.equal(await h.orch.run(), 'completed');
     assert.ok(h.events().some((e) => e.type === 'task_crash' && e.id === 't1'));
     assert.ok(h.events().some((e) => e.type === 'stale_worktree_saved' && e.id === 't1'));
+    assert.equal(h.events().filter((e) => e.type === 'stale_worktree_saved' && e.id === 't1').length, 1, 'saved once: the retry does not find the worktree and save the same work again');
     assert.ok(sawWip, 'the retry started from the crashed attempt’s files');
     assert.ok(h.events().some((e) => e.type === 'task_crash' && e.id === 't2'));
     assert.equal(h.board.get('t2')!.status, 'done', 'merged work is not turned back into a retry');
@@ -1920,5 +1921,33 @@ test('final verification: traces of the run in the main deliverable are always r
     } finally {
       h.cleanup();
     }
+  }
+});
+
+test('final verification: a report that checked nothing (every criterion unchecked) is not a verified head; wrap-up checks again', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 3000,
+    cfg: WRAP_CFG,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: structuredClone(TEST_PLAN.dod) });
+        board.add([task('make it')]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'unchecked', evidence: 'stopped before checking' }] } : { items: [{ id: 'd1', status: 'pass', evidence: 'checked in wrap-up' }] }),
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.finalPrompts.length, 2, 'wrap-up checked the head the first round never looked at');
+    assert.equal(h.store.meta.dod[0].status, 'pass');
+  } finally {
+    h.cleanup();
   }
 });

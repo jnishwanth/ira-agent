@@ -174,6 +174,8 @@ export class Orchestrator {
   private readonly taskSoft = new Map<string, AbortController>();
   /** Lets the endgame drop a planner that would only compete with the deliverable for the decode queue. */
   private plannerStop?: AbortController;
+  /** The endgame's drop of a running planner: it stops at once unless a board edit is in flight (runAgent dropSignal). */
+  private plannerDrop?: AbortController;
   private endgameLogged = false;
   private endgamePlans = 0;
   private endgameWindow = 0;
@@ -424,8 +426,8 @@ export class Orchestrator {
       if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
       // Starts are held below until a writer exists, so a planner started just before the endgame (up to its 20-min
       // budget) would idle every slot: drop it, and the endgame planner is asked on the next tick.
-      if (this.planner && !this.plannerForEndgame && this.plannerStop && !this.plannerStop.signal.aborted) {
-        this.plannerStop.abort();
+      if (this.planner && !this.plannerForEndgame && this.plannerDrop && !this.plannerDrop.signal.aborted) {
+        this.plannerDrop.abort();
         this.event('endgame_planner_dropped', { reason: 'no task writes the missing deliverables' });
       }
       return {
@@ -442,8 +444,8 @@ export class Orchestrator {
         this.event('endgame_steer', { id });
       }
     }
-    if (this.planner && this.plannerStop && !this.plannerStop.signal.aborted) {
-      this.plannerStop.abort();
+    if (this.planner && this.plannerDrop && !this.plannerDrop.signal.aborted) {
+      this.plannerDrop.abort();
       this.event('endgame_planner_dropped');
     }
     if (!this.endgameLogged) {
@@ -598,10 +600,14 @@ export class Orchestrator {
       } catch (err: any) {
         this.event('trace_scan_error', { error: String(err?.message ?? err) });
       }
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined);
+      handle = await factory.finalVerifier({ cwd, prompt });
+      this.recordSession('finalverify', handle);
       let signal = o.signal;
       let wallClockMs: number | undefined;
       if (o.endsAt !== undefined) {
-        // Timed from here, not from the start of the window: a 3-min check timed from the start would eat the whole stop.
+        // Timed from here, once the session exists, not from the start of the window: a 3-min check timed from the start
+        // would eat the whole stop, and the session's creation would come out of it too (review, Nov 26).
         const times = splitFinalVerify(o.endsAt - Date.now(), cfg.budgets.finalizeGraceMs);
         if (!times) {
           this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
@@ -610,9 +616,6 @@ export class Orchestrator {
         signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
         wallClockMs = times.budgetMs;
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined);
-      handle = await factory.finalVerifier({ cwd, prompt });
-      this.recordSession('finalverify', handle);
       const b = cfg.finalVerify.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
@@ -643,6 +646,10 @@ export class Orchestrator {
       if (report) {
         verified = true;
         this.verdictHead = this.verifiedHead;
+        // A report that checked nothing (every criterion "unchecked": the verifier was stopped first) verified nothing on
+        // this head, like a check the server cut short: wrap-up checks again instead of trusting it (it read as a pass,
+        // review Nov 26). A round that checked some keeps the rest as unknown with the earlier verdict as a note.
+        if (report.items.length > 0 && report.items.every((i) => i.status === 'unchecked')) this.verifiedHead = undefined;
         store.update((m) => {
           for (const it of report.items) {
             const d = m.dod.find((x) => x.id === it.id);
@@ -762,6 +769,7 @@ export class Orchestrator {
     this.plannerNotes = [];
     const liveBefore = board.byStatus('pending').length + this.running.size;
     const stop = (this.plannerStop = new AbortController());
+    const drop = (this.plannerDrop = new AbortController());
     this.plannerForEndgame = forEndgame;
     this.event('planner_start', { reason: reason.split('\n')[0] });
     this.planner = (async () => {
@@ -772,7 +780,7 @@ export class Orchestrator {
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
         handle = await factory.planner({ prompt, cwd: ws.wsDir, topup: store.meta.dod.length > 0 });
         this.recordSession('planner', handle);
-        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), dropSignal: drop.signal, serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
         const evidence = handle.declared();
@@ -815,6 +823,8 @@ export class Orchestrator {
         // Keep the attempt's work before anything else: the next attempt carries the patch forward.
         const saved = await this.d.ws.saveStale(task.id, task.attempts).catch(() => undefined);
         if (saved) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(saved) });
+        // Saved: the next attempt must not find it and save the same work again under its own number (review, Nov 26).
+        if (saved) await this.d.ws.removeTaskWorktree(task.id).catch(() => {});
         try {
           this.d.board.fail(task.id, `internal error: ${err?.message ?? err}`);
         } catch { /* task already settled */ }
@@ -848,7 +858,7 @@ export class Orchestrator {
     try {
       handle = await factory.worker({ task, cwd, prompt });
       this.recordSession('worker', handle, task);
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
     }
