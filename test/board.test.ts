@@ -339,6 +339,13 @@ test('mainDeliverable: the first declared deliverable that names a file', async 
   const { mainDeliverable } = await import('../src/board.js');
   assert.equal(mainDeliverable(['A written verdict, cited', '`REPORT.md` — the answer', 'notes/']), 'REPORT.md');
   assert.equal(mainDeliverable(['only prose']), undefined);
+  // Notes listed first (A/B run 2026-11-26-1608): a document in a directory of declared documents is not the main one.
+  assert.equal(mainDeliverable(['notes/constrained-decoding.md', 'notes/reasoning-effort.md', 'notes/serving.md', 'REPORT.md']), 'REPORT.md');
+  assert.equal(mainDeliverable(['notes/a.md', 'notes/b.md', 'docs/REPORT.md']), 'docs/REPORT.md', 'alone in its directory');
+  assert.equal(mainDeliverable(['src/a.js', 'src/b.js', 'README.md']), 'src/a.js', 'code in a shared directory is not notes');
+  assert.equal(mainDeliverable(['REPORT.md', 'README.md', 'notes/a.md']), 'REPORT.md', 'the workspace root is not a notes directory');
+  assert.equal(mainDeliverable(['notes/a.md', 'notes/b.md']), 'notes/a.md', 'all notes: the first');
+  assert.equal(mainDeliverable(['src/semver.js', 'bin/semver.js', 'test/a.test.js', 'test/b.test.js', 'README.md']), 'src/semver.js');
   assert.equal(mainDeliverable(undefined), undefined);
 });
 

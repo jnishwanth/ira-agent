@@ -392,7 +392,7 @@ export class Orchestrator {
     if (workLeft > this.endgameMs()) return undefined;
     const missingAll = this.missingDeliverables();
     if (missingAll.length === 0) return undefined;
-    // The main deliverable (the first declared) first. A research plan declares its notes files as deliverables too, and
+    // The main deliverable (the first declared that is not a notes file; mainDeliverable) first. A research plan declares its notes files as deliverables too, and
     // then every research task counted as "a writer": in kapitsa-qwen (2026-11-25-0856) the synthesis kept waiting on
     // them, the slot that came free went to another research task, and the run ended with no report (0/5 criteria).
     // Once it exists, the endgame is over: the declared notes still missing are not worth holding every slot for, and the

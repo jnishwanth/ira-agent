@@ -57,5 +57,5 @@ test('findTraces: a long document needs a summary or answer among its first top-
 test('workerSystem: the reader rule only with enforceTraces; otherwise the plain worker prompt', () => {
   assert.equal(workerSystem(false), WORKER_SYSTEM);
   assert.doesNotMatch(WORKER_SYSTEM, /read on its own/);
-  assert.match(workerSystem(true), /^[\s\S]*\n- The run's main deliverable \(the first one listed\) is read on its own/);
+  assert.match(workerSystem(true), /^[\s\S]*\n- The run's main deliverable \(the file the user reads, listed first; not the notes files\) is read on its own/);
 });

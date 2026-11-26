@@ -23,7 +23,7 @@ Rules
 - When finished, or when told to wrap up, call finish_task exactly once. status "done" only if the done-criterion is truly met; "partial" if useful work exists but it is not met; "failed" if you could not make progress. Summary: 2-5 sentences naming the files you changed. Put guesses under "assumptions" and out-of-scope leftovers under "followups".`;
 
 /** The worker's rule for the main deliverable's reader, added with finalVerify.enforceTraces (src/traces.ts). */
-const READER_RULE = `- The run's main deliverable (the first one listed) is read on its own, by someone who never sees the run: answer first, and keep out task ids, notes about the work ("added in this task") and pointers to notes files. Cite the sources themselves.`;
+const READER_RULE = `- The run's main deliverable (the file the user reads, listed first; not the notes files) is read on its own, by someone who never sees the run: answer first, and keep out task ids, notes about the work ("added in this task") and pointers to notes files. Cite the sources themselves.`;
 
 /** The worker's system prompt for a run: the same for every worker session of it (the prefix cache). */
 export function workerSystem(enforceTraces: boolean): string {
