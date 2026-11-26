@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, validateConfig, writeRunAgentDir } from '../src/config.js';
-import { RunStore, createRun, listRuns, resolveRun, runPaths } from '../src/run.js';
-import { Journal, journalEntryForTask, renderReport } from '../src/journal.js';
+import { DEFAULT_CONFIG, deepMerge, loadConfig, resolveModel, settingOverrides, validateConfig, writeRunAgentDir } from '../src/config.js';
+import { RunStore, createRun, isRunAlive, listRuns, resolveRun, runPaths } from '../src/run.js';
+import { Journal, journalEntryForTask, missingDeliverables, renderReport } from '../src/journal.js';
 import { Board } from '../src/board.js';
 
 let tmp: string;
@@ -217,4 +217,100 @@ test('renderReport: a stopped run says what got done, and does not claim "0 met"
   assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
   const open = renderReport({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
   assert.match(open, /1 unfinished/);
+});
+
+test('renderReport marks declared deliverable files that were never written', () => {
+  const { meta, tasks } = sampleRun();
+  const m = { ...meta, deliverables: ['REVIEW.md — final review', 'notes/knx.md', 'a summary in chat'] };
+  const md = renderReport({ meta: m, tasks, commits: [], missingDeliverables: ['REVIEW.md'] });
+  assert.match(md, /- ❌ `REVIEW\.md — final review` \(not written\)/);
+  assert.match(md, /- ✅ `notes\/knx\.md`/);
+  assert.match(md, /- `a summary in chat`/, 'free-text deliverables are not judged');
+  assert.match(renderReport({ meta: m, tasks, commits: [] }), /- `REVIEW\.md — final review`\n/, 'no marks without the check');
+});
+
+test('missingDeliverables checks only path-like deliverables against the workspace', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-deliv-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'notes'));
+    fs.writeFileSync(path.join(ws, 'notes', 'knx.md'), 'x');
+    assert.deepEqual(missingDeliverables(['notes/knx.md', 'REVIEW.md — review', 'free text'], ws), ['REVIEW.md']);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('resolveRun/listRuns: a moved or renamed run folder is reported where it is now, not where run.json says it was created', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-state-test-'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-moved-'));
+  try {
+    const r = createRun({ home, objective: 'moved run', deadline: new Date(Date.now() + 60_000), workers: 1 });
+    const renamed = path.join(home, 'runs', 'renamed');
+    fs.renameSync(r.runDir, renamed);
+    assert.equal(resolveRun(home, r.id).runDir, renamed, 'found by id in its new folder');
+    assert.equal(listRuns(home)[0].meta.runDir, renamed);
+    const moved = path.join(elsewhere, 'backup');
+    fs.renameSync(renamed, moved);
+    assert.equal(resolveRun(home, moved).runDir, moved, 'found by path');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('isRunAlive: running or paused (waiting for the model server) with a live daemon; one rule for ira status and ira stats', () => {
+  assert.equal(isRunAlive({ status: 'running', pid: process.pid }), true);
+  assert.equal(isRunAlive({ status: 'paused', pid: process.pid }), true, 'a paused daemon is waiting, not dead');
+  assert.equal(isRunAlive({ status: 'running', pid: undefined }), false);
+  assert.equal(isRunAlive({ status: 'completed', pid: process.pid }), false);
+});
+
+test('settingOverrides: names each thinking setting that differs from the defaults (printed at start, so a leftover config.json is noticed)', () => {
+  assert.deepEqual(settingOverrides(structuredClone(DEFAULT_CONFIG)), [], 'defaults: nothing to say');
+  const cfg = deepMerge(structuredClone(DEFAULT_CONFIG), { thinking: { planner: { level: 'medium' }, verifier: { budget: 1024 } } });
+  assert.deepEqual(settingOverrides(cfg), ['planner level=medium (default high)', 'verifier budget=1024 (default 2048)']);
+  assert.equal(cfg.thinking.planner.budget, 8192, 'overriding the level keeps the default budget (deepMerge)');
+});
+
+test('validateConfig: the final-verify window must leave time to check beyond the graceful stop; an old 8-min max still works', async () => {
+  const { finalVerifyWindowMs } = await import('../src/loop.js');
+  const bad = deepMerge(structuredClone(DEFAULT_CONFIG), { wrapUp: { finalVerifyMaxMs: 3 * 60_000 } }); // = the 3-min stop
+  assert.ok(validateConfig(bad).some((e) => /finalVerifyMaxMs .* must exceed budgets\.finalizeGraceMs/.test(e)));
+  // Before Nov 24 finalVerifyMaxMs capped only the checking time, and 8 min was the default: such a config must still start.
+  const old = deepMerge(structuredClone(DEFAULT_CONFIG), { wrapUp: { finalVerifyMaxMs: 8 * 60_000 } });
+  assert.deepEqual(validateConfig(old), []);
+  assert.equal(finalVerifyWindowMs(old, 4 * 3_600_000), 8 * 60_000, 'the min is clamped down to the max');
+  assert.deepEqual(validateConfig(structuredClone(DEFAULT_CONFIG)), [], 'the defaults are valid');
+});
+
+test('validateConfig rejects endgame settings that would turn the endgame on for the whole run', async () => {
+  const { DEFAULT_CONFIG, validateConfig } = await import('../src/config.js');
+  const bad = (wrapUp: object) => validateConfig({ ...structuredClone(DEFAULT_CONFIG), wrapUp: { ...DEFAULT_CONFIG.wrapUp, ...wrapUp } } as any);
+  assert.deepEqual(bad({}), []);
+  assert.ok(bad({ endgameFraction: 0.5 }).some((e) => /endgameFraction/.test(e)));
+  assert.ok(bad({ endgameFraction: '0.15' }).some((e) => /endgameFraction/.test(e)));
+  assert.ok(bad({ endgameMinMs: NaN }).some((e) => /endgameMinMs/.test(e)));
+  assert.ok(bad({ endgameMaxMs: -1 }).some((e) => /endgameMaxMs/.test(e)));
+  assert.ok(bad({ endgameTaskFactor: -1 }).some((e) => /endgameTaskFactor/.test(e)));
+});
+
+test('experiments: planAhead and plannerTopupThinking are validated, and named at start when on', () => {
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  assert.equal(cfg.planAhead, false);
+  assert.equal(cfg.plannerTopupThinking, undefined);
+  assert.deepEqual(validateConfig(cfg), []);
+  assert.deepEqual(validateConfig({ ...cfg, planAhead: 'yes' as any }), ['planAhead must be true or false']);
+  for (const bad of [{ level: 'max', budget: 4096 }, { level: 'medium', budget: '8192' }, { level: 'medium' }])
+    assert.equal(validateConfig({ ...cfg, plannerTopupThinking: bad as any }).length, 1, JSON.stringify(bad));
+  const on = { ...cfg, planAhead: true, plannerTopupThinking: { level: 'medium' as const, budget: 8192 } };
+  assert.deepEqual(validateConfig(on), []);
+  assert.deepEqual(settingOverrides(on), ['planAhead=true (default false)', 'planner top-up level=medium budget=8192 (default: as the planner)']);
+});
+
+test('validateConfig: wrap-up timings that would break a run are refused (a string, NaN or a negative)', () => {
+  for (const [k, v] of [['verifierGraceMs', '60000'], ['finalVerifyMinMs', NaN], ['finalVerifyMarginMs', -1], ['finalVerifyFraction', '0.04']] as const) {
+    const cfg = structuredClone(DEFAULT_CONFIG);
+    (cfg.wrapUp as any)[k] = v;
+    assert.ok(validateConfig(cfg).some((e) => e.includes(`wrapUp.${k}`)), `${k} = ${JSON.stringify(v)}`);
+  }
 });

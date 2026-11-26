@@ -132,6 +132,95 @@ test('savePatch keeps a failed attempt\'s work (including new files) and returns
   assert.ok(fs.existsSync(path.join(fresh, 'wip.py')));
 });
 
+test('savePatch after a merge conflict keeps the committed attempt, and it carries forward onto the new head', async () => {
+  const repo = fixtureRepo('repo-conflict-patch');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-conf-patch'), slug: 'cpatch', objective: 'x', repoPath: repo });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d1, 'a.txt', 'line1\nCHANGED-BY-T1\nline3\n');
+  write(d2, 'a.txt', 'line1\nCHANGED-BY-T2\nline3\n');
+  write(d2, 'notes.md', 'fourteen minutes of findings\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  await ws.commitTask('t2', 'ira(t2)');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  assert.equal((await ws.integrate('t2')).ok, false);
+  const file = await ws.savePatch('t2', 1);
+  assert.ok(file, 'the committed work is in the patch');
+  assert.match(fs.readFileSync(file!, 'utf8'), /fourteen minutes of findings/);
+  await ws.removeTaskWorktree('t2');
+  const fresh = await ws.createTaskWorktree('t2'); // from the new head, which has t1's change
+  // Its a.txt hunk conflicts with t1's, so it does not apply as a whole (the retry is pointed at the file instead), and
+  // a failed apply leaves the checkout clean.
+  assert.equal(await ws.applyPatch('t2', file!), false);
+  assert.equal(sh(fresh, 'git status --porcelain'), '');
+  // Without the conflicting file it applies on the new head: the patch is based where the task branch started.
+  const other = await ws.createTaskWorktree('t3');
+  write(other, 'b.txt', 'b\n');
+  await ws.commitTask('t3', 'ira(t3)');
+  const p3 = await ws.savePatch('t3', 1);
+  await ws.removeTaskWorktree('t3');
+  await ws.createTaskWorktree('t3');
+  assert.equal(await ws.applyPatch('t3', p3!), true, 'a committed attempt carries forward');
+});
+
+test('saveStale: clears a dead daemon’s index.lock and aborts its rebase before saving; copies the files if git cannot diff', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-savestale'), slug: 'savestale', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes.md', 'an hour of notes\n');
+  const gitDir = sh(dir, 'git rev-parse --git-dir');
+  const lock = path.resolve(dir, gitDir, 'index.lock');
+  // A fresh lock may belong to a git command still running: left alone, so git cannot diff and the files are copied.
+  fs.writeFileSync(lock, '');
+  const fresh = await ws.saveStale('t1', 1);
+  assert.ok(fresh && fresh.endsWith('t1-a1-files'), String(fresh));
+  assert.ok(fs.existsSync(lock));
+  // A stale one (a dead daemon's) is removed and the work saved as a patch.
+  const old = (Date.now() - 60_000) / 1000;
+  fs.utimesSync(lock, old, old);
+  const p = await ws.saveStale('t1', 2);
+  assert.ok(p && p.endsWith('t1-a2.patch'));
+  assert.match(fs.readFileSync(p!, 'utf8'), /an hour of notes/);
+  // A worktree git cannot read at all: the files are copied before createTaskWorktree deletes it.
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d2, 'draft.md', 'half a report\n');
+  fs.writeFileSync(path.join(d2, '.git'), 'gitdir: /nonexistent\n');
+  const copy = await ws.saveStale('t2', 1);
+  assert.ok(copy && copy.endsWith('t2-a1-files'));
+  assert.equal(fs.readFileSync(path.join(copy!, 'draft.md'), 'utf8'), 'half a report\n');
+  assert.ok(!fs.existsSync(path.join(copy!, '.git')));
+  assert.equal(await ws.saveStale('t9', 1), undefined, 'no worktree: nothing to save');
+});
+
+test('savePatch never overwrites an earlier save under the same attempt number; the displaced one is kept and listed', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-rotate'), slug: 'rotate', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes.md', 'the verified attempt\n');
+  const first = await ws.savePatch('t1', 1);
+  assert.equal(await ws.savePatch('t1', 1), first, 'the same work again: nothing displaced');
+  assert.deepEqual(ws.displacedPatches('t1'), []);
+  write(dir, 'notes.md', 'a weaker redo\n');
+  await ws.savePatch('t1', 1);
+  assert.match(fs.readFileSync(first!, 'utf8'), /weaker redo/);
+  const displaced = ws.displacedPatches('t1');
+  assert.deepEqual(displaced.map((f) => path.basename(f)), ['t1-a1.1.patch']);
+  assert.match(fs.readFileSync(displaced[0], 'utf8'), /the verified attempt/);
+  assert.deepEqual(ws.displacedPatches('t10'), [], 'another task’s saves are not listed');
+  // Numeric order, oldest first (a1.10 after a1.2).
+  for (const k of [2, 10]) fs.writeFileSync(first!.replace(/\.patch$/, `.${k}.patch`), `save ${k}`);
+  assert.deepEqual(ws.displacedPatches('t1').map((f) => path.basename(f)), ['t1-a1.1.patch', 't1-a1.2.patch', 't1-a1.10.patch']);
+});
+
+test('savePatch after a crash between copy and write does not keep the same save twice', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-dup'), slug: 'dup', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'n.md', 'first\n');
+  const file = (await ws.savePatch('t1', 1))!;
+  fs.copyFileSync(file, file.replace(/\.patch$/, '.1.patch')); // the copy happened, then the daemon died before the write
+  write(dir, 'n.md', 'rewritten\n');
+  await ws.savePatch('t1', 1);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.startsWith('t1-a1')).sort(), ['t1-a1.1.patch', 't1-a1.patch']);
+});
+
 test('diff is truncated for verifier prompts', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-diff'), slug: 'diff', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');
@@ -163,4 +252,19 @@ test('Mutex serializes critical sections and survives a failing one', async () =
   const results = await Promise.allSettled([job('a', 30), job('b', 5, true), job('c', 1)]);
   assert.deepEqual(order, ['a:start', 'a:end', 'b:start', 'b:end', 'c:start', 'c:end']);
   assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
+});
+
+test('filesAddedSinceBase: only the files the run added, not the user’s own (repo mode) or IRA’s OBJECTIVE.md (fresh)', async () => {
+  const repo = fixtureRepo('repo-added');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-added'), slug: 'added', objective: 'x', repoPath: repo });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'notes/n.md', 'n\n');
+  write(dir, 'notes/résumé.md', 'r\n'); // git quotes non-ASCII paths unless -z
+  write(dir, 'a.txt', 'changed\n'); // the user's file, edited: not added
+  await ws.commitTask('t1', 'ira(t1): notes');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  assert.deepEqual((await ws.filesAddedSinceBase()).sort(), ['notes/n.md', 'notes/résumé.md']);
+  assert.ok((await ws.trackedFiles()).includes('a.txt'));
+  const fresh = (await Workspace.init({ runDir: path.join(tmp, 'run-added-fresh'), slug: 'f', objective: 'x' })).ws;
+  assert.deepEqual(await fresh.filesAddedSinceBase(), []);
 });

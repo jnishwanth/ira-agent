@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import { Board } from './board.js';
-import { iraHome, loadConfig } from './config.js';
+import { iraHome, loadConfig, resolveModel } from './config.js';
 import { readJson } from './fsutil.js';
 import { Journal } from './journal.js';
 import { Orchestrator, persistBoard } from './loop.js';
 import { RunStore } from './run.js';
-import { isServerUp } from './server.js';
+import { describeServer, isServerUp } from './server.js';
 import { sleepManager } from './sleep.js';
 import { Workspace } from './workspace.js';
 import { piSessionFactory } from './agent/factory.js';
@@ -28,7 +28,20 @@ export async function runDaemon(runDir: string): Promise<number> {
   process.env.WEB_SEARCH_WAIT_MS ??= '90000';
 
   const sleepOn = sleepManager.start(true);
-  journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version });
+  // What this daemon runs with. Recorded on every daemon start, not once per run: a resumed daemon reloads
+  // config.json and may find a different Splash (it was upgraded between runs once, unrecorded).
+  // Experiments only when on, so a run without them records what it always did.
+  const experiments = { ...(cfg.planAhead ? { planAhead: true } : {}), ...(cfg.plannerTopupThinking ? { plannerTopupThinking: cfg.plannerTopupThinking } : {}) };
+  const setup = await (async () => {
+    const recorded = { thinking: cfg.thinking, ...(Object.keys(experiments).length ? { experiments } : {}) };
+    try {
+      const model = resolveModel(cfg);
+      return { ...recorded, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id, { engineHint: model.provider }) };
+    } catch {
+      return recorded;
+    }
+  })();
+  journal.event('daemon_start', { pid: process.pid, sleepLock: sleepOn, node: process.version, ...setup });
 
   // First signal: graceful stop (running tasks finish, RUN_REPORT.md written). Second: stop now.
   let signals = 0;

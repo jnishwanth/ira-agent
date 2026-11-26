@@ -2,8 +2,9 @@ import type { Board } from '../board.js';
 import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
 import { makeGuard } from './guard.js';
+import { PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT } from './run-agent.js';
 import type { PreflightFactory } from '../preflight.js';
-import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, WORKER_SYSTEM } from './prompts.js';
+import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, workerSystem } from './prompts.js';
 import { createRoleSession, type AgentEnv } from './session.js';
 import { makeDodTool, makeFinishTool, makeFindingsTool, makePlannerTools, makeVerdictTool, type DodSink, type FindingsSink, type FinishSink, type PlannerCtx, type VerdictSink } from './tools.js';
 
@@ -23,7 +24,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
       const session = await createRoleSession(env, {
         role: 'worker',
         cwd,
-        systemPrompt: WORKER_SYSTEM,
+        systemPrompt: workerSystem(env.cfg.finalVerify.enforceTraces),
         tools: WORKER_TOOLS,
         customTools: [makeFinishTool(sink)],
         extensions: [guard.extension],
@@ -52,7 +53,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: false,
         name: `${task.id}-a${task.attempts}-verify`,
       });
-      return { agent: session, guard: guard.state, verdict: () => sink.verdict, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, verdict: () => sink.verdict, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async finalVerifier({ cwd }) {
@@ -63,12 +64,12 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: FINAL_VERIFIER_SYSTEM,
         tools: INSPECTOR_TOOLS,
-        customTools: [makeDodTool(sink)],
+        customTools: [makeDodTool(sink, guard.state)],
         extensions: [guard.extension],
         web: true,
         name: `final-verify-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, report: () => sink.report, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, report: () => sink.report, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
     async redTeam({ cwd }) {
@@ -84,12 +85,13 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         web: true,
         name: `red-team-${Date.now()}`,
       });
-      return { agent: session, guard: guard.state, findings: () => sink.findings, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, findings: () => sink.findings, notChecked: () => sink.notChecked, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
 
-    async planner({ cwd }) {
+    async planner({ cwd, topup }) {
       const ctx: PlannerCtx = { board: run.board, store: run.store, persist: run.persist, declared: {}, actions: { count: 0 } };
-      const guard = makeGuard({ root: cwd, denyBash });
+      // While finalizing, the planner may still make its board edits: with the default (finish_task) it could add nothing.
+      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT });
       const session = await createRoleSession(env, {
         role: 'planner',
         cwd,
@@ -99,8 +101,9 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         extensions: [guard.extension],
         web: false,
         name: `planner-${Date.now()}`,
+        thinking: topup ? env.cfg.plannerTopupThinking : undefined,
       });
-      return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, dispose: () => session.dispose() };
+      return { agent: session, guard: guard.state, declared: () => ctx.declared.evidence, actions: () => ctx.actions.count, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
     },
   };
 }
@@ -108,7 +111,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 /** Pre-flight session (runs in the user's terminal process, before the daemon exists). Read-only tools + ask_user/propose_plan. */
 export function piPreflightFactory(env: AgentEnv): PreflightFactory {
   return async ({ cwd, tools }) => {
-    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash });
+    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash, finalizeTools: ['propose_plan'] });
     const session = await createRoleSession(env, {
       role: 'preflight',
       cwd,
@@ -119,6 +122,6 @@ export function piPreflightFactory(env: AgentEnv): PreflightFactory {
       web: false,
       name: 'preflight',
     });
-    return { agent: session, guard: guard.state, dispose: () => session.dispose() };
+    return { agent: session, guard: guard.state, sessionFile: () => session.sessionFile, dispose: () => session.dispose() };
   };
 }

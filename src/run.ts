@@ -33,7 +33,17 @@ export interface RunMeta {
   approach?: string;
   deliverables: string[];
   dod: DodItem[];
-  redTeam: { ran?: boolean; findings: string[]; taskIds: string[] };
+  /**
+   * `stopped`: the user stopped the run before the red team reported, so `findings` is not a clean bill. `late`: its
+   * material findings came too late to fix, and their fix tasks never started.
+   */
+  redTeam: { ran?: boolean; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
+  finalVerify?: { notChecked: string[] };
+  /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */
+  citations?: { cited: number; unopenedCount: number; unopened: string[]; primary?: { path: string; cited: number; unopenedCount: number; unopened: string[] } };
+  /** Traces of IRA's process in the main deliverable at final verification (src/traces.ts); lists keep the first 10. */
+  traces?: { path: string; processCount: number; process: string[]; files: string[]; noAnswerFirst?: { later?: { heading: string; atPct: number } } };
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;
@@ -171,26 +181,37 @@ export class RunStore {
   }
 }
 
+/** A run's daemon is alive: running, or paused while the model server is down (it waits), and its process exists. */
+export function isRunAlive(meta: Pick<RunMeta, 'status' | 'pid'>): boolean {
+  return (meta.status === 'running' || meta.status === 'paused') && !!meta.pid && !isPidDead(meta.pid);
+}
+
 export interface RunSummary {
   meta: RunMeta;
   alive: boolean;
 }
 
-/** All runs, newest first. A run marked running whose daemon is dead is reported as not alive. */
+/**
+ * All runs, newest first. A run marked running whose daemon is dead is reported as not alive. `runDir` is the folder
+ * the run was found in, not the one saved in run.json: a run folder that was moved or renamed is read where it is now.
+ */
 export function listRuns(home: string): RunSummary[] {
   const root = path.join(home, 'runs');
   if (!fs.existsSync(root)) return [];
   return fs
     .readdirSync(root)
-    .map((d) => readJson<RunMeta>(runPaths(path.join(root, d)).meta))
+    .map((d): RunMeta | undefined => {
+      const meta = readJson<RunMeta>(runPaths(path.join(root, d)).meta);
+      return meta && { ...meta, runDir: path.join(root, d) };
+    })
     .filter((m): m is RunMeta => !!m)
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-    .map((meta) => ({ meta, alive: meta.status === 'running' && !!meta.pid && !isPidDead(meta.pid) }));
+    .map((meta) => ({ meta, alive: isRunAlive(meta) }));
 }
 
 /** Resolve a user-supplied run reference: absolute path, exact id, unique id fragment, or latest if omitted. */
 export function resolveRun(home: string, ref?: string): RunMeta {
-  if (ref && fs.existsSync(path.join(ref, '.ira', 'run.json'))) return RunStore.open(path.resolve(ref)).meta;
+  if (ref && fs.existsSync(path.join(ref, '.ira', 'run.json'))) return { ...RunStore.open(path.resolve(ref)).meta, runDir: path.resolve(ref) };
   const runs = listRuns(home);
   if (runs.length === 0) throw new Error(`No runs found in ${path.join(home, 'runs')}`);
   if (!ref) return runs[0].meta;

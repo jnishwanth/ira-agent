@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
-import type { Board } from './board.js';
+import { Board } from './board.js';
 import { atomicWriteString } from './fsutil.js';
 import type { RunStore } from './run.js';
 import { runAgent, type AgentLike } from './agent/run-agent.js';
@@ -18,6 +18,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 export interface PreflightSession {
   agent: AgentLike;
   guard: { finalizing: boolean };
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export type PreflightFactory = (input: { cwd: string; tools: ToolDefinition[] }) => Promise<PreflightSession>;
@@ -37,9 +38,12 @@ export async function runPreflight(o: {
   serverUp?: () => Promise<boolean>;
   /** Extra context lines for the model (e.g. "repo mode: working on branch X"). */
   notes?: string[];
+  /** Called once the session exists, so the caller can record it (the daemon's journal does not exist yet). */
+  onSession?: (file: string | undefined) => void;
 }): Promise<PreflightResult> {
   const state: PreflightState = { questionsAsked: 0 };
   const session = await o.factory({ cwd: o.cwd, tools: makePreflightTools(o.io, state) });
+  o.onSession?.(session.sessionFile?.());
   try {
     const prompt = [`# Objective\n${o.objective}`, ...(o.notes ?? []), '\nThe user is present and waiting. Begin.'].join('\n');
     const run = await runAgent(session.agent, {
@@ -106,7 +110,14 @@ export function parsePlanJson(raw: string): { plan?: ProposedPlan; error?: strin
   if (!Array.isArray(j.tasks) || j.tasks.length === 0) return { error: '"tasks" must be a non-empty array' };
   for (const [i, t] of j.tasks.entries()) {
     if (!t || typeof t.title !== 'string' || typeof t.instructions !== 'string' || typeof t.doneWhen !== 'string') return { error: `tasks[${i}] needs string title, instructions and doneWhen` };
+    // A hand-edited plan is not schema-checked like a tool call: a string for touches, or a non-list after, crashed here.
+    if (t.touches !== undefined && !strs(t.touches)) return { error: `tasks[${i}].touches must be an array of strings (file or directory paths)` };
+    if (t.after !== undefined && !(Array.isArray(t.after) && t.after.every((n: unknown) => Number.isInteger(n) && (n as number) >= 0))) return { error: `tasks[${i}].after must be an array of earlier task positions (0-based integers)` };
   }
+  // The same check propose_plan runs: otherwise a task the board refuses (and everything "after" it) is dropped
+  // only after the user approved the plan.
+  const { errors } = addTaskBatch(new Board(), j.tasks);
+  if (errors.length) return { error: errors.join('; ') };
   return { plan: j as ProposedPlan };
 }
 

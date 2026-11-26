@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { done, makeHarness, passAll, write, type Harness } from './helpers/harness.js';
+import { sleep } from './helpers/fake-agent.js';
 
 /** Fresh objects every time: final verification mutates criterion statuses in place. */
 const dod2 = () => [
@@ -303,6 +304,703 @@ test('the removed disposable worktrees leave no stray branches behind', async ()
     const branches = (await git(h.ws.wsDir, ['branch', '--list', 'ira-wt/*'])).stdout.trim();
     assert.equal(branches, '');
     assert.ok(!fs.existsSync(path.join(h.ws.wtRoot, 'final')) && !fs.existsSync(path.join(h.ws.wtRoot, 'redteam')));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up final verifier that ignores the steer still delivers when finalized; unchecked criteria and leftovers reach run.json and RUN_REPORT.md', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 2400,
+    cfg: {
+      wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 400, finalVerifyMaxMs: 400 },
+      budgets: { finalizeGraceMs: 150 },
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('long job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'ready');
+      for (let i = 0; i < 1000 && !agent.steers.length; i++) await new Promise((r) => setTimeout(r, 5));
+      return done('wrapped up when told', { status: 'partial' });
+    },
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) {
+        await agent.idle(5_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
+        return 'no-report';
+      }
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      return {
+        items: [
+          { id: 'd1', status: 'pass', evidence: 'out.txt exists' },
+          { id: 'd2', status: 'unchecked', evidence: 'did not get to read out.txt' },
+        ],
+        notChecked: ['read out.txt and confirm it says ready'],
+      };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'finalized and delivered, not killed by the hard timeout');
+    assert.deepEqual(fv[0].items, ['d1:pass', 'd2:unchecked']);
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'unknown'], 'unchecked is not a failure');
+    assert.deepEqual(h.store.meta.finalVerify?.notChecked, ['read out.txt and confirm it says ready']);
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /Not checked before verification had to stop:\*\*\n- read out\.txt and confirm it says ready/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('red-team leftovers: what it meant to try but did not get to is kept and shown in RUN_REPORT.md', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: planOnceThenDeclare,
+    worker: writer,
+    finalVerifier: passAll,
+    redTeam: () => ({ findings: [finding('Typo in help text', 'low')], notChecked: ['run the tool on an empty file'] }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(h.store.meta.redTeam.notChecked, ['run the tool on an empty file']);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Not tried before the red team had to stop:\*\*\n- run the tool on an empty file/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up: the run-level check runs inside the window and uses up checking time, never the graceful stop', async () => {
+  let startAt = 0;
+  let finalizeAt = 0;
+  const h = await makeHarness({
+    workers: 1,
+    check: 'sleep 0.4', // a slow run-level check (review: a 3-min `npm test` timed from the window start ate the whole stop)
+    cfg: { wrapUp: { finalVerifyFraction: 0, finalVerifyMinMs: 1000, finalVerifyMaxMs: 1000 }, budgets: { finalizeGraceMs: 300 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+      } // later calls take no action => stalled => wrap-up verification
+    },
+    worker: writer,
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) {
+        startAt = Date.now(); // after the worktree and the ≥400 ms check
+        await agent.idle(5_000); // ignores the steer, until the budget aborts it
+        return 'no-report';
+      }
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      finalizeAt = Date.now();
+      return passAll({ store: h.store } as any);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'the stop was kept whole after the check, so the verdict landed');
+    // Checking time is 1000 − check (≥400) − stop (300) ≤ 300 ms. Sized as if the check took no time, it would be 700 ms
+    // and the session would overrun its window into the deadline margin.
+    assert.ok(finalizeAt - startAt < 500, `checking time ${finalizeAt - startAt} ms came out of the window, not on top of it`);
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a later round that could not check a criterion keeps the earlier verdict as a note; leftovers belong to their own round', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt)) {
+        board.add([task('fix d2')]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title === 'fix d2' ? 'fixed.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) =>
+      c.call === 1
+        ? { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'fail', evidence: 'lacks ready' }], notChecked: ['an old leftover'] }
+        : { items: [{ id: 'd1', status: 'unchecked', evidence: 'ran out of time' }, { id: 'd2', status: 'pass', evidence: 'fixed' }] },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', String(h.store.meta.stopReason));
+    assert.equal(h.finalPrompts.length, 2);
+    const [d1, d2] = h.store.meta.dod;
+    assert.equal(d1.status, 'unknown', 'fix tasks ran since the earlier pass, so it is unknown now');
+    assert.equal(d1.evidence, 'Earlier round: pass: exists. Not re-checked: ran out of time');
+    assert.equal(d2.status, 'pass');
+    assert.deepEqual(h.store.meta.finalVerify?.notChecked, [], 'round 2 left nothing over; round 1’s list is gone');
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /❔ out\.txt exists\n {2}- note: Earlier round: pass: exists\. Not re-checked: ran out of time/);
+    assert.doesNotMatch(report, /an old leftover/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a round that delivers no report clears the previous round’s leftovers (they described an older branch)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out')]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt)) {
+        board.add([task('fix d2')]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title === 'fix d2' ? 'fixed.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'fail', evidence: 'lacks ready' }], notChecked: ['an old leftover'] } : 'no-report'),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', String(h.store.meta.stopReason));
+    assert.equal(h.store.meta.finalVerify, undefined);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /an old leftover/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('final verification is told which cited URLs no web_fetch in the run opened, and RUN_REPORT.md counts them', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['REPORT.md — the answer, with citations'] });
+        board.add([task('make report', { touches: ['REPORT.md'] })]);
+        return;
+      }
+      return { declare: 'REPORT.md written' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'REPORT.md', 'Claim A [1]. Claim B [2].\n\n[1] https://www.a.example/paper/\n[2] https://b.example/blog.\n');
+      // The worker's session log: one web_fetch that opened only the first source.
+      const dir = path.join(h.store.paths.sessions, 't1-a1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 's.jsonl'), JSON.stringify({ type: 'message', timestamp: new Date().toISOString(), message: { role: 'toolResult', toolCallId: 'c1', toolName: 'web_fetch', content: [{ type: 'text', text: 'page' }], details: { pages: [{ url: 'https://a.example/paper', status: 'ok', code: 200 }] }, isError: false } }) + '\n');
+      return done();
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.match(h.finalPrompts[0], /Of 2 URLs cited in the deliverables, 1 was never opened with web_fetch during this run/);
+    assert.match(h.finalPrompts[0], /- https:\/\/b\.example\/blog\n/);
+    assert.doesNotMatch(h.finalPrompts[0], /- https:\/\/www\.a\.example/, 'the opened one (www and slash aside) is not listed');
+    assert.deepEqual(h.store.meta.citations, { cited: 2, unopenedCount: 1, unopened: ['https://b.example/blog'] });
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\*\*Citations:\*\* 1 of 2 cited URLs were opened during the run\. Never opened \(check these claims first\):\n- https:\/\/b\.example\/blog/);
+    const stats = fs.readFileSync(h.store.paths.report, 'utf8').split('## Stats')[1];
+    assert.match(stats, /- Cited URLs opened during the run: 1\/2 \(50%\)/, 'the health lines are written at wrap-up');
+    assert.match(stats, /- Trouble: none/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('`ira stop --now` during final verification stops it at once (the work loop is not ticking there)', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async ({ agent }) => {
+      setTimeout(() => fs.writeFileSync(h.store.paths.stopFlag, 'now'), 200);
+      await agent.idle(6000); // a long verification
+      return 'no-report' as const;
+    },
+  });
+  try {
+    const t0 = Date.now();
+    assert.equal(await h.orch.run(), 'stopped', 'an aborted verification is not a pass');
+    assert.ok(Date.now() - t0 < 3000, `ended after ${Date.now() - t0} ms`);
+    assert.equal(h.store.meta.stopReason, 'stopped by user');
+    assert.ok(!h.store.meta.redTeam.ran, 'no red team after a stop');
+    assert.ok(fs.existsSync(h.store.paths.report));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a plain `ira stop` during final verification lets it finish, then wraps up as stopped without a red team', async () => {
+  let redTeams = 0;
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async (c) => {
+      fs.writeFileSync(h.store.paths.stopFlag, '');
+      await sleep(300);
+      return passAll(c);
+    },
+    redTeam: () => {
+      redTeams++;
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.equal(h.store.meta.stopReason, 'stopped by user');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass'], 'the check it was running finished');
+    assert.equal(redTeams, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('`ira stop --now` also ends wrap-up’s final verification, which runs on its own timeout', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    deadlineMs: 6000,
+    cfg: { wrapUp: { reserveMinMs: 5000, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 4000, finalVerifyMaxMs: 4000 }, budgets: { finalizeGraceMs: 150 } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+      }
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: async ({ agent }) => {
+      setTimeout(() => fs.writeFileSync(h.store.paths.stopFlag, 'now'), 200);
+      await agent.idle(6000);
+      return 'no-report' as const;
+    },
+  });
+  try {
+    const t0 = Date.now();
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.ok(Date.now() - t0 < 2500, `ended after ${Date.now() - t0} ms`);
+    assert.ok(fs.existsSync(h.store.paths.report));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('`ira stop` during the red team: its findings do not reopen the run; --now records it as stopped, not clean', async () => {
+  for (const now of [false, true]) {
+    const h = await makeHarness({
+      workers: 1,
+      planner: (n, { board, store }) => {
+        if (n === 1) {
+          store.update({ dod: dod2() });
+          board.add([task('make out', { touches: ['out.txt'] })]);
+          return;
+        }
+        return { declare: 'done' };
+      },
+      worker: (_t, cwd) => {
+        write(cwd, 'out.txt', 'ready');
+        return done();
+      },
+      finalVerifier: passAll,
+      redTeam: async ({ agent }) => {
+        fs.writeFileSync(h.store.paths.stopFlag, now ? 'now' : '');
+        if (now) {
+          await agent.idle(6000);
+          return 'no-report' as const;
+        }
+        await sleep(300); // the watcher sees the flag while the red team is still working
+        return [finding('Crashes on empty input', 'high')];
+      },
+    });
+    try {
+      const t0 = Date.now();
+      assert.equal(await h.orch.run(), 'stopped', `now=${now}`);
+      assert.ok(Date.now() - t0 < 3000);
+      assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'), 'no fix task ran');
+      const report = fs.readFileSync(h.store.paths.report, 'utf8');
+      if (now) {
+        assert.equal(h.store.meta.redTeam.stopped, true);
+        assert.match(report, /\*\*Red team:\*\* stopped by the user before it reported/);
+      } else {
+        assert.doesNotMatch(report, /\*\*Red team:\*\* stopped/);
+        assert.equal(h.finalPrompts.length, 1, 'wrap-up does not verify a stopped run again');
+      }
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('a server outage during final verification is not a pass: the run waits for the server and verifies again', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => {
+      if (c.call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return passAll(c);
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.finalPrompts.length, 2, 'verified again once the server was back');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+    assert.ok(h.events().some((e) => e.type === 'server_up'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a red team that finishes too late to fix anything does not reopen a verified run', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: ({ }) => {
+      // The red team took long: only 5 min are left when it reports (less than the reserve + 10 min a fix needs).
+      h.store.update({ deadline: new Date(Date.now() + 5 * 60_000).toISOString() });
+      return [finding('Crashes on empty input', 'high')];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed', 'still the verified, completed run');
+    assert.equal(h.finalPrompts.length, 1, 'no second verification of an unchanged branch');
+    assert.ok(h.board.all().some((t) => t.title.startsWith('Fix:') && t.status === 'pending'), 'the fix task is left for review');
+    assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'));
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /✅ \*\*Objective met\*\* \(2\/2 done-criteria verified\), but the red team found 1 material problem too late to fix/);
+    assert.match(report, /Fix tasks: t2 \(queued too late to run: not done\)/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a red team that loses the server runs again once it is back, without verifying the unchanged branch again', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.redPrompts.length, 2, 'the red team ran again');
+    assert.equal(h.finalPrompts.length, 1, 'the verdict was reused');
+    assert.ok(h.events().some((e) => e.type === 'final_verify_reused'));
+    assert.equal(h.store.meta.redTeam.ran, true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a declaration after a failed round whose fixes all failed is verified again, not given the old verdict', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt) && !board.all().some((t) => t.title === 'fix d2')) return void board.add([task('fix d2', { touches: ['fixed.txt'] })]);
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'fix d2') return done('could not'); // changes nothing: fails, nothing merges
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }, { id: 'd2', status: 'fail', evidence: 'not yet' }] } : passAll(c)),
+  });
+  try {
+    await h.orch.run();
+    assert.ok(h.finalPrompts.length >= 2, 'checked again');
+    assert.ok(!h.events().some((e) => e.type === 'final_verify_reused'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a verification that failed open is not reused after the red team loses the server', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? ('no-report' as const) : passAll(c)), // round 1 checked nothing
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.finalPrompts.length, 2, 'verified for real once the server was back');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'pass']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up final verification cut short by the server: the report says the criteria were not checked', async () => {
+  let up = true;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => up,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+      }
+      // never declares: the run stalls and wrap-up verifies
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: () => {
+      up = false;
+      return 'server-error';
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.ok(h.events().some((e) => e.type === 'final_verify_lost_to_server' && e.wrapUp === true));
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /every done-criterion: the model server went away during this check/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('the "too late to fix" note is on every outcome headline, not only "Objective met"', async () => {
+  const { renderReport } = await import('../src/journal.js');
+  const { createRun } = await import('../src/run.js');
+  const os = await import('node:os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-late-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    meta.status = 'completed';
+    meta.dod = [{ id: 'd1', text: 'a', status: 'pass' }, { id: 'd2', text: 'b', status: 'fail' }];
+    meta.redTeam = { ran: true, late: true, findings: ['[high] X'], taskIds: ['t5', 't6'] };
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /⚠️ \*\*Partially met\*\*: 1\/2 done-criteria verified, 1 failed, but the red team found 2 material problems too late to fix/);
+    meta.dod[1].status = 'unknown';
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /✅ \*\*Declared complete\*\*[^\n]*Note: the red team found 2 material problems too late to fix/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an older verdict is not reused once a later check of the same head failed open', async () => {
+  let outage = false;
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: 1 },
+    serverUp: async () => !outage,
+    waitServer: async () => {
+      outage = false;
+      return true;
+    },
+    planner: (n, { board, store, prompt }) => {
+      if (n === 1) {
+        store.update({ dod: dod2() });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (/FINAL VERIFICATION FAILED/.test(prompt) && !board.all().some((t) => t.title === 'fix d2')) return void board.add([task('fix d2', { touches: ['fixed.txt'] })]);
+      return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      if (t.title === 'fix d2') return done('could not'); // fails: the head stays the same
+      write(cwd, 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => (c.call === 1 ? { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }, { id: 'd2', status: 'fail', evidence: 'not yet' }] } : c.call === 2 ? ('no-report' as const) : passAll(c)),
+    redTeam: ({ call }) => {
+      if (call === 1) {
+        outage = true;
+        return 'server-error';
+      }
+      return [];
+    },
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.finalPrompts.length, 3, 'checked again instead of reusing round 1');
+    assert.ok(!h.events().some((e) => e.type === 'final_verify_reused'));
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('wrap-up check lost to the server: verdicts from an earlier branch state become unknown, so the headline does not claim them', async () => {
+  let up = true;
+  const h = await makeHarness({
+    workers: 1,
+    serverUp: async () => up,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (n === 2) return { declare: 'done' };
+      // after the red team's fix: never declares again, so the run stalls and wrap-up checks the new head
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title.startsWith('Fix') ? 'fix.txt' : 'out.txt', 'ready');
+      return done();
+    },
+    finalVerifier: (c) => {
+      if (c.call === 1) return passAll(c);
+      up = false;
+      return 'server-error';
+    },
+    redTeam: () => [finding('Crashes on empty input', 'high')],
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.match(h.store.meta.dod[0].evidence!, /^Earlier round: pass: .*Not re-checked since work merged after it\./);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a wrap-up that cannot check the new head (no time left) does not keep the old verdicts as if they were about it', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      if (n === 2) return { declare: 'done' };
+    },
+    worker: (t, cwd) => {
+      write(cwd, t.title.startsWith('Fix') ? 'fix.txt' : 'out.txt', 'ready');
+      if (t.title.startsWith('Fix')) h.store.update({ deadline: new Date(Date.now() + 1000).toISOString() }); // and then time runs out
+      return done();
+    },
+    finalVerifier: passAll,
+    redTeam: () => [finding('Crashes on empty input', 'high')],
+  });
+  try {
+    await h.orch.run();
+    assert.equal(h.finalPrompts.length, 1, 'no time to check the fixed branch');
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.ok(h.events().some((e) => e.type === 'verdicts_stale'));
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
   } finally {
     h.cleanup();
   }

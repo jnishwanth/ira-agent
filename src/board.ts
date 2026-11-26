@@ -30,6 +30,8 @@ export interface Task {
   maxAttempts: number;
   /** Verifier / check feedback from earlier attempts, fed back to the next attempt. */
   feedback: string[];
+  /** The feedback of the latest failed attempt alone (`feedback` runs all attempts together). */
+  lastFeedback?: string[];
   result?: TaskResult;
   commit?: string;
   error?: string;
@@ -53,7 +55,14 @@ export interface AddResult {
   errors: string[];
 }
 
-const norm = (p: string) => p.replace(/^\.\//, '').replace(/\/+$/, '');
+/** `./docs/` -> `docs`; `.` and `./` -> `` (the whole tree, which overlaps everything). */
+const norm = (p: string) => {
+  const n = p.trim().replace(/^\.\//, '').replace(/\/+$/, '');
+  return n === '.' ? '' : n;
+};
+
+/** Blank entries are dropped first: a stray "" next to real paths must not turn into "the whole tree". */
+const normTouches = (touches: string[] | undefined) => (touches ?? []).filter((p) => String(p).trim()).map(norm);
 
 /** Two path prefixes conflict if they are equal or one contains the other. */
 export function touchesOverlap(a: string[], b: string[]): boolean {
@@ -83,10 +92,28 @@ export function deliverablePath(text: string): string | undefined {
   return p && p !== '.' ? p : undefined;
 }
 
+/** The run's main deliverable: the first declared deliverable that names a file (a line of free text before it is skipped). */
+export function mainDeliverable(deliverables: string[] | undefined): string | undefined {
+  for (const d of deliverables ?? []) {
+    const p = deliverablePath(d);
+    if (p) return p;
+  }
+  return undefined;
+}
+
+/** A review task with no touches only inspects: it changes nothing and conflicts with nothing. */
+export function isInert(t: Pick<Task, 'kind' | 'touches'>): boolean {
+  return t.kind === 'review' && t.touches.length === 0;
+}
+
+/** A task that may change anything (no touches on a file-changing task, or the whole tree): it runs alone. */
+export function isExclusive(t: Pick<Task, 'kind' | 'touches'>): boolean {
+  return (t.touches.length === 0 && t.kind !== 'review') || t.touches.some((p) => norm(p) === '');
+}
+
 /** Whether two tasks may not run at the same time (see `Board.runnable`). */
 export function tasksConflict(a: Pick<Task, 'kind' | 'touches'>, b: Pick<Task, 'kind' | 'touches'>): boolean {
-  const inert = (t: Pick<Task, 'kind' | 'touches'>) => t.kind === 'review' && t.touches.length === 0; // inspects, changes nothing
-  if (inert(a) || inert(b)) return false;
+  if (isInert(a) || isInert(b)) return false;
   if (a.touches.length === 0 || b.touches.length === 0) return true; // may change anything
   return touchesOverlap(a.touches, b.touches);
 }
@@ -144,8 +171,34 @@ export class Board {
   blocked(): Task[] {
     return this.byStatus('pending').filter((t) => t.deps.some((d) => ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled')));
   }
+  /** Pending tasks that can never start: a dependency failed or was cancelled, directly or further up the chain. */
+  cannotStart(): Task[] {
+    const doomed = new Set<string>();
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const t of this.byStatus('pending')) {
+        if (doomed.has(t.id)) continue;
+        const bad = t.deps.some((d) => doomed.has(d) || ['failed', 'cancelled'].includes(this.tasks.get(d)?.status ?? 'cancelled'));
+        if (bad) {
+          doomed.add(t.id);
+          grew = true;
+        }
+      }
+    }
+    return this.byStatus('pending').filter((t) => doomed.has(t.id));
+  }
   isIdle(): boolean {
-    return this.byStatus('running').length === 0 && this.runnable(1).length === 0;
+    return this.byStatus('running').length === 0 && !this.canStartAny();
+  }
+
+  /** Could any task start right now? */
+  canStartAny(): boolean {
+    return this.runnable(1).length > 0;
+  }
+
+  /** Pending tasks whose deps are all done: queued work, whether or not a conflict holds it back right now. */
+  ready(): Task[] {
+    return this.byStatus('pending').filter((t) => t.deps.every((d) => this.tasks.get(d)?.status === 'done'));
   }
 
   /**
@@ -155,16 +208,25 @@ export class Board {
    * Compatible = their `touches` are disjoint. A task that changes files (anything but `review`) and declares no
    * touches is unknown territory, so it runs alone: a merge conflict costs a whole re-run, while serializing costs
    * little because the model server decodes one request at a time anyway.
+   *
+   * Running alone must not mean waiting forever. Picking greedily, younger tasks with touches kept filling every
+   * freed slot, so an exclusive task only started once the whole board drained: in a live run, three research
+   * tasks waited 1.5h behind follow-ups and the deliverable that depended on them was never written.
    */
   runnable(max: number, only?: (t: Task) => boolean): Task[] {
     const picked: Task[] = [];
     const busy: Task[] = this.running();
+    const solo: Task[] = [];
     for (const t of this.tasks.values()) {
       if (picked.length >= max) break;
       if (t.status !== 'pending') continue;
       if (only && !only(t)) continue;
       if (!t.deps.every((d) => this.tasks.get(d)?.status === 'done')) continue;
-      if (busy.some((b) => tasksConflict(t, b))) continue;
+      if (solo.length > 0 && !isInert(t)) continue;
+      if (busy.some((b) => tasksConflict(t, b))) {
+        if (isExclusive(t)) solo.push(t);
+        continue;
+      }
       picked.push(t);
       busy.push(t);
     }
@@ -202,7 +264,7 @@ export class Board {
         instructions: n.instructions.trim(),
         doneWhen: n.doneWhen.trim(),
         check: n.check?.trim() || undefined,
-        touches: (n.touches ?? []).map(norm),
+        touches: normTouches(n.touches),
         deps,
         status: 'pending',
         attempts: 0,
@@ -241,8 +303,11 @@ export class Board {
    */
   fail(id: string, reason: string, opts: { feedback?: string[]; consumeAttempt?: boolean } = {}, now = new Date()): Task {
     const t = this.must(id);
+    // Only an attempt in progress can fail: a crash after complete() must not turn merged work back into a retry.
+    if (t.status !== 'running') throw new Error(`cannot fail ${id}: status is ${t.status}`);
     if (opts.consumeAttempt === false) t.attempts = Math.max(0, t.attempts - 1);
     t.feedback.push(...(opts.feedback ?? [reason]));
+    t.lastFeedback = opts.feedback ?? [reason];
     t.error = reason;
     if (t.attempts >= t.maxAttempts) {
       t.status = 'failed';
@@ -276,9 +341,27 @@ export class Board {
     if (patch.deps) {
       const unknown = patch.deps.filter((d) => !this.tasks.has(d) || d === id);
       if (unknown.length) throw new Error(`invalid dependency id(s) ${unknown.join(', ')}`);
+      // A cycle never shows as blocked or doomed: its tasks just never start, and with nothing else to run the run
+      // "stalls" with time left. Only update can close one (add takes deps on existing tasks only).
+      for (const d of patch.deps) {
+        const loop = this.pathTo(d, id);
+        if (loop) throw new Error(`dependency ${d} would create a cycle: ${id} → ${loop.join(' → ')}`);
+      }
     }
-    Object.assign(t, patch, patch.touches ? { touches: patch.touches.map(norm) } : {});
+    Object.assign(t, patch, patch.touches ? { touches: normTouches(patch.touches) } : {});
     return t;
+  }
+
+  /** A dependency path from `from` to `to` (inclusive), or undefined if `from` does not (transitively) depend on `to`. */
+  private pathTo(from: string, to: string, seen = new Set<string>()): string[] | undefined {
+    if (from === to) return [to];
+    if (seen.has(from)) return undefined;
+    seen.add(from);
+    for (const d of this.tasks.get(from)?.deps ?? []) {
+      const rest = this.pathTo(d, to, seen);
+      if (rest) return [from, ...rest];
+    }
+    return undefined;
   }
 
   private must(id: string): Task {

@@ -19,7 +19,7 @@ const PLAN: ProposedPlan = {
   assumptions: ['Python 3 stdlib only'],
   tasks: [
     { title: 'Implement', instructions: 'write wordfreq.py', doneWhen: 'it runs', touches: ['wordfreq.py'] },
-    { title: 'Tests', instructions: 'write tests', doneWhen: 'they pass', after: [0] },
+    { title: 'Tests', instructions: 'write tests', doneWhen: 'they pass', after: [0], touches: ['test_wordfreq.py'] },
   ],
 };
 
@@ -188,6 +188,8 @@ test('parsePlanJson validates hand-edited plans', () => {
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, definitionOfDone: [] })).error!, /definitionOfDone/);
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, tasks: [] })).error!, /tasks/);
   assert.match(parsePlanJson(JSON.stringify({ ...PLAN, tasks: [{ title: 'x' }] })).error!, /tasks\[0\]/);
+  const untouched = { ...PLAN, tasks: [PLAN.tasks[0], { title: 'Docs', instructions: 'write docs', doneWhen: 'written' }] };
+  assert.match(parsePlanJson(JSON.stringify(untouched)).error!, /tasks\[1\] "Docs": a work task must name the files/, 'refused before approval, not dropped after it');
 });
 
 test('terminalIO: questions use defaults on empty input; review loop handles revise, junk input, and approve', async () => {
@@ -246,4 +248,28 @@ test('Workspace.destroy: a cancelled repo-mode pre-flight leaves no worktree, br
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('preflight: the session is reported through onSession as soon as it exists, so the run records it', async () => {
+  const io = scriptedIO([], [{ action: 'approve', plan: PLAN }]);
+  const model = modelThatCalls(async (call) => void (await call('propose_plan', PLAN)));
+  const files: Array<string | undefined> = [];
+  const res = await runPreflight({
+    objective: 'make wordfreq',
+    cwd: process.cwd(),
+    io,
+    factory: async (input) => ({ ...(await model(input)), sessionFile: () => '/runs/r/.ira/sessions/preflight/s.jsonl' }),
+    onSession: (f) => files.push(f),
+  });
+  assert.equal(res.status, 'approved');
+  assert.deepEqual(files, ['/runs/r/.ira/sessions/preflight/s.jsonl']);
+});
+
+test('parsePlanJson returns an error instead of crashing on hand-edited touches or after of the wrong type', () => {
+  const withTask = (extra: object) => JSON.stringify({ ...PLAN, tasks: [{ ...PLAN.tasks[0], ...extra }] });
+  assert.match(parsePlanJson(withTask({ touches: 'notes/a.md' })).error!, /tasks\[0\]\.touches must be an array of strings/);
+  assert.match(parsePlanJson(withTask({ touches: [42] })).error!, /tasks\[0\]\.touches must be an array of strings/);
+  assert.match(parsePlanJson(withTask({ after: 0 })).error!, /tasks\[0\]\.after must be an array/);
+  assert.match(parsePlanJson(withTask({ after: ['0'] })).error!, /tasks\[0\]\.after must be an array/);
+  assert.equal(parsePlanJson(withTask({ touches: ['notes/a.md'] })).error, undefined);
 });

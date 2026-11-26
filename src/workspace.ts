@@ -161,6 +161,16 @@ export class Workspace {
     return path.join(this.attemptsDir, `${taskId}-a${attempt}.patch`);
   }
 
+  /** Where an attempt's findings go when it put them in chat instead of a file (loop.salvageChat). */
+  chatPath(taskId: string, attempt: number): string {
+    return path.join(this.attemptsDir, `${taskId}-a${attempt}-chat.md`);
+  }
+
+  /** Where saveStale copies an attempt's files when git cannot diff its worktree. */
+  filesCopyPath(taskId: string, attempt: number): string {
+    return path.join(this.attemptsDir, `${taskId}-a${attempt}-files`);
+  }
+
   /**
    * Apply a saved attempt patch to the task's worktree (uncommitted, like the worker's own edits). Falls back to a
    * three-way apply when the run branch moved; on failure the worktree is left clean. Returns whether it applied.
@@ -175,16 +185,89 @@ export class Workspace {
     return false;
   }
 
-  /** Save the task's uncommitted work as a patch (failed attempts must never lose work). Returns the path, or undefined if empty. */
+  /**
+   * Save the attempt's work as a patch (failed attempts must never lose work): everything since the task branch left the
+   * run branch, committed or not. Returns the path, or undefined if empty. Diffing only the uncommitted part missed work
+   * that was already committed: after a merge conflict the rebase is aborted on a clean, committed tree, so the patch was
+   * empty and the branch then deleted (run 2026-11-15-0429's t6, a verified 14-min attempt, was redone from scratch).
+   */
   async savePatch(taskId: string, attempt: number): Promise<string | undefined> {
     const dir = this.taskDir(taskId);
     if (!fs.existsSync(dir)) return undefined;
     await git(dir, ['add', '-A']);
-    const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color'])).stdout;
+    const base = (await git(dir, ['merge-base', 'HEAD', this.branch], { allowFail: true })).stdout.trim() || 'HEAD';
+    const patch = (await git(dir, ['diff', '--cached', '--binary', '--no-color', base])).stdout;
     if (!patch.trim()) return undefined;
     const file = this.patchPath(taskId, attempt);
+    // Never overwrite an earlier save: a free conflict retry, a requeue or a resume reuses the attempt number, and the save
+    // already there may be the better work (a verified attempt that hit a merge conflict, then a redo that failed).
+    // Copy, then write: a crash between the two leaves both (and the next save sees the copy and does not repeat it).
+    // Every displaced save is kept and offered: telling from the patches alone whether the new save still has all of an
+    // old one (deletions, renames, lines in other files) is unreliable, and hiding verified work is worse than a retry
+    // spending a few tool calls on a save it already has.
+    if (fs.existsSync(file)) {
+      const old = fs.readFileSync(file, 'utf8');
+      if (old !== patch) {
+        const name = (k: number) => file.replace(/\.patch$/, `.${k}.patch`);
+        let k = 1;
+        let kept = false;
+        for (; fs.existsSync(name(k)); k++) kept ||= fs.readFileSync(name(k), 'utf8') === old;
+        if (!kept) fs.copyFileSync(file, name(k));
+      }
+    }
     atomicWriteString(file, patch);
     return file;
+  }
+
+  /** Saves that a later save under the same attempt number displaced (kept as `<id>-a<n>.<k>.patch`), oldest first. */
+  displacedPatches(taskId: string): string[] {
+    try {
+      const re = new RegExp(`^${taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-a(\\d+)\\.(\\d+)\\.patch$`);
+      const key = (f: string) => re.exec(f)!.slice(1, 3).map(Number);
+      return fs
+        .readdirSync(this.attemptsDir)
+        .filter((f) => re.test(f))
+        .sort((a, b) => key(a)[0] - key(b)[0] || key(a)[1] - key(b)[1])
+        .map((f) => path.join(this.attemptsDir, f));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Save what a worktree left behind by a crashed attempt or a dead daemon holds, before it is replaced: abort a rebase
+   * it died in (its conflict markers are not work), then savePatch. Undefined if there is no worktree or nothing in it.
+   */
+  async saveStale(taskId: string, attempt: number): Promise<string | undefined> {
+    const dir = this.taskDir(taskId);
+    if (!fs.existsSync(dir)) return undefined;
+    // A daemon killed mid-git (changedFiles and diff run `git add -A`) leaves index.lock, and every later add fails.
+    // Only this worktree's own lock (never an enclosing repo's, if its .git file is gone), and only a stale one: a git
+    // command still running would hold it for seconds, not half a minute.
+    const gitDir = (await git(dir, ['rev-parse', '--git-dir'], { allowFail: true })).stdout.trim();
+    const lock = gitDir ? path.resolve(dir, gitDir, 'index.lock') : '';
+    if (lock && /[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]index\.lock$/.test(lock)) {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) fs.rmSync(lock, { force: true });
+      } catch {
+        // no lock
+      }
+    }
+    await git(dir, ['rebase', '--abort'], { allowFail: true });
+    try {
+      return await this.savePatch(taskId, attempt);
+    } catch {
+      // git cannot diff it: keep the files themselves, since createTaskWorktree deletes the worktree next. Never throws:
+      // a failed copy must not cost the task an attempt. Dependency and cache folders are left out (they can be huge).
+      const copy = this.filesCopyPath(taskId, attempt);
+      const skip = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.cache', 'target']);
+      try {
+        await fs.promises.cp(dir, copy, { recursive: true, filter: (src) => !skip.has(path.basename(src)) });
+        return copy;
+      } catch {
+        return undefined;
+      }
+    }
   }
 
   /** Commit everything in the task worktree. Returns the sha, or undefined if there was nothing to commit. */
@@ -239,6 +322,19 @@ export class Workspace {
     const commits = (await git(this.wsDir, ['log', `--max-count=${maxCommits}`, '--format=%h %s'])).stdout.trim();
     const shown = files.slice(0, maxFiles).map((f) => `- ${f}`).join('\n');
     return `Files on the branch (${files.length}):\n${shown || '(none)'}${files.length > maxFiles ? `\n… and ${files.length - maxFiles} more` : ''}\n\nRecent commits:\n${commits || '(none)'}`;
+  }
+
+  /** Files the run's commits added on top of where it started (after IRA's objective commit in a fresh run; every
+   * tracked file for a run recorded without a base). */
+  async filesAddedSinceBase(): Promise<string[]> {
+    // -z: paths as they are (git quotes non-ASCII ones otherwise); --no-renames: a moved file is added at its new path.
+    if (!this.baseSha) return this.trackedFiles();
+    return (await git(this.wsDir, ['diff', '-z', '--no-renames', '--name-only', '--diff-filter=A', this.baseSha, 'HEAD'])).stdout.split('\0').filter(Boolean);
+  }
+
+  /** Every file on the run branch. */
+  async trackedFiles(): Promise<string[]> {
+    return (await git(this.wsDir, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean);
   }
 
   /** `<sha> <subject>` lines for commits IRA added on top of where the run started, newest first. */

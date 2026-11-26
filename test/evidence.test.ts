@@ -66,6 +66,8 @@ test('prompts carry the research-depth rules: opposing mandates, evidence-based 
   }
   assert.match(WORKER_SYSTEM, /Search snippets are for discovery, not evidence: open \(web_fetch\) every source you rely on/);
   assert.match(WORKER_SYSTEM, /at least 6 pages actually opened/);
+  // Run 2026-11-24-1045: one 88k-char write took 17.6 min, longer than the whole task budget, and was lost.
+  assert.match(WORKER_SYSTEM, /Write a long document .* in parts: .* Keep every write or edit under about 10,000 characters/);
 });
 
 test('planner prompt shows time left and the web evidence so far; the run report states the evidence', async () => {
@@ -117,4 +119,23 @@ test('tool guidance comes from the tools: the enabled tools\' own guidelines are
   assert.doesNotMatch(out, /web_research/, 'guidance of tools the session does not enable stays out');
   assert.equal(withToolNotes('ROLE PROMPT', ['finish_task'], defs), 'ROLE PROMPT', 'no guidelines, no section');
   assert.doesNotMatch(WORKER_SYSTEM, /links: true|search-engine result pages/, 'IRA\'s prompt does not restate tool usage');
+});
+
+test('renderCitationGaps: nothing for a run that cites nothing, a plain line when every cited page was opened, the list when not', async () => {
+  const { renderCitationGaps } = await import('../src/agent/prompts.js');
+  assert.equal(renderCitationGaps({ cited: 0, unopened: [] }), '');
+  assert.match(renderCitationGaps({ cited: 5, unopened: [] }), /All 5 URLs cited in the deliverables were opened/);
+  const many = renderCitationGaps({ cited: 40, unopened: Array.from({ length: 25 }, (_, i) => `https://x.example/${i}`) });
+  assert.match(many, /Of 40 URLs cited in the deliverables, 25 were never opened/);
+  assert.match(many, /- https:\/\/x\.example\/19\n- \(\+5 more\)/, 'at most 20 listed');
+});
+
+test('renderCitationGaps: with a main deliverable, its own unopened URLs are listed and the notes only counted', async () => {
+  const { renderCitationGaps } = await import('../src/agent/prompts.js');
+  const out = renderCitationGaps({ cited: 95, unopened: ['https://n.example/1', 'https://n.example/2', 'https://r.example/x'], primary: { path: 'REPORT.md', cited: 69, unopened: ['https://r.example/x'] } });
+  assert.match(out, /Of 69 URLs cited in REPORT\.md, 1 was never opened/);
+  assert.match(out, /- https:\/\/r\.example\/x\n/);
+  assert.doesNotMatch(out, /n\.example/, 'notes URLs are not listed');
+  assert.match(out, /The other deliverables \(notes and the like\) cite 2 more URLs that were never opened; they matter only where REPORT\.md relies on them\./);
+  assert.match(renderCitationGaps({ cited: 10, unopened: ['https://n.example/1'], primary: { path: 'REPORT.md', cited: 5, unopened: [] } }), /All 5 URLs cited in REPORT\.md were opened[\s\S]*cite 1 more URL that was never opened/);
 });

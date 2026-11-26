@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Command } from 'commander';
 import { Board } from './board.js';
-import { iraHome, loadConfig, resolveModel } from './config.js';
+import { iraHome, loadConfig, resolveModel, settingOverrides } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
-import { renderReport } from './journal.js';
+import { Journal, missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
@@ -13,6 +13,7 @@ import { createAgentEnv } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
+import { collectRunStats, collectTaskStats, healthLines, renderStats, renderTasks } from './stats.js';
 import { isServerUp } from './server.js';
 import { Workspace } from './workspace.js';
 
@@ -40,6 +41,8 @@ export function formatEvent(e: any): string {
     case 'server_up': return `${t} ▶ model server back`;
     case 'warning': return `${t} ⚠ ${e.warning}`;
     case 'run_end': return `${t} ■ run ended: ${e.status}${e.reason ? ` (${e.reason})` : ''}`;
+    // Before every session was recorded, only workers emitted this (with no role).
+    case 'session': return `${t} · session ${e.role ?? 'worker'}${e.id ? ` ${e.id}` : ''}${e.attempt ? ` a${e.attempt}` : ''}`;
     default: return `${t} · ${e.type} ${kv(Object.keys(rest))}`.trim();
   }
 }
@@ -74,6 +77,8 @@ interface StartOptions {
 async function startRun(objective: string, o: StartOptions): Promise<number> {
   const home = iraHome();
   const cfg = loadConfig(home);
+  const overrides = settingOverrides(cfg);
+  if (overrides.length) console.error(`note: settings differ from the defaults (${path.join(home, 'config.json')}): ${overrides.join(', ')}`);
   const model = resolveModel(cfg);
   if (!(await isServerUp(model.serverUrl))) {
     console.error(`The model server is not ready at ${model.serverUrl}/ready.\nStart it first (e.g. \`splash serve --model ${model.id}\`) and retry.`);
@@ -106,6 +111,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
         factory: piPreflightFactory(await createAgentEnv(cfg, store.paths)),
         serverUp: () => isServerUp(model.serverUrl),
         notes: repoPath ? [`The work happens on branch ${ws.branch}, a worktree of ${repoPath}; the user's checkout is never touched.`] : ['This is a fresh, empty git workspace.'],
+        onSession: (file) => new Journal(store.paths).event('session', { role: 'preflight', file }),
       });
       if (res.status === 'quit') {
         await ws.destroy();
@@ -159,7 +165,7 @@ export async function runCli(argv: string[]): Promise<void> {
     .option('--repo <path>', 'work on a git repo: IRA uses its own branch and worktree, never your checkout')
     .option('--until <HH:MM>', 'wall-clock deadline (next occurrence)')
     .option('--max-time <duration>', 'run for at most this long (default 8h)')
-    .option('--workers <n>', 'parallel workers (default 2; Splash decodes serially, so more rarely helps)')
+    .option('--workers <n>', 'parallel workers (default 2; Splash shares one machine, so more rarely helps: `ira stats` shows tok/s per requests in flight)')
     .option('--check <cmd>', 'shell command that must pass before work is accepted (e.g. "npm test")')
     .option('--no-preflight', 'skip the interactive questions and plan approval; the planner plans on its own')
     .option('--foreground', 'run attached to this terminal instead of in the background')
@@ -223,9 +229,31 @@ export async function runCli(argv: string[]): Promise<void> {
     if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
     // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined }));
+    const health = (() => {
+      try {
+        return healthLines(collectRunStats(meta.runDir));
+      } catch {
+        return undefined;
+      }
+    })();
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, health }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
+  program
+    .command('stats [runs...]')
+    .description('tokens, thinking share, model busy time, tool errors and web pages, one column per run (default: the latest)')
+    .option('--json', 'print the raw numbers as JSON')
+    .option('--tasks', 'one row per task attempt instead: start, duration, outcome, tokens, largest write, lost saves')
+    .action((refs: string[], o: { json?: boolean; tasks?: boolean }) => {
+      const dirs = (refs.length ? refs : [undefined]).map((r) => ref(r).runDir);
+      if (o.tasks) {
+        const per = dirs.map((d) => ({ id: path.basename(d), tasks: collectTaskStats(d) }));
+        console.log(o.json ? JSON.stringify(per, null, 2) : per.map((r) => renderTasks(r.id, r.tasks)).join('\n\n'));
+        return;
+      }
+      const stats = dirs.map((d) => collectRunStats(d));
+      console.log(o.json ? JSON.stringify(stats, null, 2) : renderStats(stats));
+    });
   program.command('morning [run]', { hidden: true }).action(printReport); // old name, kept so habits keep working
 
   program.command('__daemon <runDir>', { hidden: true }).action(async (runDir: string) => {

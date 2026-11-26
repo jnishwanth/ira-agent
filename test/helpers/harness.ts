@@ -10,7 +10,7 @@ import { RunStore, createRun } from '../../src/run.js';
 import { Workspace } from '../../src/workspace.js';
 import { FakeAgent } from './fake-agent.js';
 
-export type WorkerOutcome = TaskResult | 'server-error' | 'no-result' | undefined;
+export type WorkerOutcome = TaskResult | 'server-error' | 'context-overflow' | 'no-result' | undefined;
 
 export interface PlannerCtx {
   board: Board;
@@ -22,10 +22,12 @@ export type PlannerScript = (call: number, ctx: PlannerCtx) => Promise<{ declare
 export type WorkerScript = (task: Task, cwd: string, ctx: { attempt: number; prompt: string; agent: FakeAgent }) => Promise<WorkerOutcome> | WorkerOutcome;
 
 export type VerifierOutcome = Partial<Verdict> | 'server-error' | 'no-verdict';
-export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string }) => Promise<VerifierOutcome> | VerifierOutcome;
+export type VerifierScript = (task: Task, ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<VerifierOutcome> | VerifierOutcome;
 
-export type FinalVerifierScript = (ctx: { call: number; prompt: string; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report'> | DodReport | 'no-report';
-export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string }) => Promise<Finding[] | 'no-report'> | Finding[] | 'no-report';
+/** `text` is the message the fake received (the first prompt, or with `finalVerifierHearsAll` also the steer/finalize/nudge texts). */
+export type FinalVerifierScript = (ctx: { call: number; prompt: string; text: string; agent: FakeAgent; cwd: string; store: RunStore; board: Board }) => Promise<DodReport | 'no-report' | 'server-error'> | DodReport | 'no-report' | 'server-error';
+export type RedTeamOutcome = Finding[] | { findings: Finding[]; notChecked: string[] } | 'no-report' | 'server-error';
+export type RedTeamScript = (ctx: { call: number; prompt: string; cwd: string; agent: FakeAgent }) => Promise<RedTeamOutcome> | RedTeamOutcome;
 
 /** A final-verifier script that passes every criterion. */
 export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.dod.map((d) => ({ id: d.id, status: 'pass' as const, evidence: `verified ${d.id}` })) });
@@ -33,6 +35,8 @@ export const passAll: FinalVerifierScript = ({ store }) => ({ items: store.meta.
 export interface HarnessOptions {
   /** Enables final verification of the done-criteria; omit to leave it disabled. */
   finalVerifier?: FinalVerifierScript;
+  /** Call the final-verifier script for every message, not only the first prompt (e.g. one that answers only when finalized). */
+  finalVerifierHearsAll?: boolean;
   /** Enables the red-team pass; omit to leave it disabled. */
   redTeam?: RedTeamScript;
   /** Enables the verifier; called once per verification. Omit to leave the verifier disabled. */
@@ -60,6 +64,8 @@ export interface Harness {
   orch: Orchestrator;
   plannerCalls: number;
   plannerPrompts: string[];
+  /** Each planner call's `topup` (a plan existed already). */
+  plannerTopups: boolean[];
   workerPrompts: Map<string, string[]>;
   verifierPrompts: string[];
   finalPrompts: string[];
@@ -83,7 +89,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   o.seed?.(board, store);
   const journal = new Journal(store.paths);
 
-  const h = { plannerCalls: 0, plannerPrompts: [] as string[], workerPrompts: new Map<string, string[]>(), verifierPrompts: [] as string[], finalPrompts: [] as string[], redPrompts: [] as string[], maxConcurrent: 0 };
+  const h = { plannerCalls: 0, plannerPrompts: [] as string[], plannerTopups: [] as boolean[], workerPrompts: new Map<string, string[]>(), verifierPrompts: [] as string[], finalPrompts: [] as string[], redPrompts: [] as string[], maxConcurrent: 0 };
   let live = 0;
 
   const factory: SessionFactory = {
@@ -101,6 +107,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           const out = await o.worker(task, cwd, { attempt: task.attempts, prompt, agent: ag });
           ag.tool();
           if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
+          else if (out === 'context-overflow') ag.turn(0, { stopReason: 'error', errorMessage: '400: {"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}' });
           else {
             ag.turn(50);
             if (out && out !== 'no-result') result = out;
@@ -116,26 +123,30 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       const call = h.finalPrompts.length;
       let report: DodReport | undefined;
       const agent = new FakeAgent(async (text, ag) => {
-        if (text !== prompt) return;
-        const out = await o.finalVerifier!({ call, prompt, cwd, store, board });
+        if (text !== prompt && !o.finalVerifierHearsAll) return;
+        const out = await o.finalVerifier!({ call, prompt, text, agent: ag, cwd, store, board });
         ag.tool();
+        if (out === 'server-error') return void ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         ag.turn(40);
         if (out !== 'no-report') report = out;
       });
-      return { agent, guard: { finalizing: false }, report: () => report, dispose() {} };
+      return { agent, guard: { finalizing: false }, report: () => report, sessionFile: () => `fake-final-${call}.jsonl`, dispose() {} };
     },
     async redTeam({ cwd, prompt }): Promise<RedTeamHandle> {
       h.redPrompts.push(prompt);
       const call = h.redPrompts.length;
       let findings: Finding[] | undefined;
+      let notChecked: string[] | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return;
-        const out = await o.redTeam!({ call, prompt, cwd });
+        const out = await o.redTeam!({ call, prompt, cwd, agent: ag });
         ag.tool();
+        if (out === 'server-error') return void ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         ag.turn(40);
-        if (out !== 'no-report') findings = out;
+        if (Array.isArray(out)) findings = out;
+        else if (out !== 'no-report') ({ findings, notChecked } = out);
       });
-      return { agent, guard: { finalizing: false }, findings: () => findings, dispose() {} };
+      return { agent, guard: { finalizing: false }, findings: () => findings, notChecked: () => notChecked, sessionFile: () => `fake-redteam-${call}.jsonl`, dispose() {} };
     },
     async verifier({ task, cwd, prompt }): Promise<VerifierHandle> {
       h.verifierPrompts.push(prompt);
@@ -143,7 +154,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       let verdict: Verdict | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return;
-        const out = await o.verifier!(task, { call, prompt, cwd });
+        const out = await o.verifier!(task, { call, prompt, cwd, agent: ag });
         ag.tool();
         if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
         else {
@@ -151,10 +162,11 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           if (out !== 'no-verdict') verdict = { pass: true, issues: [], concerns: [], evidence: 'ok', ...out };
         }
       });
-      return { agent, guard: { finalizing: false }, verdict: () => verdict, dispose() {} };
+      return { agent, guard: { finalizing: false }, verdict: () => verdict, sessionFile: () => `fake-${task.id}-verify-${call}.jsonl`, dispose() {} };
     },
-    async planner({ prompt }): Promise<PlannerHandle> {
+    async planner({ prompt, topup }): Promise<PlannerHandle> {
       h.plannerPrompts.push(prompt);
+      h.plannerTopups.push(topup);
       const call = ++h.plannerCalls;
       let declared: string | undefined;
       let acted = false;
@@ -169,7 +181,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         if (r && r.declare) declared = r.declare;
         acted = fingerprint() !== before || !!declared; // mirrors the real tools' action counter
       });
-      return { agent, guard, declared: () => declared, actions: () => (acted ? 1 : 0), dispose() {} };
+      return { agent, guard, declared: () => declared, actions: () => (acted ? 1 : 0), sessionFile: () => `fake-planner-${call}.jsonl`, dispose() {} };
     },
   };
 
@@ -195,6 +207,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     orch,
     get plannerCalls() { return h.plannerCalls; },
     get plannerPrompts() { return h.plannerPrompts; },
+    get plannerTopups() { return h.plannerTopups; },
     get workerPrompts() { return h.workerPrompts; },
     get verifierPrompts() { return h.verifierPrompts; },
     get finalPrompts() { return h.finalPrompts; },

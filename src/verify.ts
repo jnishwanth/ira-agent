@@ -51,7 +51,10 @@ export interface Gate {
 
 /** Does `file` fall under one of the task's declared `touches` prefixes? */
 export function underTouches(file: string, touches: string[]): boolean {
-  return touches.some((t) => file === t || file.startsWith(t.replace(/\/+$/, '') + '/'));
+  return touches.some((t) => {
+    const p = t.replace(/\/+$/, '');
+    return p === '' || p === '.' || file === p || file.startsWith(p + '/'); // '' / '.' = the whole tree
+  });
 }
 
 /**

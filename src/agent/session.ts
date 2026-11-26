@@ -15,7 +15,7 @@ import {
   type AgentSession,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { resolveModel, writeRunAgentDir, type IraConfig, type ResolvedModel, type Role } from '../config.js';
+import { resolveModel, writeRunAgentDir, type IraConfig, type ResolvedModel, type Role, type RoleThinking } from '../config.js';
 import type { RunPaths } from '../run.js';
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
 
@@ -51,6 +51,8 @@ export interface SessionSpec {
   web: boolean;
   /** Subdirectory name under .ira/sessions for this session's JSONL. */
   name: string;
+  /** This session's thinking, instead of the role's (planner top-ups, `plannerTopupThinking`). */
+  thinking?: RoleThinking;
 }
 
 type Guided = { name: string; promptGuidelines?: string[] };
@@ -89,7 +91,7 @@ export function withToolNotes(base: string, enabled: string[], defs: Guided[]): 
 
 export async function createRoleSession(env: AgentEnv, spec: SessionSpec): Promise<AgentSession> {
   const { cfg } = env;
-  const think = cfg.thinking[spec.role];
+  const think = spec.thinking ?? cfg.thinking[spec.role];
   const model = env.modelRuntime.getModel(env.model.provider, env.model.id)!;
 
   const settingsManager = SettingsManager.inMemory({

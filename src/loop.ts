@@ -5,18 +5,20 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { Board, deliverablePath, mayTouch, type Task, type TaskResult } from './board.js';
-import type { IraConfig } from './config.js';
+import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
+import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { Journal, journalEntryForTask, renderReport } from './journal.js';
+import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck } from './verify.js';
 import { Workspace } from './workspace.js';
-import { runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
+import { PLANNER_BOARD_TOOLS, PLANNER_TEXTS, runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
+import { citationGaps, collectRunStats, healthLines, type CitationGaps } from './stats.js';
+import { processTraces, traceCount, type ProcessTraces } from './traces.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
@@ -33,24 +35,30 @@ export interface PlannerHandle {
   declared(): string | undefined;
   /** Number of successful planning actions taken (tools that changed the plan or board). */
   actions(): number;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface VerifierHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   verdict(): Verdict | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface FinalVerifierHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   report(): DodReport | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface RedTeamHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   findings(): Finding[] | undefined;
+  /** What it meant to try but did not get to (time ran out or it was told to stop). */
+  notChecked?(): string[] | undefined;
+  sessionFile?(): string | undefined;
   dispose(): void;
 }
 export interface SessionFactory {
@@ -58,7 +66,8 @@ export interface SessionFactory {
   redTeam(input: { cwd: string; prompt: string }): Promise<RedTeamHandle>;
   verifier(input: { task: Task; cwd: string; prompt: string }): Promise<VerifierHandle>;
   worker(input: { task: Task; cwd: string; prompt: string }): Promise<WorkerHandle>;
-  planner(input: { prompt: string; cwd: string }): Promise<PlannerHandle>;
+  /** `topup`: a plan exists already (not the first planning call). */
+  planner(input: { prompt: string; cwd: string; topup: boolean }): Promise<PlannerHandle>;
 }
 
 export function persistBoard(store: RunStore, board: Board): void {
@@ -84,8 +93,49 @@ export interface LoopDeps {
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
 
+/** The wrap-up final verification's window (checking + graceful stop): clamp(fraction × run, min, max), so it scales with the run. */
+export function finalVerifyWindowMs(cfg: IraConfig, totalMs: number): number {
+  const w = cfg.wrapUp;
+  return Math.min(Math.max(w.finalVerifyFraction * totalMs, w.finalVerifyMinMs), w.finalVerifyMaxMs);
+}
+
+/**
+ * Time held back before the deadline: enough to drain the last tasks (workers' grace + finalize, then their verifiers'
+ * grace + finalize), the final-verify window (when final verification is on) and the margin. Never over 25% of the run.
+ * Sized for the whole drain because a long one came out of the final verifier's checking time (run B drained 8.8 min).
+ */
 export function wrapUpReserveMs(cfg: IraConfig, totalMs: number): number {
-  return Math.min(Math.max(cfg.wrapUp.reserveMinMs, cfg.wrapUp.reserveFraction * totalMs), totalMs * 0.25);
+  const w = cfg.wrapUp;
+  const fin = cfg.budgets.finalizeGraceMs;
+  const drain = w.workerGraceMs + fin + (cfg.verifier.enabled ? w.verifierGraceMs + fin : 0);
+  const fits = drain + (cfg.finalVerify.enabled ? finalVerifyWindowMs(cfg, totalMs) : 0) + w.finalVerifyMarginMs;
+  return Math.min(Math.max(w.reserveMinMs, w.reserveFraction * totalMs, fits), totalMs * 0.25);
+}
+
+/**
+ * How much work time before the reserve the endgame starts: the configured window (a share of the run, at least its min),
+ * but at least `endgameTaskFactor` × the median duration of the work tasks done so far (two or more), so a slow setup
+ * starts its synthesis in time; never more than `endgameMaxMs` or 30% of the run. It can grow during a run: the endgame
+ * then starts on that tick, which is the point (the run is slower than the window assumed).
+ */
+export function endgameWindowMs(w: IraConfig['wrapUp'], totalMs: number, doneDurationsMs: number[]): number {
+  const base = Math.max(w.endgameMinMs, w.endgameFraction * totalMs);
+  const d = doneDurationsMs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+  const typical = d.length >= 2 ? w.endgameTaskFactor * d[Math.floor(d.length / 2)] : 0;
+  return Math.min(Math.max(base, typical), w.endgameMaxMs, 0.3 * totalMs);
+}
+
+/**
+ * How the final verifier spends a window of `windowMs`: checking until `budgetMs` (runAgent steers at 75% of it, then
+ * finalizes: only report_dod is allowed), and the hard timeout at `hardMs`. `stopMs` is the graceful stop it needs to
+ * deliver a verdict (one capped thinking turn + the call). undefined = not enough time to verify at all: skip it.
+ * The hard timeout must come after the budget: when both fell at the same instant, 2 of 8 runs lost their verdict.
+ */
+export function splitFinalVerify(windowMs: number, stopMs: number): { budgetMs: number; hardMs: number } | undefined {
+  // The graceful stop is never shrunk: one cut short is how run A lost its verdict. Checking gets whatever is left; even a
+  // few seconds are worth it, because the verifier can still mark criteria unchecked and list what is left (notChecked).
+  if (!(windowMs > stopMs)) return undefined; // no room to check anything and still stop gracefully
+  return { budgetMs: windowMs - stopMs, hardMs: windowMs };
 }
 
 export class Orchestrator {
@@ -94,22 +144,43 @@ export class Orchestrator {
   private plannerNotes: string[] = [];
   private plannerDirty = true;
   private emptyPlans = 0;
+  /** Tasks that finished (done or failed for good; not a retry or requeue) since the planner last started: planAhead
+   * asks at most once per one. Counted at the board change, which comes before the task_end event. */
+  private finishedSincePlan = 0;
   private replannedForFailures = false;
   private declared?: string;
   private stopping?: string;
   private serverDown = false;
   private verifyRounds = 0;
-  /** A final verification was attempted (even if it produced no report): wrap-up must not repeat it. */
-  private finalVerifyAttempted = false;
+  /**
+   * The run-branch head the last final verification looked at (even if it produced no report). Wrap-up verifies again only
+   * if work merged since: after a reopen whose fixes landed, but not after a late red team that changed nothing.
+   */
+  private verifiedHead?: string;
+  /** Final checks cut short because the model server went away; after a few, they fail open as before. */
+  private checksLostToServer = 0;
+  /** The last final verification after a declaration that produced a report, by branch head. */
+  private lastVerify?: { head: string; ok: boolean; problems: string[] };
+  /** The red team lost the server: on the way back, reuse lastVerify if nothing merged instead of checking again. */
+  private reuseVerdict = false;
+  /** The branch head the done-criteria verdicts in run.json were written for (the last report). */
+  private verdictHead?: string;
   private readonly hardStop = new AbortController();
+  /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
+  private readonly userStop = new AbortController();
   /** Fires when the run starts winding down: in-flight workers are steered to finish, the planner is dropped. */
   private readonly softStop = new AbortController();
   /** Per-task wrap-up signal: the endgame tells individual workers to save and finish. */
   private readonly taskSoft = new Map<string, AbortController>();
   /** Lets the endgame drop a planner that would only compete with the deliverable for the decode queue. */
   private plannerStop?: AbortController;
+  /** The endgame's drop of a running planner: it stops at once unless a board edit is in flight (runAgent dropSignal). */
+  private plannerDrop?: AbortController;
   private endgameLogged = false;
   private endgamePlans = 0;
+  private endgameWindow = 0;
+  /** The running planner was started by the endgame (asked for a writer), not by planReason. */
+  private plannerForEndgame = false;
   private readonly evidence: Evidence;
 
   constructor(private d: LoopDeps) {
@@ -121,6 +192,11 @@ export class Orchestrator {
   }
   private event(type: string, data: Record<string, unknown> = {}) {
     this.d.journal.event(type, data);
+  }
+
+  /** Every session is recorded with its role when it is created, so `ira stats` never has to infer a role from a folder name. */
+  private recordSession(role: Role, handle: { sessionFile?(): string | undefined }, task?: Task) {
+    this.event('session', { role, id: task?.id, attempt: task?.attempts, file: handle.sessionFile?.() });
   }
 
   private get workerBudgets(): RunBudgets {
@@ -139,18 +215,34 @@ export class Orchestrator {
     this.persist();
     store.update({ status: 'running', phase: 'work', pid: process.pid });
     this.event('run_start', { recovered: recovered.map((t) => t.id), deadline: store.meta.deadline, workers: store.meta.workers });
-    try {
-      for (;;) {
-        await this.workPhase();
-        if (!this.declared || this.stopping) break;
-        if ((await this.finishChecks()) === 'done') break;
+    // The work loop checks the STOP flag every tick, but final verification and the red team (up to ~40 min together)
+    // run outside it: `ira stop --now` must work there too.
+    const watch = setInterval(() => {
+      if (!store.stopRequested()) return;
+      // A plain stop lets the current check finish and then wraps up (finishChecks looks at `stopping`); --now ends it.
+      // In wrap-up the outcome is already decided: only --now matters there.
+      if (store.meta.phase !== 'wrap-up') this.stopping ??= 'stopped by user';
+      if (this.stopNow() && !this.userStop.signal.aborted) {
+        this.userStop.abort();
+        this.hardStop.abort();
       }
-    } catch (err: any) {
-      this.event('run_error', { error: String(err?.stack ?? err) });
-      return this.wrapUp('failed', `internal error: ${err?.message ?? err}`);
+    }, this.d.tickMs ?? 1000);
+    try {
+      try {
+        for (;;) {
+          await this.workPhase();
+          if (!this.declared || this.stopping) break;
+          if ((await this.finishChecks()) === 'done') break;
+        }
+      } catch (err: any) {
+        this.event('run_error', { error: String(err?.stack ?? err) });
+        return await this.wrapUp('failed', `internal error: ${err?.message ?? err}`);
+      }
+      if (this.declared && !this.stopping) return await this.wrapUp('completed');
+      return await this.wrapUp('stopped', this.stopping ?? 'ended without completing the objective');
+    } finally {
+      clearInterval(watch);
     }
-    if (this.declared && !this.stopping) return this.wrapUp('completed');
-    return this.wrapUp('stopped', this.stopping ?? 'ended without completing the objective');
   }
 
   // ------------------------------------------------------------------------------ work phase
@@ -162,9 +254,9 @@ export class Orchestrator {
     for (;;) {
       this.checkStopConditions(reserve);
 
-      if (this.serverDown && this.running.size === 0 && !this.planner) {
-        const back = await this.awaitServer();
-        if (!back) this.stopping ??= `model server unreachable for ${Math.round(cfg.server.pauseMaxMs / 60_000)}m`;
+      // Not once the run is stopping: there is nothing left to wait for, and the reason would blame an outage.
+      if (this.serverDown && this.running.size === 0 && !this.planner && !this.stopping) {
+        await this.awaitServer();
       }
 
       const active = !this.stopping && !this.declared && !this.serverDown;
@@ -175,7 +267,7 @@ export class Orchestrator {
           const reason = eg ? eg.planReason : this.planReason();
           if (reason) {
             if (eg) this.endgamePlans++;
-            this.startPlanner(reason);
+            this.startPlanner(reason, !!eg);
           }
         }
       }
@@ -220,17 +312,38 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Pause until the model server answers again, for up to `pauseMaxMs`. STOP and the deadline are checked while waiting
+   * (the work loop is not ticking), so `ira stop` works and the report still lands on time. Sets `stopping` when it gives up.
+   */
   private async awaitServer(): Promise<boolean> {
     const { cfg, store } = this.d;
     store.update({ status: 'paused' });
     this.event('server_down');
     this.d.journal.entry('Model server unreachable: paused, polling until it returns.');
-    const ok = this.d.waitServer
-      ? await this.d.waitServer(this.hardStop.signal)
-      : await waitForServer('', { maxMs: cfg.server.pauseMaxMs, pollMs: cfg.server.pollMs, signal: this.hardStop.signal, check: this.d.serverUp });
+    const since = Date.now();
+    const quit = new AbortController();
+    const watch = setInterval(() => {
+      this.checkStopConditions(this.reserveMs());
+      if (this.stopping) quit.abort();
+    }, this.d.tickMs ?? 1000);
+    const signal = AbortSignal.any([this.hardStop.signal, quit.signal]);
+    let ok: boolean;
+    try {
+      ok = this.d.waitServer
+        ? await this.d.waitServer(signal)
+        : await waitForServer('', { maxMs: cfg.server.pauseMaxMs, pollMs: cfg.server.pollMs, signal, check: this.d.serverUp });
+    } finally {
+      clearInterval(watch);
+    }
     this.serverDown = !ok;
     store.update({ status: ok ? 'running' : 'paused' });
-    this.event(ok ? 'server_up' : 'server_gave_up');
+    if (!ok) {
+      this.stopping ??= `model server unreachable for ${formatDuration(Date.now() - since)}`;
+      // The deadline came first: say why nothing happened meanwhile.
+      if (this.stopping === 'deadline reached') this.stopping = `deadline reached while the model server was unreachable (for ${formatDuration(Date.now() - since)})`;
+    }
+    this.event(ok ? 'server_up' : 'server_gave_up', ok ? {} : { reason: this.stopping });
     return ok;
   }
 
@@ -252,20 +365,18 @@ export class Orchestrator {
 
   /** The last stretch of work time before the wrap-up reserve (see `endgame`). */
   private endgameMs(): number {
-    const { cfg, store } = this.d;
+    const { cfg, store, board } = this.d;
     const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    const w = cfg.wrapUp;
-    return Math.min(Math.max(w.endgameMinMs, w.endgameFraction * total), w.endgameMaxMs, 0.3 * total);
+    // Work tasks only (the synthesis is one); a review is not a measure of how long writing takes.
+    const done = board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
+    // Never shrinks: a fast task finishing must not end an endgame that has started.
+    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, done));
+    return this.endgameWindow;
   }
 
   /** Declared deliverable files that do not exist on the run branch yet. */
   private missingDeliverables(): string[] {
-    const out: string[] = [];
-    for (const d of this.d.store.meta.deliverables) {
-      const p = deliverablePath(d);
-      if (p && !fs.existsSync(path.join(this.d.ws.wsDir, p))) out.push(p);
-    }
-    return out;
+    return missingDeliverables(this.d.store.meta.deliverables, this.d.ws.wsDir);
   }
 
   /**
@@ -279,16 +390,20 @@ export class Orchestrator {
     const { store, board } = this.d;
     const workLeft = store.msUntilDeadline() - this.reserveMs();
     if (workLeft > this.endgameMs()) return undefined;
-    const missing = this.missingDeliverables();
-    if (missing.length === 0) return undefined;
-    const writes = (t: Task) => mayTouch(t, missing);
-    const writers = [...board.byStatus('pending'), ...board.running()].filter(writes);
-    if (writers.length === 0) {
-      if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
-      return {
-        planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
-      };
-    }
+    const missingAll = this.missingDeliverables();
+    if (missingAll.length === 0) return undefined;
+    // The main deliverable (the first declared) first. A research plan declares its notes files as deliverables too, and
+    // then every research task counted as "a writer": in kapitsa-qwen (2026-11-25-0856) the synthesis kept waiting on
+    // them, the slot that came free went to another research task, and the run ended with no report (0/5 criteria).
+    // Once it exists, the endgame is over: the declared notes still missing are not worth holding every slot for, and the
+    // planner must be free to declare completion.
+    const primary = mainDeliverable(store.meta.deliverables);
+    if (primary && !missingAll.includes(primary)) return undefined;
+    const missing = primary ? [primary] : missingAll;
+    // A review only inspects: it cannot create a missing deliverable, even if it may fix one (both Nov 24 research runs
+    // had a QA review touching REPORT.md, which counted as "a writer" and kept the planner from being asked).
+    const writes = (t: Task) => t.kind !== 'review' && mayTouch(t, missing);
+    // Pending writers stop waiting for unfinished tasks that don't write a missing deliverable (failed ones included).
     for (const t of board.byStatus('pending').filter(writes)) {
       const dropped = t.deps.filter((id) => {
         const dep = board.get(id);
@@ -302,6 +417,26 @@ export class Orchestrator {
       this.event('endgame_relaxed', { id: t.id, dropped });
       this.persist();
     }
+    // Only then: a writer still behind a failed task (a failed WRITER, which the step above keeps) can never start, so it
+    // doesn't count. Run 2026-11-24-1045's synthesis failed and its QA task (which also touched REPORT.md) waited on it
+    // forever, so the planner was never asked for a new writer and the run "stalled" with 12 min left and no report.
+    const doomed = new Set(board.cannotStart().map((t) => t.id));
+    const writers = [...board.byStatus('pending').filter((t) => !doomed.has(t.id)), ...board.running()].filter(writes);
+    if (writers.length === 0) {
+      if (this.endgamePlans >= 2) return undefined; // the planner had its chance; carry on normally
+      // Starts are held below until a writer exists, so a planner started just before the endgame (up to its 20-min
+      // budget) would idle every slot: drop it, and the endgame planner is asked on the next tick.
+      if (this.planner && !this.plannerForEndgame && this.plannerDrop && !this.plannerDrop.signal.aborted) {
+        this.plannerDrop.abort();
+        this.event('endgame_planner_dropped', { reason: 'no task writes the missing deliverables' });
+      }
+      return {
+        // Nothing new starts until the writer exists: a non-writer that took the free slot first would hold it while the
+        // writer waits (it is steered to finish, but its finalize step and verification still take minutes).
+        only: () => false,
+        planReason: `ENDGAME: about ${formatDuration(Math.max(0, workLeft))} of work time is left and these deliverables do not exist yet: ${missing.join(', ')}. Add ONE task now that writes them from what is already in the workspace. Its touches must name those files and it must not depend on unfinished tasks. Do not add research or verification tasks; cancel pending tasks that cannot finish in time.`,
+      };
+    }
     for (const [id, ctl] of this.taskSoft) {
       const t = board.get(id);
       if (t && !writes(t) && !ctl.signal.aborted) {
@@ -309,16 +444,43 @@ export class Orchestrator {
         this.event('endgame_steer', { id });
       }
     }
-    if (this.planner && this.plannerStop && !this.plannerStop.signal.aborted) {
-      this.plannerStop.abort();
+    if (this.planner && this.plannerDrop && !this.plannerDrop.signal.aborted) {
+      this.plannerDrop.abort();
       this.event('endgame_planner_dropped');
     }
     if (!this.endgameLogged) {
       this.endgameLogged = true;
-      this.event('endgame', { workLeftMs: Math.round(workLeft), missing, writers: writers.map((t) => t.id) });
+      this.event('endgame', { workLeftMs: Math.round(workLeft), missing, alsoMissing: missingAll.filter((m) => !missing.includes(m)), writers: writers.map((t) => t.id) });
       this.d.journal.entry(`Endgame: ${formatDuration(Math.max(0, workLeft))} of work time left and ${missing.join(', ')} not written yet. Only ${writers.map((t) => t.id).join(', ')} may start now.`);
     }
     return { only: writes };
+  }
+
+  /**
+   * Verdicts written for another branch state than the one the run ends on are not verdicts about it: they become unknown,
+   * with the old verdict kept as a note, so the report never claims "Objective met" for a branch nobody checked (wrap-up's
+   * check skipped, cut short, errored or out of time after work merged).
+   */
+  private async staleVerdicts(): Promise<void> {
+    const head = await this.d.ws.head().catch(() => undefined);
+    if (!this.verdictHead || !head || head === this.verdictHead) return;
+    this.event('verdicts_stale', { verifiedAt: this.verdictHead.slice(0, 8), head: head.slice(0, 8) });
+    this.d.store.update((m) => {
+      for (const d of m.dod) {
+        if (d.status === 'unknown') continue;
+        d.evidence = `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. Not re-checked since work merged after it.`;
+        d.status = 'unknown';
+      }
+    });
+  }
+
+  /** Health lines for the report, from the run's own logs. Never blocks the report: on any error, none. */
+  private health(): string[] | undefined {
+    try {
+      return healthLines(collectRunStats(this.d.store.paths.runDir));
+    } catch {
+      return undefined;
+    }
   }
 
   private reserveMs(): number {
@@ -333,6 +495,7 @@ export class Orchestrator {
 
   private reopen(note: string) {
     this.declared = undefined;
+    this.reuseVerdict = false;
     this.plannerDirty = true;
     this.emptyPlans = 0;
     this.plannerNotes.push(note);
@@ -345,16 +508,41 @@ export class Orchestrator {
     const { store, cfg } = this.d;
     if (cfg.finalVerify.enabled) {
       store.update({ phase: 'final-verify' });
-      const r = await this.finalVerify(this.declared, { signal: this.hardStop.signal });
+      // Back here with nothing merged since the last check (a red team that lost the server): the verdict stands, and
+      // checking again would spend the time the red team needs.
+      // Only on that path: after a failed round's fixes all failed (same head), a new declaration is checked again.
+      const head = await this.d.ws.head().catch(() => undefined);
+      const reuse = this.reuseVerdict && this.lastVerify && head === this.lastVerify.head ? this.lastVerify : undefined;
+      this.reuseVerdict = false;
+      if (reuse) this.event('final_verify_reused', { head: head?.slice(0, 8) });
+      const r: { ok: boolean; problems: string[]; server?: boolean; verified?: boolean } = reuse ?? (await this.finalVerify(this.declared, { signal: this.hardStop.signal }));
+      // A verification that failed open (no report) is not a verdict to reuse.
+      if (!reuse && !r.server) this.lastVerify = r.verified && head ? { head, ok: r.ok, problems: r.problems } : undefined;
+      // Stopped while checking: an aborted verification has no verdicts, which must not read as a pass, and neither the
+      // red team nor a reopen should follow. run() then wraps up as stopped.
+      if (this.stopping) return 'done';
+      // Not reopened: the claim stands, workPhase waits for the server (declared, nothing to run), then checks again.
+      if (r.server) return 'reopened';
       if (!r.ok && this.verifyRounds < cfg.finalVerify.maxFixRounds && this.timeForFixes()) {
         this.verifyRounds++;
         this.reopen(`FINAL VERIFICATION FAILED (round ${this.verifyRounds}). Fix these, then declare completion again:\n${r.problems.map((p) => `  - ${p}`).join('\n')}`);
         return 'reopened';
       }
     }
-    if (cfg.redTeam.enabled && !store.meta.redTeam.ran && this.timeForFixes()) {
+    if (cfg.redTeam.enabled && !store.meta.redTeam.ran && !this.stopping && this.timeForFixes()) {
       store.update({ phase: 'red-team' });
       const added = await this.redTeam();
+      if (added === 'server') {
+        this.reuseVerdict = true;
+        return 'reopened';
+      }
+      // Too late to fix: a reopen now ends at the reserve as "deadline reached" with nothing merged, and turns a verified
+      // run into a stopped one. The findings and their (unstarted) fix tasks stay in the report instead.
+      if (added > 0 && !this.timeForFixes()) {
+        store.update((m) => void (m.redTeam.late = true));
+        this.d.journal.entry(`The red team's ${added} fix task(s) were queued too late to run before the deadline; they are left for review.`);
+        return 'done';
+      }
       if (added > 0) {
         this.reopen(`The red team found material problems; ${added} fix task(s) were queued (${store.meta.redTeam.taskIds.join(', ')}). When they are done, declare completion again.`);
         return 'reopened';
@@ -364,9 +552,20 @@ export class Orchestrator {
   }
 
   /** Verify every done-criterion against a disposable checkout of the run branch. Fail-open on infrastructure trouble. */
-  private async finalVerify(evidence: string | undefined, o: { signal: AbortSignal; wallClockMs?: number }): Promise<{ ok: boolean; problems: string[] }> {
+  /**
+   * `signal`: the hard stop (the run's own, after the planner declares completion). `endsAt` (wrap-up): a window fixed in
+   * time; the worktree and the run-level check use part of it, and only the rest is split into checking + the graceful stop.
+   */
+  private async finalVerify(evidence: string | undefined, o: { signal?: AbortSignal; endsAt?: number }): Promise<{ ok: boolean; problems: string[]; server?: boolean; verified?: boolean }> {
     const { ws, store, board, cfg, factory } = this.d;
-    this.finalVerifyAttempted = true;
+    this.verifiedHead = (await ws.head().catch(() => undefined)) ?? 'unknown';
+    let serverLost = false;
+    let verified = false;
+    store.update((m) => {
+      // Leftovers and citation gaps belong to the round that wrote them, not to a later branch state.
+      delete m.finalVerify;
+      delete m.citations;
+    });
     const problems: string[] = [];
     let handle: FinalVerifierHandle | undefined;
     let created = false;
@@ -379,31 +578,94 @@ export class Orchestrator {
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined);
+      // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened. Before the
+      // window is split: the scan reads every session log, and its time must not come out of the graceful stop.
+      // It fails open: a malformed log line must not cost the run its verification.
+      let citations: CitationGaps | undefined;
+      try {
+        citations = citationGaps(store.paths.runDir, ws.wsDir, store.meta.deliverables);
+        const c = citations;
+        const keep = (g: { cited: number; unopened: string[] }) => ({ cited: g.cited, unopenedCount: g.unopened.length, unopened: g.unopened.slice(0, 30) });
+        store.update((m) => void (m.citations = { ...keep(c), ...(c.primary ? { primary: { path: c.primary.path, ...keep(c.primary) } } : {}) }));
+      } catch (err: any) {
+        this.event('citation_scan_error', { error: String(err?.message ?? err) });
+      }
+      // The same idea for the reader: task ids, notes about the work, pointers to working files, an answer that comes last.
+      let traces: ProcessTraces | undefined;
+      store.update((m) => void (m.traces = undefined)); // a failed scan must not leave an earlier check's traces in the report
+      try {
+        traces = processTraces(ws.wsDir, mainDeliverable(store.meta.deliverables), board.all().map((t) => t.id), await ws.filesAddedSinceBase(), await ws.trackedFiles());
+        const t = traces;
+        store.update((m) => void (m.traces = t && traceCount(t) ? { path: t.path, processCount: t.process.length, process: t.process.slice(0, 10), files: t.files.slice(0, 10), ...(t.noAnswerFirst ? { noAnswerFirst: t.noAnswerFirst } : {}) } : undefined));
+      } catch (err: any) {
+        this.event('trace_scan_error', { error: String(err?.message ?? err) });
+      }
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined);
       handle = await factory.finalVerifier({ cwd, prompt });
+      this.recordSession('finalverify', handle);
+      let signal = o.signal;
+      let wallClockMs: number | undefined;
+      if (o.endsAt !== undefined) {
+        // Timed from here, once the session exists, not from the start of the window: a 3-min check timed from the start
+        // would eat the whole stop, and the session's creation would come out of it too (review, Nov 26).
+        const times = splitFinalVerify(o.endsAt - Date.now(), cfg.budgets.finalizeGraceMs);
+        if (!times) {
+          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
+          return { ok: problems.length === 0, problems };
+        }
+        signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
+        wallClockMs = times.budgetMs;
+      }
       const b = cfg.finalVerify.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
-        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: o.wallClockMs ?? b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
+        budgets: { outputTokens: b.outputTokens, toolCalls: b.toolCalls, wallClockMs: wallClockMs ?? b.wallClockMs, steerAt: cfg.budgets.steerAt, finalizeGraceMs: cfg.budgets.finalizeGraceMs },
         isDone: () => !!handle!.report(),
         resultTool: 'report_dod',
         guard: handle.guard,
-        signal: o.signal,
+        signal,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
       store.addTokens(run.usage.input, run.usage.output);
       const report = handle.report();
-      this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), checkOk: check?.ok, tokens: run.usage.output });
+      this.event('final_verify', { reason: run.reason, items: report?.items.map((i) => `${i.id}:${i.status}`), notChecked: report?.notChecked?.length, checkOk: check?.ok, tokens: run.usage.output });
+      // The server went away mid-check: nothing was verified, so it must not read as a pass (fail-open is for a verifier
+      // that errs, not for one that never ran). The caller waits for the server and checks again.
+      if (run.reason === 'server' && !report) {
+        this.event('final_verify_lost_to_server', { wrapUp: o.endsAt !== undefined });
+        // Only where a retry follows (after a declaration): wrap-up has no second window, so the report says so instead.
+        // Nothing was checked, so this head is not verified (wrap-up may check it; staleVerdicts marks what is left).
+        this.verifiedHead = undefined;
+        if (o.endsAt === undefined && this.checksLostToServer < 3) {
+          this.checksLostToServer++;
+          serverLost = true;
+          this.serverDown = true;
+        } else store.update((m) => void (m.finalVerify = { notChecked: ['every done-criterion: the model server went away during this check'] }));
+      }
       if (report) {
+        verified = true;
+        this.verdictHead = this.verifiedHead;
+        // A report that checked nothing (every criterion "unchecked": the verifier was stopped first) verified nothing on
+        // this head, like a check the server cut short: wrap-up checks again instead of trusting it (it read as a pass,
+        // review Nov 26). A round that checked some keeps the rest as unknown with the earlier verdict as a note.
+        if (report.items.length > 0 && report.items.every((i) => i.status === 'unchecked')) this.verifiedHead = undefined;
         store.update((m) => {
           for (const it of report.items) {
             const d = m.dod.find((x) => x.id === it.id);
-            if (d) {
+            if (!d) continue;
+            if (it.status === 'unchecked') {
+              // Not looked at this round (time ran out): not a failure, so it does not reopen the run. Fix tasks may have run
+              // since an earlier verdict, so the status is unknown now, and the earlier verdict is kept as a note.
+              const earlier = d.status !== 'unknown' ? `Earlier round: ${d.status}: ${(d.evidence ?? '').slice(0, 200)}. ` : '';
+              d.status = 'unknown';
+              d.evidence = `${earlier}Not ${earlier ? 're-' : ''}checked: ${it.evidence}`;
+            } else {
               d.status = it.status;
               d.evidence = it.evidence;
             }
           }
+          m.finalVerify = { notChecked: report.notChecked ?? [] };
         });
         for (const it of report.items) if (it.status === 'fail') problems.push(`${it.id}: ${it.evidence}`);
       }
@@ -413,11 +675,11 @@ export class Orchestrator {
       handle?.dispose();
       if (created) await ws.removeTaskWorktree('final').catch(() => {});
     }
-    return { ok: problems.length === 0, problems };
+    return { ok: problems.length === 0, problems, server: serverLost, verified };
   }
 
   /** One adversarial pass. Material findings (up to maxFixTasks) become fix tasks. Returns how many were queued. */
-  private async redTeam(): Promise<number> {
+  private async redTeam(): Promise<number | 'server'> {
     const { ws, store, board, cfg, factory } = this.d;
     store.update((m) => void (m.redTeam.ran = true)); // set first: a crash must not trigger a second pass
     let handle: RedTeamHandle | undefined;
@@ -427,6 +689,7 @@ export class Orchestrator {
       created = true;
       const prompt = buildRedTeamPrompt(this.d.promptCtx(), board);
       handle = await factory.redTeam({ cwd, prompt });
+      this.recordSession('redteam', handle);
       const b = cfg.redTeam.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
@@ -441,6 +704,15 @@ export class Orchestrator {
       store.addTokens(run.usage.input, run.usage.output);
       const findings = handle.findings() ?? [];
       this.event('red_team', { reason: run.reason, findings: findings.map((f) => `${f.severity}:${f.title}`), tokens: run.usage.output });
+      // Stopped by the user before it reported: its (missing) findings are not a clean bill.
+      if (this.stopping && run.reason === 'stopped' && !handle.findings()) store.update((m) => void (m.redTeam.stopped = true));
+      // The server went away before it reported: it did not run; run it again once the server is back.
+      if (run.reason === 'server' && !handle.findings() && this.checksLostToServer < 3) {
+        this.checksLostToServer++;
+        this.serverDown = true;
+        store.update((m) => void (m.redTeam.ran = false));
+        return 'server';
+      }
       const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
       const added = board.add(
         material.map((f) => ({
@@ -451,6 +723,7 @@ export class Orchestrator {
       ).added;
       store.update((m) => {
         m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
+        m.redTeam.notChecked = handle!.notChecked?.() ?? [];
         m.redTeam.taskIds = added.map((t) => t.id);
       });
       this.persist();
@@ -479,16 +752,25 @@ export class Orchestrator {
     }
     const blocked = board.blocked();
     if (blocked.length && this.running.size === 0) return `Tasks are blocked by failed dependencies: ${blocked.map((t) => t.id).join(', ')}. Cancel or replace them.${notes}`;
-    if (this.plannerDirty && board.runnable(idle).length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
+    // Queued = ready to start once conflicts clear. A slot idle only because a task runs alone is not a reason to
+    // plan (that run called the planner 8 times with 9 tasks queued, and its follow-ups pushed the deliverable back).
+    if (this.plannerDirty && board.ready().length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
+    // planAhead: plan while the last queued tasks still run, so the next free worker does not wait for the planner.
+    // Running on the board: a finished task stays in this.running through its cleanup, and then nothing runs.
+    if (cfg.planAhead && this.finishedSincePlan > 0 && board.byStatus('pending').length === 0 && board.byStatus('running').length > 0)
+      return `Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.${notes}`;
     return undefined;
   }
 
-  private startPlanner(reason: string) {
+  private startPlanner(reason: string, forEndgame = false) {
     const { board, store, ws, factory } = this.d;
     this.plannerDirty = false;
+    this.finishedSincePlan = 0;
     this.plannerNotes = [];
     const liveBefore = board.byStatus('pending').length + this.running.size;
     const stop = (this.plannerStop = new AbortController());
+    const drop = (this.plannerDrop = new AbortController());
+    this.plannerForEndgame = forEndgame;
     this.event('planner_start', { reason: reason.split('\n')[0] });
     this.planner = (async () => {
       let handle: PlannerHandle | undefined;
@@ -496,8 +778,9 @@ export class Orchestrator {
       try {
         const snapshot = await ws.snapshot().catch(() => undefined);
         const prompt = buildPlannerPrompt(this.d.promptCtx(), board, reason, snapshot, this.budgetLine());
-        handle = await factory.planner({ prompt, cwd: ws.wsDir });
-        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), serverUp: this.d.serverUp, tickMs: this.d.tickMs });
+        handle = await factory.planner({ prompt, cwd: ws.wsDir, topup: store.meta.dod.length > 0 });
+        this.recordSession('planner', handle);
+        run = await runAgent(handle.agent, { prompt, budgets: this.plannerBudgets, isDone: () => false, completeOnIdle: true, saveTools: PLANNER_BOARD_TOOLS, texts: PLANNER_TEXTS, guard: handle.guard, signal: AbortSignal.any([this.hardStop.signal, this.softStop.signal, stop.signal]), dropSignal: drop.signal, serverUp: this.d.serverUp, tickMs: this.d.tickMs });
         store.addTokens(run.usage.input, run.usage.output);
         this.persist();
         const evidence = handle.declared();
@@ -508,9 +791,12 @@ export class Orchestrator {
         }
         if (run.reason === 'server') this.serverDown = true;
         const liveAfter = board.byStatus('pending').length + this.running.size;
-        // Stalled = the planner did nothing at all (no add/update/cancel/set_plan/declare). Replacing a task is not a stall.
+        // Stalled = the planner did nothing at all (no add/update/cancel/set_plan/declare) AND nothing else can move.
+        // Replacing a task is not a stall, and neither is a planner that rightly leaves a busy board alone: a live run
+        // was stopped as "stalled" with one task running and nine queued.
         const acted = handle.actions() > 0;
-        if (!acted && run.reason !== 'server' && run.reason !== 'stopped') this.emptyPlans++;
+        const canProgress = this.running.size > 0 || board.canStartAny();
+        if (!acted && !canProgress && run.reason !== 'server' && run.reason !== 'stopped') this.emptyPlans++;
         else this.emptyPlans = 0;
         if (this.emptyPlans >= 2) this.stopping ??= 'stalled: the planner twice took no action and did not declare completion';
         this.event('planner_end', { reason: run.reason, actions: handle.actions(), open: liveAfter, tokens: run.usage.output });
@@ -521,21 +807,32 @@ export class Orchestrator {
       } finally {
         handle?.dispose();
         this.planner = undefined;
+        this.plannerForEndgame = false;
       }
     })();
   }
 
   // ---------------------------------------------------------------------------------- workers
   private startWorker(task: Task) {
-    const p = this.runTask(task)
-      .catch((err: any) => {
+    const p: Promise<void> = this.runTask(task)
+      .catch(async (err: any) => {
         this.event('task_crash', { id: task.id, error: String(err?.stack ?? err) });
+        // A crash after the attempt settled (pending again, or already running as a new attempt) must leave the task
+        // alone: the worktree may be the new attempt's.
+        if (this.running.get(task.id) !== p || this.d.board.get(task.id)?.status !== 'running') return void this.persist();
+        // Keep the attempt's work before anything else: the next attempt carries the patch forward.
+        const saved = await this.d.ws.saveStale(task.id, task.attempts).catch(() => undefined);
+        if (saved) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(saved) });
+        // Saved: the next attempt must not find it and save the same work again under its own number (review, Nov 26).
+        if (saved) await this.d.ws.removeTaskWorktree(task.id).catch(() => {});
         try {
           this.d.board.fail(task.id, `internal error: ${err?.message ?? err}`);
         } catch { /* task already settled */ }
         this.persist();
       })
-      .finally(() => this.running.delete(task.id));
+      .finally(() => {
+        if (this.running.get(task.id) === p) this.running.delete(task.id);
+      });
     this.running.set(task.id, p);
   }
 
@@ -545,6 +842,10 @@ export class Orchestrator {
     this.persist();
     this.event('task_start', { id: task.id, title: task.title, attempt: task.attempts });
 
+    // A worktree left by a crash or a dead daemon (resumed: the interrupted attempt keeps its number) still holds that
+    // attempt's work: save it, so carryForward applies it instead of createTaskWorktree deleting it.
+    const stale = await ws.saveStale(task.id, task.attempts);
+    if (stale) this.event('stale_worktree_saved', { id: task.id, patch: path.basename(stale) });
     const cwd = await ws.createTaskWorktree(task.id);
     // A retry continues from the previous attempt's work instead of redoing it (a rejected research note is usually
     // one gap away from done). If the patch no longer applies to the moved branch, the worker is pointed at it.
@@ -556,34 +857,71 @@ export class Orchestrator {
     let run: AgentRunResult;
     try {
       handle = await factory.worker({ task, cwd, prompt });
-      this.event('session', { id: task.id, file: handle.sessionFile?.() });
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
+      this.recordSession('worker', handle, task);
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
+    }
+    // The task's soft stop stays registered through settle: an endgame steer must also reach its verifier, which otherwise
+    // ran a full review (up to its 8-min budget) of a non-writer while the writer waited for the slot.
+    try {
+      const result = handle?.result();
+      handle?.dispose();
+      store.addTokens(run.usage.input, run.usage.output);
+      await this.settle(task, cwd, run, result, soft.signal, previous?.applied ? previous.attempt : undefined);
     } finally {
       this.taskSoft.delete(task.id);
     }
-    const result = handle?.result();
-    handle?.dispose();
-    store.addTokens(run.usage.input, run.usage.output);
-    await this.settle(task, cwd, run, result);
+  }
+
+  /**
+   * An attempt that changed no files but ended with a long message put its work in chat: keep it, and point the retry at
+   * it. Kapitsa run 2026-11-25-0856's t2 spent 22 min and 27 page fetches, then its notes came back as 6k chars of text
+   * (its server's tool-call parser broke on a literal "<tool_call>" in the notes, a topic about tool calls), and the
+   * retry started the research over.
+   */
+  private salvageChat(task: Task, run: AgentRunResult): string[] {
+    const text = run.closingText?.trim() ?? '';
+    if (text.length < 1000) return [];
+    const file = this.d.ws.chatPath(task.id, task.attempts);
+    try {
+      atomicWriteString(file, text + '\n');
+    } catch {
+      return [];
+    }
+    this.event('chat_salvaged', { id: task.id, chars: text.length, file: path.basename(file) });
+    return [`Your previous attempt put its findings in its closing messages instead of a file (${text.length} chars, saved at ${file}). Read that file and write what is useful into your files first, instead of researching it again.`];
   }
 
   /** Apply the newest saved patch of an earlier attempt to a retry's fresh worktree. */
-  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string } | undefined> {
+  private async carryForward(task: Task): Promise<{ applied: boolean; patch: string; attempt: number; files?: boolean; displaced?: string[] } | undefined> {
+    const { ws } = this.d;
+    const found = await this.findCarry(task);
+    const displaced = found ? ws.displacedPatches(task.id) : [];
+    return found && displaced.length ? { ...found, displaced } : found;
+  }
+
+  private async findCarry(task: Task): Promise<{ applied: boolean; patch: string; attempt: number; files?: boolean } | undefined> {
     const { ws } = this.d;
     for (let a = task.attempts; a >= 1; a--) {
       const patch = ws.patchPath(task.id, a);
-      if (!fs.existsSync(patch)) continue;
-      const applied = await ws.applyPatch(task.id, patch);
-      this.event('carry_forward', { id: task.id, patch: path.basename(patch), applied });
-      return { applied, patch };
+      if (fs.existsSync(patch)) {
+        const applied = await ws.applyPatch(task.id, patch);
+        this.event('carry_forward', { id: task.id, patch: path.basename(patch), applied });
+        return { applied, patch, attempt: a };
+      }
+      // saveStale's fallback when git could not diff a leftover worktree: the files themselves, for the worker to reuse.
+      const files = ws.filesCopyPath(task.id, a);
+      if (fs.existsSync(files)) {
+        this.event('carry_forward', { id: task.id, patch: path.basename(files), applied: false });
+        return { applied: false, patch: files, attempt: a, files: true };
+      }
     }
     return undefined;
   }
 
   /** Turn a finished agent run into: committed+merged work, a retry, or a permanent failure. */
-  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined): Promise<void> {
+  private async settle(task: Task, cwd: string, run: AgentRunResult, result: TaskResult | undefined, soft?: AbortSignal, carriedAttempt?: number): Promise<void> {
     const { board, ws, store, journal } = this.d;
     const end = (outcome: string, extra: Record<string, unknown> = {}) => this.event('task_end', { id: task.id, outcome, reason: run.reason, tokens: run.usage.output, toolCalls: run.usage.toolCalls, ...extra });
 
@@ -599,18 +937,34 @@ export class Orchestrator {
 
     let finalResult = result;
     const noResult = !finalResult;
+    let errorFail: (() => Promise<void>) | undefined;
     if (finalResult?.status === 'failed') return this.failTask(task, `worker reported failure: ${finalResult.summary}`, [`The worker reported failure: ${finalResult.summary}`], end);
-    if (noResult && run.reason === 'error') return this.failTask(task, `agent error: ${run.error}`, [`The session failed with an error: ${run.error}. Try again.`], end);
+    if (noResult && run.reason === 'error') {
+      // "Try again" made run 2026-11-24-0443's t14 repeat the 3.2 MB fetch that had filled its context: say what to avoid.
+      const overflow = /context window|context_length_exceeded/i.test(run.error ?? '');
+      const feedback = overflow
+        ? [`Your previous attempt ended when its conversation outgrew the model's context window (${run.error}). A tool result was too big: do not fetch raw data files (JSON, CSV) or whole long pages (use web_fetch with find, or a narrower URL), read large files in line ranges, and keep findings in files as you go.`]
+        : [`The session failed with an error: ${run.error}. Try again.`];
+      errorFail = async () => this.failTask(task, `agent error: ${run.error}`, [...feedback, ...((await ws.changedFiles(task.id).catch(() => ['?'])).length === 0 ? this.salvageChat(task, run) : [])], end);
+      // Before the last attempt, retry (its patch carries forward). On the last one, keep whatever passes the gate, like
+      // any session that ends without a result: run 2026-11-24-0443's t14 errored on its last attempt with 15k chars of
+      // REPORT.md fixes in its worktree, and they never landed.
+      if (task.attempts < task.maxAttempts) return errorFail();
+    }
 
     const changed = await ws.changedFiles(task.id);
     const gate = await gateTask(task, changed, cwd, store.meta.check, this.d.check, ws.wsDir);
     for (const w of gate.warnings) journal.event('warning', { id: task.id, warning: w });
-    if (!gate.ok) return this.failTask(task, gate.feedback[0].split('\n')[0], gate.feedback, end);
+    if (!gate.ok) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], [...gate.feedback, ...(changed.length === 0 ? this.salvageChat(task, run) : [])], end);
 
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
-      if (changed.length === 0) return this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`], end);
-      finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`] };
+      if (changed.length === 0) return errorFail ? errorFail() : this.failTask(task, `ended without a result (${run.reason}) and no files changed`, [`You ran out of budget (${run.reason}) before changing any files or reporting. Be more direct: make the change first.`, ...this.salvageChat(task, run)], end);
+      // Carried-forward work keeps what a reviewer said about it (the issues live only in feedback otherwise): the latest
+      // failure's issues, if its work was carried into this checkout (a rejection always saves the rejected work).
+      const last = (task.lastFeedback ?? []).filter((f) => f.startsWith('Reviewer: '));
+      const reviewer = carriedAttempt !== undefined ? last.slice(-5).map((f) => `Unresolved reviewer issue: ${f.slice('Reviewer: '.length)}`) : [];
+      finalResult = { status: 'partial', summary: `Stopped (${run.reason}) before reporting; the ${changed.length} changed file(s) pass the checks and were kept: ${changed.slice(0, 6).join(', ')}.`, assumptions: [], followups: [`Review and finish "${task.title}" (it ended early)`, ...reviewer] };
     }
 
     let res = finalResult!;
@@ -618,7 +972,7 @@ export class Orchestrator {
     // Independent review of "done" work. Fail-open on verifier trouble; on the LAST attempt a rejection
     // keeps the (check-passing) work as partial with the issues recorded, so nothing is lost.
     if (this.d.cfg.verifier.enabled && task.kind === 'work' && res.status === 'done' && !noResult) {
-      const v = await this.verify(task, cwd, res, gate.warnings);
+      const v = await this.verify(task, cwd, res, gate.warnings, soft);
       if (v.outcome === 'server') {
         await ws.savePatch(task.id, task.attempts);
         await ws.removeTaskWorktree(task.id);
@@ -629,7 +983,9 @@ export class Orchestrator {
       }
       if (v.outcome === 'fail') {
         // A retry only helps if there is time for it; late in the run, keep the work and record the issues.
-        if (task.attempts < task.maxAttempts && this.timeForFixes()) {
+        // Nor for a task the endgame told to finish: its retry would never start (only writers may), and the writer can
+        // use its files.
+        if (task.attempts < task.maxAttempts && this.timeForFixes() && !soft?.aborted) {
           return this.failTask(task, `verifier rejected the work: ${v.issues[0]}`, v.issues.map((i) => `Reviewer: ${i}`), end);
         }
         res = { ...res, status: 'partial', followups: [...res.followups, ...v.issues.map((i) => `Unresolved reviewer issue: ${i}`)] };
@@ -650,6 +1006,8 @@ export class Orchestrator {
       merged = ir.sha;
     }
     board.complete(task.id, res, merged);
+    this.finishedSincePlan++; // here, not at task_end: the next task may start (and planAhead ask) before that is logged
+    this.persist(); // merged: a crash from here on must not run it again
     await ws.removeTaskWorktree(task.id);
     store.update({ consecutiveFailures: 0 });
     this.replannedForFailures = false;
@@ -663,13 +1021,14 @@ export class Orchestrator {
     end('done', { commit: merged?.slice(0, 8), status: res.status, changed: changed.length, finalized: run.finalized });
   }
 
-  private async verify(task: Task, cwd: string, res: TaskResult, warnings: string[]): Promise<{ outcome: 'pass' | 'fail' | 'skipped' | 'server'; issues: string[] }> {
+  private async verify(task: Task, cwd: string, res: TaskResult, warnings: string[], soft?: AbortSignal): Promise<{ outcome: 'pass' | 'fail' | 'skipped' | 'server'; issues: string[] }> {
     const { ws, store, cfg } = this.d;
     let handle: VerifierHandle | undefined;
     try {
       const diff = await ws.diff(task.id);
       const prompt = buildVerifierPrompt(this.d.promptCtx(), task, res, diff, warnings);
       handle = await this.d.factory.verifier({ task, cwd, prompt });
+      this.recordSession('verifier', handle, task);
       const vb = cfg.verifier.budgets;
       const run = await runAgent(handle.agent, {
         prompt,
@@ -678,8 +1037,8 @@ export class Orchestrator {
         resultTool: 'verdict',
         guard: handle.guard,
         signal: this.hardStop.signal,
-        softStop: this.softStop.signal,
-        softGraceMs: 60_000,
+        softStop: soft ? AbortSignal.any([this.softStop.signal, soft]) : this.softStop.signal,
+        softGraceMs: cfg.wrapUp.verifierGraceMs,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
@@ -702,6 +1061,7 @@ export class Orchestrator {
     const patch = await ws.savePatch(task.id, task.attempts);
     await ws.removeTaskWorktree(task.id);
     const t = board.fail(task.id, reason, { feedback, consumeAttempt: !free });
+    if (t.status === 'failed') this.finishedSincePlan++; // a retry goes back to pending: nothing new to plan around
     if (t.status === 'failed') {
       store.update((m) => void (m.consecutiveFailures += 1));
       this.plannerDirty = true;
@@ -721,13 +1081,21 @@ export class Orchestrator {
     // The reserve exists for this: a run that ended without verifying (deadline, stall) still gets its done-criteria
     // checked so the report states what is true. Skipped on user stop, crash, or when time is nearly gone.
     const left = store.msUntilDeadline();
-    const { finalVerifyMaxMs, finalVerifyMarginMs } = this.d.cfg.wrapUp;
-    if (!this.finalVerifyAttempted && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs) {
-      const ms = Math.min(finalVerifyMaxMs, left - finalVerifyMarginMs);
-      store.update({ phase: 'final-verify' });
-      await this.finalVerify(undefined, { signal: AbortSignal.timeout(ms), wallClockMs: ms });
+    const { finalVerifyMarginMs } = this.d.cfg.wrapUp;
+    const head = await ws.head().catch(() => undefined);
+    const unverified = this.verifiedHead === undefined || head !== this.verifiedHead;
+    const wouldVerify = unverified && this.d.cfg.finalVerify.enabled && status !== 'failed' && !store.stopRequested() && board.byStatus('done').length > 0 && left > 2 * finalVerifyMarginMs;
+    if (wouldVerify && this.serverDown && !(await this.d.serverUp().catch(() => false))) this.event('final_verify_skipped', { reason: 'the model server is unreachable' });
+    else if (wouldVerify) {
+      const runMs = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
+      const windowMs = Math.min(finalVerifyWindowMs(this.d.cfg, runMs), left - finalVerifyMarginMs);
+      if (splitFinalVerify(windowMs, this.d.cfg.budgets.finalizeGraceMs)) {
+        store.update({ phase: 'final-verify' });
+        await this.finalVerify(undefined, { endsAt: Date.now() + windowMs });
+      } else this.event('final_verify_skipped', { reason: 'too little time left for a graceful stop', leftMs: left, windowMs });
     }
     store.update({ phase: 'wrap-up' });
+    await this.staleVerdicts();
     try {
       await ws.commitWorkspace('ira: wrap-up');
     } catch (e: any) {
@@ -738,7 +1106,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: this.health() }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

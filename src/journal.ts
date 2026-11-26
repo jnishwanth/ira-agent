@@ -1,5 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { appendLine, formatDuration } from './fsutil.js';
-import type { Task } from './board.js';
+import { deliverablePath, type Task } from './board.js';
 import type { RunMeta, RunPaths } from './run.js';
 
 /** Append-only logs: events.jsonl (machine), journal.md (human timeline), assumptions.md (flagged guesses). */
@@ -41,7 +43,21 @@ export interface ReportInput {
   commits: string[];
   /** One-line web evidence summary (searches / pages actually read). */
   evidence?: string;
+  /** Declared deliverable files that do not exist in the workspace. When given, deliverables are marked ✅/❌. */
+  missingDeliverables?: string[];
+  /** Run-health lines from the logs (stats.healthLines), rendered under Stats. */
+  health?: string[];
   now?: Date;
+}
+
+/** Declared deliverables that name a file (see `deliverablePath`) which does not exist under `wsDir`. */
+export function missingDeliverables(deliverables: string[], wsDir: string): string[] {
+  const out: string[] = [];
+  for (const d of deliverables) {
+    const p = deliverablePath(d);
+    if (p && !fs.existsSync(path.join(wsDir, p))) out.push(p);
+  }
+  return out;
 }
 
 const ICON = { pass: '✅', fail: '❌', unknown: '❔' } as const;
@@ -73,9 +89,16 @@ function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
   if (meta.status === 'running' || meta.status === 'paused') return `⏳ **Still ${meta.status}** (${pass}/${total} done-criteria met so far)`;
   if (total === 0) return '⚠️ **Finished, but no definition of done was recorded**';
   const fail = meta.dod.filter((d) => d.status === 'fail').length;
-  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)`;
-  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.`;
-  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed`;
+  const late = meta.redTeam?.late && meta.redTeam.taskIds.length ? `, but the red team found ${meta.redTeam.taskIds.length} material problem${meta.redTeam.taskIds.length === 1 ? '' : 's'} too late to fix (see Red team)` : '';
+  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)${late}`;
+  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.${late ? ` Note${late.replace(/^, but/, ':')}.` : ''}`;
+  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed${late}`;
+}
+
+function notChecked(out: string[], items: string[] | undefined, label: string): void {
+  if (!items?.length) return;
+  out.push('', `**${label}:**`);
+  for (const t of items) out.push(`- ${t.trim().replace(/\n/g, ' ')}`);
 }
 
 export function renderReport(input: ReportInput): string {
@@ -113,11 +136,43 @@ export function renderReport(input: ReportInput): string {
   // 2. Definition of done
   h('Definition of done');
   if (meta.dod.length === 0) out.push('_No criteria recorded._');
-  for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - evidence: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+  // An unknown criterion's text says what was not checked (and any earlier verdict), not observed proof.
+  for (const d of meta.dod) out.push(`- ${ICON[d.status]} ${d.text}${d.evidence ? `\n  - ${d.status === 'unknown' ? 'note' : 'evidence'}: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`);
+  // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
+  notChecked(out, meta.finalVerify?.notChecked, 'Not checked before verification had to stop');
+  if (meta.citations?.cited) {
+    const c = meta.citations;
+    const count = (g: { unopened: string[]; unopenedCount?: number }) => g.unopenedCount ?? g.unopened.length; // run.json keeps only the first 30
+    // The main deliverable's own citations first: the notes cite many more URLs, mostly search results kept for later.
+    const g = c.primary ?? c;
+    const n = count(g);
+    const where = c.primary ? `URLs cited in ${c.primary.path}` : 'cited URLs';
+    const overall = c.primary ? ` (${c.cited - count(c)} of ${c.cited} across all deliverables)` : '';
+    out.push('', `**Citations:** ${g.cited - n} of ${g.cited} ${where} were opened during the run${overall}${n ? '. Never opened (check these claims first):' : '.'}`);
+    for (const u of g.unopened.slice(0, 10)) out.push(`- ${u}`);
+    if (n > 10) out.push(`- (+${n - 10} more)`);
+  }
+  if (meta.traces) {
+    const t = meta.traces;
+    const parts = [
+      t.processCount ? `${t.processCount} line${t.processCount === 1 ? '' : 's'} naming tasks or the work itself` : '',
+      t.files.length ? `pointers to ${t.files.length} working file${t.files.length === 1 ? '' : 's'}` : '',
+      t.noAnswerFirst ? (t.noAnswerFirst.later ? `the summary at ${t.noAnswerFirst.later.atPct}%` : 'no summary up front') : '',
+    ].filter(Boolean);
+    out.push('', `**For its reader:** ${t.path} has ${parts.join(', ')} (at final verification).`);
+    for (const l of t.process.slice(0, 5)) out.push(`- ${l}`);
+  }
 
   // 3. Deliverables and how to review
   h('What was produced');
-  if (meta.deliverables.length) for (const d of meta.deliverables) out.push(`- \`${d}\``);
+  // Declared is not produced: a stopped run listed its missing REVIEW.md here as if it existed.
+  const missing = input.missingDeliverables;
+  const mark = (d: string) => {
+    const p = deliverablePath(d);
+    if (!missing || !p) return '';
+    return missing.includes(p) ? '❌ ' : '✅ ';
+  };
+  if (meta.deliverables.length) for (const d of meta.deliverables) out.push(`- ${mark(d)}\`${d}\`${mark(d) === '❌ ' ? ' (not written)' : ''}`);
   else out.push('_No deliverables declared._');
   out.push('');
   out.push(`${commits.length} commit${commits.length === 1 ? '' : 's'} on \`${meta.branch}\`:`);
@@ -149,14 +204,16 @@ export function renderReport(input: ReportInput): string {
     out.push(`- **${t.id} ${t.title}**: ${t.error ?? 'failed'}`);
     const last = t.feedback.at(-1);
     if (last && last !== t.error) out.push(`  - last feedback: ${last.replace(/\n/g, ' ').slice(0, 300)}`);
-    out.push(`  - partial work (if any): \`.ira/attempts/${t.id}-a*.patch\``);
+    out.push(`  - partial work (if any): \`.ira/attempts/${t.id}-a*.patch\` (or \`${t.id}-a*-files/\`)`);
   }
   if (blockedOrCancelled.length) out.push(`\nCancelled: ${blockedOrCancelled.map((t) => `${t.id} ${t.title}`).join('; ')}`);
 
-  if (meta.redTeam.findings.length) {
+  if (meta.redTeam.stopped) out.push('', '**Red team:** stopped by the user before it reported; it found nothing only because it did not finish.');
+  if (meta.redTeam.findings.length || meta.redTeam.notChecked?.length) {
     h('Red-team findings');
     for (const f of meta.redTeam.findings) out.push(`- ${f.trim()}`);
-    if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}`);
+    notChecked(out, meta.redTeam.notChecked, 'Not tried before the red team had to stop');
+    if (meta.redTeam.taskIds.length) out.push(`\nFix tasks: ${meta.redTeam.taskIds.join(', ')}${meta.redTeam.late ? ' (queued too late to run: not done)' : ''}`);
   }
 
   // 5. Follow-ups workers reported. The planner may already have turned some into later tasks and the report
@@ -177,6 +234,7 @@ export function renderReport(input: ReportInput): string {
   out.push(`- Tasks: ${counts.done} done, ${counts.failed} failed, ${counts.cancelled} cancelled, ${counts.pending + counts.running} unfinished (${attempts} attempts)`);
   out.push(`- Tokens: ${meta.tokens.input.toLocaleString('en-US')} in / ${meta.tokens.output.toLocaleString('en-US')} out (${tokPerSec.toFixed(1)} output tok/s averaged over the run)`);
   if (input.evidence) out.push(`- ${input.evidence}`);
+  for (const l of input.health ?? []) out.push(`- ${l}`);
   out.push(`- Started ${meta.startedAt}${meta.endedAt ? `, ended ${meta.endedAt}` : ''}`);
   out.push('');
   return out.join('\n');

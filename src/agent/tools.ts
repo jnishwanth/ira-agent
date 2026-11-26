@@ -101,6 +101,19 @@ export interface BatchTask {
   after?: number[];
 }
 
+export const TOUCHES_DESCRIPTION = 'Path prefixes this task may modify. Required for every work task. Overlapping tasks never run concurrently; ["."] means it may change anything, so it runs alone.';
+
+/**
+ * A file-changing task without touches runs alone. In a live run the planner left them off three research tasks (each
+ * title named its notes file) and they waited 1.5h, so planner-facing tools (add_tasks, update_task, propose_plan and
+ * hand-edited plans) make the planner say it explicitly. Red-team fix tasks are added by IRA itself and may omit them.
+ */
+export function touchesError(kind: string | undefined, touches: string[] | undefined): string | undefined {
+  if (touches !== undefined && !(Array.isArray(touches) && touches.every((p) => typeof p === 'string'))) return '"touches" must be a list of file or directory paths (strings), e.g. ["notes/topic.md"].';
+  if ((kind ?? 'work') === 'review' || (touches ?? []).some((p) => String(p).trim())) return undefined;
+  return 'a work task must name the files or directories it writes in "touches" (e.g. ["notes/topic.md"]). Use ["."] only if it may change anything: it then runs alone, with no other file-changing task beside it.';
+}
+
 /** Add tasks one by one so later ones can depend (via `after`) on ones created in the same call. */
 export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array<{ id: string } | undefined>; errors: string[] } {
   const created: Array<{ id: string } | undefined> = [];
@@ -115,6 +128,11 @@ export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array
         bad = true;
       } else fromAfter.push(dep.id);
     }
+    const missing = touchesError(t.kind, t.touches);
+    if (missing) {
+      errors.push(`tasks[${i}] "${t.title}": ${missing}`);
+      bad = true;
+    }
     if (bad) {
       created.push(undefined);
       continue;
@@ -128,6 +146,9 @@ export function addTaskBatch(board: Board, tasks: BatchTask[]): { created: Array
 }
 
 const LIVE_CAP = 20;
+/** Tasks one add_tasks call adds; the rest of a bigger call are named in the reply, not rejected with it. */
+const TASKS_PER_CALL = 8;
+
 
 export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   const { board, store } = ctx;
@@ -137,10 +158,12 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
     name: 'set_plan',
     label: 'Set plan',
     description: 'Record the definition of done, deliverables and approach for this run. Only allowed before any task has completed.',
+    // approach first: in 5 of 13 runs the first set_plan wrote the two long arrays and closed the object before reaching
+    // approach (then third), costing a validation round trip on the way to the first task.
     parameters: Type.Object({
+      approach: Type.String({ description: 'The plan in a few sentences (write this first).' }),
       definitionOfDone: Type.Array(Type.String(), { minItems: 1, maxItems: 8, description: 'Concrete, independently checkable criteria. Each states how it can be verified.' }),
       deliverables: Type.Array(Type.String(), { description: 'Files/directories that hold the result (e.g. REPORT.md, src/ratelimit.ts).' }),
-      approach: Type.String({ description: 'The plan in a few sentences.' }),
       check: Type.Optional(Type.String({ description: 'A shell command that must exit 0 for work to be accepted (e.g. "npm test"). Omit if there is none.' })),
     }),
     async execute(_id, p) {
@@ -160,7 +183,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
   const addTasks = defineTool({
     name: 'add_tasks',
     label: 'Add tasks',
-    description: 'Add tasks to the board. Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after). A task whose title matches a pending, running or done task is rejected as a duplicate.',
+    description: `Add tasks to the board, up to ${TASKS_PER_CALL} per call (the reply names any that were not added). Each must be small enough for one worker to finish in ~10-15 minutes. Workers run in isolated checkouts: a task that needs another task\'s files must depend on it (deps/after). A task whose title matches a pending, running or done task is rejected as a duplicate.`,
     parameters: Type.Object({
       tasks: Type.Array(
         Type.Object({
@@ -169,20 +192,35 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
           doneWhen: Type.String({ description: 'Concrete, observable acceptance criterion.' }),
           kind: Type.Optional(StringEnum(['work', 'review'] as const, { description: 'work (default) changes files; review only inspects and reports.' })),
           check: Type.Optional(Type.String({ description: 'Shell command that must exit 0 for this task.' })),
-          touches: Type.Optional(Type.Array(Type.String(), { description: 'Path prefixes this task may modify (required for any task that changes files). Overlapping tasks never run concurrently; a task with none is assumed to touch everything and runs alone.' })),
+          touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
           deps: Type.Optional(Type.Array(Type.String(), { description: 'Ids of EXISTING tasks that must finish first.' })),
           after: Type.Optional(Type.Array(Type.Integer(), { description: '0-based indexes of EARLIER tasks in this same call that must finish first.' })),
         }),
-        { minItems: 1, maxItems: 8 },
+        { minItems: 1 }, // the per-call limit is applied in execute, so a bigger call is not wasted
       ),
     }),
     async execute(_id, p) {
-      if (live() + p.tasks.length > LIVE_CAP) return text(`Refused: ${live()} tasks are already pending/running (cap ${LIVE_CAP}). Wait for some to finish.`);
-      const { created, errors } = addTaskBatch(board, p.tasks as BatchTask[]);
+      const room = LIVE_CAP - live();
+      if (room <= 0) return text(`Refused: ${live()} tasks are already pending/running (cap ${LIVE_CAP}). Wait for some to finish.`);
+      // A bigger call adds what fits and names the rest, instead of being rejected whole: a 3 h run's first add_tasks
+      // (30k chars) was refused by the schema's limit, and its retry was then lost to the budget (run 2026-11-24-0443).
+      // `after` points only at earlier tasks of the call, so the first ones stand on their own.
+      const take = Math.min(TASKS_PER_CALL, room);
+      const rest = p.tasks.slice(take);
+      const { created, errors } = addTaskBatch(board, p.tasks.slice(0, take) as BatchTask[]);
       ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
       if (ok.length) ctx.actions.count++;
-      return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      // The skipped tasks are re-sent in a new call, where `after` can no longer point at these: give each position its id.
+      const left = LIVE_CAP - live();
+      const why = left <= 0 ? `the board is full (${LIVE_CAP} pending/running); add them once some finish` : `at most ${TASKS_PER_CALL} per call; add them in another call now (room for ${left} more)`;
+      const ids = created.map((c, i) => `tasks[${i}]→${c ? c.id : 'not added'}`).join(', ');
+      return text([
+        ok.length ? `Added: ${ids}.` : 'Nothing was added.',
+        ...errors.map((e) => `ERROR ${e}`),
+        `NOT ADDED (${rest.length}; ${why}): ${rest.map((t, i) => `tasks[${take + i}] "${t.title}"`).join('; ')}. When you re-send them, point at the tasks above with deps (their ids), and number "after" within the new call.`,
+      ].join('\n'));
     },
   });
 
@@ -196,11 +234,14 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       instructions: Type.Optional(Type.String()),
       doneWhen: Type.Optional(Type.String()),
       check: Type.Optional(Type.String()),
-      touches: Type.Optional(Type.Array(Type.String())),
+      touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
       deps: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_id, p) {
       const { id, ...patch } = p;
+      const cur = board.get(id);
+      const missing = cur && patch.touches ? touchesError(cur.kind, patch.touches) : undefined;
+      if (missing) return text(`ERROR ${id}: ${missing}`);
       try {
         board.update(id, patch);
         ctx.persist();
@@ -291,14 +332,20 @@ export function makeVerdictTool(sink: VerdictSink): ToolDefinition {
 // ---------------------------------------------------------------------------------------------
 
 export interface DodReport {
-  items: Array<{ id: string; status: 'pass' | 'fail'; evidence: string }>;
+  items: Array<{ id: string; status: 'pass' | 'fail' | 'unchecked'; evidence: string }>;
+  /** Checks it meant to do but did not get to (time ran out or it was told to stop). Shown in RUN_REPORT.md. */
+  notChecked?: string[];
 }
 export interface DodSink {
   report?: DodReport;
   calls: number;
 }
 
-export function makeDodTool(sink: DodSink): ToolDefinition {
+/**
+ * `when` is the session's guard state: `unchecked` is accepted only once the session has been told to stop, so a
+ * verifier with time left cannot skip the work by marking everything unchecked (review, Nov 24).
+ */
+export function makeDodTool(sink: DodSink, when: { stopping?: boolean; finalizing?: boolean }): ToolDefinition {
   return defineTool({
     name: 'report_dod',
     label: 'Report done-criteria',
@@ -307,16 +354,24 @@ export function makeDodTool(sink: DodSink): ToolDefinition {
       items: Type.Array(
         Type.Object({
           id: Type.String({ description: 'The criterion id, e.g. d1.' }),
-          status: StringEnum(['pass', 'fail'] as const, { description: 'pass only with concrete evidence you observed yourself.' }),
-          evidence: Type.String({ description: 'What you ran or read, and what you saw. For a fail, say precisely what is wrong.' }),
+          status: StringEnum(['pass', 'fail', 'unchecked'] as const, {
+            description: 'pass only with concrete evidence you observed yourself. unchecked if you did not get to check it before you had to stop: never guess pass or fail.',
+          }),
+          evidence: Type.String({ description: 'What you ran or read, and what you saw. For a fail, say precisely what is wrong. For unchecked, what is left to check.' }),
         }),
         { minItems: 1 },
+      ),
+      notChecked: Type.Optional(
+        Type.Array(Type.String(), { description: 'Checks you meant to do but did not get to (time ran out or you were told to stop), each specific: what to check and where (e.g. a cited URL and the claim it should support).' }),
       ),
     }),
     async execute(_id, p) {
       sink.calls++;
       if (sink.report) return text('A report was already recorded.', { terminate: true });
-      sink.report = { items: p.items.map((i) => ({ id: i.id.trim(), status: i.status as 'pass' | 'fail', evidence: i.evidence.trim() })) };
+      const unchecked = p.items.filter((i) => i.status === 'unchecked').map((i) => i.id.trim());
+      if (unchecked.length && !when.stopping && !when.finalizing)
+        return text(`Not recorded: you still have time, and unchecked is only for criteria you could not get to before being told to stop. Check ${unchecked.join(', ')} now, then call report_dod again with pass or fail for each.`);
+      sink.report = { items: p.items.map((i) => ({ id: i.id.trim(), status: i.status as DodReport['items'][number]['status'], evidence: i.evidence.trim() })), notChecked: normalizeList(p.notChecked) };
       return text('Recorded.', { terminate: true });
     },
   }) as unknown as ToolDefinition;
@@ -330,6 +385,8 @@ export interface Finding {
 }
 export interface FindingsSink {
   findings?: Finding[];
+  /** What it meant to try but did not get to (time ran out or it was told to stop). Shown in RUN_REPORT.md. */
+  notChecked?: string[];
   calls: number;
 }
 
@@ -348,11 +405,15 @@ export function makeFindingsTool(sink: FindingsSink): ToolDefinition {
         }),
         { maxItems: 8 },
       ),
+      notChecked: Type.Optional(
+        Type.Array(Type.String(), { description: 'What you meant to try but did not get to (time ran out or you were told to stop), each specific: what to try and where.' }),
+      ),
     }),
     async execute(_id, p) {
       sink.calls++;
       if (sink.findings) return text('Findings were already recorded.', { terminate: true });
       sink.findings = p.findings.map((f) => ({ title: f.title.trim(), severity: f.severity as Finding['severity'], evidence: f.evidence.trim(), fix: f.fix.trim() }));
+      sink.notChecked = normalizeList(p.notChecked);
       return text('Recorded.', { terminate: true });
     },
   }) as unknown as ToolDefinition;
@@ -423,7 +484,7 @@ A: ${answers[i]?.trim() || (q.default ? `(no preference) use the default: ${q.de
           doneWhen: Type.String(),
           kind: Type.Optional(StringEnum(['work', 'review'] as const)),
           check: Type.Optional(Type.String()),
-          touches: Type.Optional(Type.Array(Type.String())),
+          touches: Type.Optional(Type.Array(Type.String(), { description: TOUCHES_DESCRIPTION })),
           deps: Type.Optional(Type.Array(Type.String())),
           after: Type.Optional(Type.Array(Type.Integer())),
         }),

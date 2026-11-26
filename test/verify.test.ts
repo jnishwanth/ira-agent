@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Board } from '../src/board.js';
 import { gateTask, runCheck, underTouches, type CheckResult } from '../src/verify.js';
 import { makeFinishTool, normalizeList, type FinishSink } from '../src/agent/tools.js';
@@ -120,4 +122,104 @@ test('wrapUpTexts names the right result tool for each role', async () => {
   assert.match(wrapUpTexts('verdict').steer, /call verdict now/);
   assert.equal(wrapUpTexts('finish_task').nudge, NUDGE_TEXT);
   assert.equal(wrapUpTexts('finish_task').finalize, FINALIZE_TEXT);
+});
+
+test('underTouches: "" and "." (whole tree) cover every file, so ["."] tasks get no false scope warnings', () => {
+  assert.equal(underTouches('src/a.ts', ['']), true);
+  assert.equal(underTouches('src/a.ts', ['.']), true);
+  const b = new Board();
+  b.add([{ title: 'all', instructions: 'i', doneWhen: 'd', touches: ['.'] }]);
+  assert.equal(underTouches('deep/x/y.md', b.get('t1')!.touches), true);
+});
+
+test('touchesError + update_task: a work task cannot be edited into having no touches', async () => {
+  const { touchesError, makePlannerTools } = await import('../src/agent/tools.js');
+  const { createRun, RunStore } = await import('../src/run.js');
+  assert.equal(touchesError('review', []), undefined);
+  assert.equal(touchesError('work', ['.']), undefined);
+  assert.match(touchesError(undefined, ['  '])!, /must name the files/);
+  const tmp = fs.mkdtempSync(path.join((await import('node:os')).tmpdir(), 'ira-tools-'));
+  try {
+    const store = RunStore.open(createRun({ home: tmp, objective: 'x', deadline: new Date(Date.now() + 3600_000), workers: 1 }).runDir);
+    const board = new Board();
+    board.add([{ title: 'w', instructions: 'i', doneWhen: 'd', touches: ['a'] }, { title: 'r', instructions: 'i', doneWhen: 'd', kind: 'review' }]);
+    const tools = makePlannerTools({ board, store, persist: () => {}, declared: {}, actions: { count: 0 } });
+    const update = tools.find((t) => t.name === 'update_task')! as any;
+    const r1 = await update.execute('1', { id: 't1', touches: [] });
+    assert.match(r1.content[0].text, /ERROR t1: a work task must name the files/);
+    assert.deepEqual(board.get('t1')!.touches, ['a'], 'unchanged');
+    await update.execute('2', { id: 't1', touches: ['b', ' '] });
+    assert.deepEqual(board.get('t1')!.touches, ['b'], 'blank entries are dropped, not turned into the whole tree');
+    await update.execute('3', { id: 't2', touches: [] });
+    assert.deepEqual(board.get('t2')!.touches, [], 'review tasks may have none');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('report_dod accepts unchecked criteria (only once told to stop) and a notChecked list; report_findings keeps notChecked', async () => {
+  const { makeDodTool, makeFindingsTool } = await import('../src/agent/tools.js');
+  const dod: { report?: any; calls: number } = { calls: 0 };
+  const state = { stopping: false, finalizing: false };
+  const tool = makeDodTool(dod, state) as any;
+  const args = { items: [{ id: ' d1 ', status: 'unchecked', evidence: ' ran out of time ' }, { id: 'd2', status: 'pass', evidence: 'ok' }], notChecked: ['  open the cited URL  '] };
+  const early = await tool.execute('1', args);
+  assert.equal(dod.report, undefined, 'with time left, unchecked is refused and nothing is recorded');
+  assert.notEqual(early.terminate, true, 'the session goes on so it can check');
+  assert.match(early.content[0].text, /Check d1 now/);
+  state.stopping = true; // runAgent steered it, or wrap-up began
+  const late = await tool.execute('2', args);
+  assert.equal(late.terminate, true);
+  assert.deepEqual(dod.report, { items: [{ id: 'd1', status: 'unchecked', evidence: 'ran out of time' }, { id: 'd2', status: 'pass', evidence: 'ok' }], notChecked: ['open the cited URL'] });
+  const old: { report?: any; calls: number } = { calls: 0 };
+  await (makeDodTool(old, { stopping: false, finalizing: false }) as any).execute('1', { items: [{ id: 'd1', status: 'pass', evidence: 'ok' }] });
+  assert.deepEqual(old.report.notChecked, [], 'no leftovers given: an empty list');
+  const red: { findings?: any; notChecked?: string[]; calls: number } = { calls: 0 };
+  await (makeFindingsTool(red) as any).execute('1', { findings: [], notChecked: ['fuzz the parser'] });
+  assert.deepEqual([red.findings, red.notChecked], [[], ['fuzz the parser']]);
+});
+
+test('add_tasks: a call with more than 8 tasks adds the first 8 and names the rest; near the live cap it adds what fits', async () => {
+  const { makePlannerTools } = await import('../src/agent/tools.js');
+  const { PLANNER_BOARD_TOOLS } = await import('../src/agent/run-agent.js');
+  const { createRun, RunStore } = await import('../src/run.js');
+  const tmp = fs.mkdtempSync(path.join((await import('node:os')).tmpdir(), 'ira-tools-'));
+  try {
+    const store = RunStore.open(createRun({ home: tmp, objective: 'x', deadline: new Date(Date.now() + 3600_000), workers: 1 }).runDir);
+    const mk = (board: Board) => makePlannerTools({ board, store, persist: () => {}, declared: {}, actions: { count: 0 } });
+    const tasks = (n: number, from = 1) => Array.from({ length: n }, (_, i) => ({ title: `task ${from + i}`, instructions: 'i', doneWhen: 'd', touches: [`f${from + i}.md`] }));
+
+    const tools = mk(new Board());
+    for (const name of PLANNER_BOARD_TOOLS) assert.ok(tools.some((t) => t.name === name), `${name} is a planner tool`);
+    const add = tools.find((t) => t.name === 'add_tasks')! as any;
+    assert.equal(add.parameters.properties.tasks.maxItems, undefined, 'no schema limit: the model would lose the whole call to it');
+
+    const board = new Board();
+    const r = await mk(board).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(10) } as any, undefined, undefined, undefined as any);
+    const reply = (r as any).content[0].text;
+    assert.equal(board.byStatus('pending').length, 8);
+    assert.match(reply, /^Added: tasks\[0\]→t1, tasks\[1\]→t2, .*tasks\[7\]→t8\./, 'each position gets its id, for deps in the next call');
+    assert.match(reply, /NOT ADDED \(2; at most 8 per call; add them in another call now \(room for 12 more\)\): tasks\[8\] "task 9"; tasks\[9\] "task 10"\. When you re-send them/);
+
+    const dup = new Board();
+    dup.add(tasks(1, 2)); // "task 2" already exists: tasks[1] of the call is a duplicate
+    const r2 = await mk(dup).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(9) } as any, undefined, undefined, undefined as any);
+    assert.match((r2 as any).content[0].text, /tasks\[0\]→t2, tasks\[1\]→not added, tasks\[2\]→t3,/, 'a failed position stays visible, so ids are not shifted');
+
+    const twelve = new Board();
+    twelve.add(tasks(12, 100));
+    const filled = await mk(twelve).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(10) } as any, undefined, undefined, undefined as any);
+    assert.equal(twelve.byStatus('pending').length, 20);
+    assert.match((filled as any).content[0].text, /NOT ADDED \(2; the board is full \(20 pending\/running\); add them once some finish\)/, 'not "another call now", which would be refused');
+
+    const full = new Board();
+    full.add(tasks(18, 100));
+    const near = await mk(full).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(5) } as any, undefined, undefined, undefined as any);
+    assert.equal(full.byStatus('pending').length, 20, 'only what fits under the cap of 20');
+    assert.match((near as any).content[0].text, /NOT ADDED \(3; the board is full/);
+    const none = await mk(full).find((t) => t.name === 'add_tasks')!.execute('1', { tasks: tasks(1, 50) } as any, undefined, undefined, undefined as any);
+    assert.match((none as any).content[0].text, /^Refused: 20 tasks are already pending\/running/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -1,3 +1,5 @@
+import { bashWrites } from './bash.js';
+
 /**
  * Run one agent session to completion under token / tool-call / wall-clock budgets.
  *
@@ -41,6 +43,11 @@ export interface AgentRunResult {
   /** True if finish_task came only after the budget-exhausted finalize prompt. */
   finalized: boolean;
   error?: string;
+  /**
+   * The text of the assistant messages after its last tool call, joined: what it said at the end instead of acting (a
+   * write that came back as text, findings it never saved). Not an early plan, and not just a short closing line.
+   */
+  closingText?: string;
 }
 
 export interface RunOptions {
@@ -48,8 +55,8 @@ export interface RunOptions {
   budgets: RunBudgets;
   /** True once finish_task has been recorded. */
   isDone: () => boolean;
-  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. */
-  guard: { finalizing: boolean };
+  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. `stopping` is set once the agent is told to stop. */
+  guard: { finalizing: boolean; stopping?: boolean };
   signal?: AbortSignal;
   /**
    * Graceful stop (the run is entering wrap-up). When it fires the agent is told to finish now; if it has not
@@ -57,16 +64,33 @@ export interface RunOptions {
    */
   softStop?: AbortSignal;
   /**
-   * How long a budget or wrap-up abort may be held back while a write/edit call is being generated or executed
-   * (default 10 min). Aborting then throws the file away, which is how three tasks of one live run lost their
-   * whole output. The hard stop (`signal`) never waits.
+   * How long a budget or wrap-up abort may be held back while a write/edit call, or the session's result tool, is being
+   * generated or executed (default 10 min). Aborting then throws the work away: three tasks of one live run lost their
+   * whole output that way, and a final verifier lost its verdict while writing it. The hard stop (`signal`) never waits.
    */
   saveGraceMs?: number;
   softGraceMs?: number;
   /** Asked only after an error, to tell "server down" from a task-level failure. */
   serverUp?: () => Promise<boolean>;
+  /** How long a running bash call that writes a file holds an abort (default BASH_WRITE_HOLD_MS). */
+  bashWriteHoldMs?: number;
+  /**
+   * Hold aborts for bash calls too, like write/edit (workers: Inkling-2-mini writes every file through bash). Off for the
+   * roles that cannot edit the workspace: an inspector's bash writes are scratch files, and holding its budget abort for
+   * them could push the wrap-up final verifier's finalize past its hard timeout and lose the verdict (review, Nov 26).
+   */
+  holdBash?: boolean;
+  /**
+   * Stop as soon as no save is in flight: no steer and no finalize step, but a board edit or a write being generated or
+   * run lands first (the endgame dropping a planner; a hard abort lost an add_tasks mid-stream, review Nov 26).
+   */
+  dropSignal?: AbortSignal;
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
   resultTool?: string;
+  /** More tools whose call holds a budget abort while it is being generated or executed, like write/edit (the planner's board edits). */
+  saveTools?: string[];
+  /** Wrap-up texts for a session that has no result tool (the planner); defaults follow `resultTool`. */
+  texts?: Partial<ReturnType<typeof wrapUpTexts>>;
   /** For roles without a result tool (the planner): a normal end of the run counts as finished, no nudge. */
   completeOnIdle?: boolean;
   /** How often wall-clock budgets are checked while the agent is quiet (e.g. inside a long tool). */
@@ -77,27 +101,58 @@ export interface RunOptions {
 export const STEER_TEXT =
   'You are close to your budget for this task. Stop exploring now. If any findings or changes are not in your files yet, write them now (that comes first), then call finish_task. Report anything unfinished as followups.';
 
-/** Tools that save work to disk. Aborting while one of these is generated or executed loses that work. */
+/** Tools that save work to disk. Aborting while one of these (or the session's result tool) is generated or executed loses that work. */
 const SAVE_TOOLS = new Set(['write', 'edit']);
+
+/** How long a bash call that writes a file is held while it runs: a write takes milliseconds; anything chained after it
+ * (a test, a benchmark) has the file written by then and must not hold an abort for minutes. */
+export const BASH_WRITE_HOLD_MS = 60_000;
+
+
+/** What the wrap-up messages add for result tools that can record leftovers (finish_task already asks for followups). */
+const LEFTOVERS: Record<string, string> = {
+  report_dod: ' Mark each criterion you did not get to as unchecked, and list the checks you meant to do under notChecked.',
+  report_findings: ' List what you meant to try but did not get to under notChecked.',
+};
 
 /** Wrap-up prompts that name the session's result tool (finish_task for workers, verdict for the verifier). */
 export function wrapUpTexts(resultTool: string) {
   return {
-    steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.`,
+    steer: resultTool === 'finish_task' ? STEER_TEXT : `You are close to your budget. Stop exploring and call ${resultTool} now with your best judgment.${LEFTOVERS[resultTool] ?? ''}`,
     deadline:
       resultTool === 'finish_task'
         ? 'The run is ending soon, so this task must wrap up now. Do not start anything new. If findings or changes are not in your files yet, write them now, then call finish_task (status "partial" if unfinished, with the remaining work as followups).'
-        : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.`,
+        : `The run is ending soon. Stop exploring and call ${resultTool} now with your best judgment.${LEFTOVERS[resultTool] ?? ''}`,
     finalize:
       resultTool === 'finish_task'
         ? 'Your budget for this task is exhausted. Do not call any tool except finish_task. Call finish_task NOW with status "partial" (or "done" if the done-criterion is actually met) and a short summary of what exists on disk.'
-        : `Your budget is exhausted. Do not call any tool except ${resultTool}. Call ${resultTool} NOW with your best judgment so far.`,
+        : `Your budget is exhausted. Do not call any tool except ${resultTool}. Call ${resultTool} NOW with your best judgment so far.${LEFTOVERS[resultTool] ?? ''}`,
     nudge:
       resultTool === 'finish_task'
         ? 'You stopped without calling finish_task. Do not do more work unless the task is clearly unfinished; call finish_task now with the real status, a short summary, and any assumptions you made.'
         : `You stopped without calling ${resultTool}. Call it now with your judgment.`,
   };
 }
+/**
+ * The planner's board edits: its output, the way files are a worker's. A budget abort waits while one is being written, and
+ * they stay allowed while it is finalizing. add_tasks first: the guard names it in its finalize message. (Here, not in
+ * tools.ts, because the loop must not import pi.)
+ */
+export const PLANNER_BOARD_TOOLS = ['add_tasks', 'update_task', 'cancel_task', 'set_plan', 'declare_objective_complete'];
+
+/**
+ * The planner has no result tool: its output is its board edits. It used to get finish_task's texts, for a tool it does
+ * not have (run 2026-11-24-0443).
+ */
+const PLANNER_STOP = 'make the board changes you have already decided on now (set_plan if there is no plan yet, then add_tasks, update_task, cancel_task or declare_objective_complete), then stop.';
+export const PLANNER_TEXTS: ReturnType<typeof wrapUpTexts> = {
+  steer: `You are close to your budget. Stop reading: ${PLANNER_STOP}`,
+  deadline: `The run is ending soon. Stop reading: ${PLANNER_STOP}`,
+  finalize: 'Your budget is exhausted. Do not read anything more. Make only the board changes you have already decided on, now, then stop.',
+  nudge: 'You stopped without changing the board. If there is work left to plan, make those board changes now; otherwise stop.',
+};
+/** What the guard tells a finalizing planner that tries any other tool. */
+export const PLANNER_FINALIZE_HINT = 'make only the board changes you have already decided on, or stop.';
 export const FINALIZE_TEXT = wrapUpTexts('finish_task').finalize;
 export const NUDGE_TEXT = wrapUpTexts('finish_task').nudge;
 
@@ -114,7 +169,15 @@ const withTimeout = async <T,>(p: Promise<T>, ms: number): Promise<{ timedOut: b
 
 export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRunResult> {
   const b = o.budgets;
-  const texts = wrapUpTexts(o.resultTool ?? 'finish_task');
+  const resultTool = o.resultTool ?? 'finish_task';
+  const texts = { ...wrapUpTexts(resultTool), ...Object.fromEntries(Object.entries(o.texts ?? {}).filter(([, v]) => v !== undefined)) };
+  // A result is work too: while the result tool is being written, a budget/wrap-up abort waits like it does for write/edit.
+  const saves = (name: string) => SAVE_TOOLS.has(name) || name === resultTool || !!o.saveTools?.includes(name);
+  // What a call being generated may hold the abort for: a save, or any bash (a heredoc write is known only once streamed).
+  // While finalizing, only what the guard still lets run (the result tool, the planner's board edits): waiting for a
+  // write or a bash heredoc it will block saves nothing.
+  const holdable = (name: string) => (o.guard.finalizing ? name === resultTool || !!o.saveTools?.includes(name) : saves(name) || (!!o.holdBash && name === 'bash'));
+  const generating = new Set<number>(); // content indexes of held calls still streaming
   const started = Date.now();
   const usage = { input: 0, output: 0, toolCalls: 0, turns: 0 };
   let steered = false;
@@ -122,18 +185,34 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let softAt: number | undefined;
   let hardStopped = false;
   let lastError: string | undefined;
-  // Set while a write/edit call is being generated (seen in the stream) or executed (until turn_end).
+  let closingText: string | undefined; // see AgentRunResult.closingText
+  // Set while a save (write/edit, the result tool, a board edit, a bash heredoc write) is being generated (seen in the
+  // stream) or executed: until each of those calls ends, not until the whole turn does, so a long bash in the same message
+  // is not held (review, Nov 24). Any bash is held while it streams, until its command shows whether it writes (Nov 25).
   let savingSince: number | undefined;
-  const saving = () => savingSince !== undefined && Date.now() - savingSince < (o.saveGraceMs ?? 10 * 60_000);
+  let savesRunning = new Set<string>();
+  const bashWritesRunning = new Map<string, number>(); // bash calls that write a file -> when they were ready to run
+  const saving = () => {
+    const now = Date.now();
+    if (savingSince !== undefined && now - savingSince < (o.saveGraceMs ?? 10 * 60_000)) return true;
+    for (const t of bashWritesRunning.values()) if (now - t < (o.bashWriteHoldMs ?? BASH_WRITE_HOLD_MS)) return true;
+    return false;
+  };
 
   const fraction = () =>
     Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
 
   const check = () => {
+    if (o.dropSignal?.aborted && !hardStopped && !saving()) {
+      hardStopped = true;
+      void agent.abort().catch(() => {});
+      return;
+    }
     if (o.guard.finalizing || pending || hardStopped || o.isDone()) return;
     if (o.softStop?.aborted) {
       if (softAt === undefined) {
         softAt = Date.now();
+        o.guard.stopping = true;
         void agent.steer(texts.deadline).catch(() => {});
       } else if (Date.now() - softAt >= (o.softGraceMs ?? 0) && !saving()) {
         pending = 'wrapup';
@@ -149,6 +228,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       void agent.abort().catch(() => {});
     } else if (f >= b.steerAt && !steered) {
       steered = true;
+      o.guard.stopping = true;
       void agent.steer(texts.steer).catch(() => {});
     }
   };
@@ -159,20 +239,52 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       const ev = e.assistantMessageEvent;
       if (savingSince === undefined && (ev?.type === 'toolcall_start' || ev?.type === 'toolcall_delta')) {
         const block = ev.partial?.content?.[ev.contentIndex];
-        if (block?.type === 'toolCall' && SAVE_TOOLS.has(block.name)) savingSince = Date.now();
+        if (block?.type === 'toolCall' && holdable(block.name)) {
+          generating.add(ev.contentIndex);
+          savingSince = Date.now();
+        }
+      } else if (ev?.type === 'toolcall_end' && generating.has(ev.contentIndex)) {
+        // A bash call is held while it streams (its command is not known until then); once it is, one that writes no file
+        // no longer holds anything.
+        // A long one stays held whatever it does: it is expensive to generate again, and the parser may miss a form.
+        const cmd = ev.toolCall?.arguments?.command;
+        if (ev.toolCall?.name === 'bash' && bashWrites(cmd).length === 0 && String(cmd ?? '').length < 4000) {
+          generating.delete(ev.contentIndex);
+          if (generating.size === 0) savingSince = undefined;
+        }
       }
     } else if (e.type === 'message_end' && e.message?.role === 'assistant') {
       const m = e.message;
       usage.turns++;
+      const text = Array.isArray(m.content) ? m.content.filter((c: any) => c?.type === 'text' && typeof c.text === 'string').map((c: any) => c.text).join('') : '';
+      const acted = Array.isArray(m.content) && m.content.some((c: any) => c?.type === 'toolCall');
+      if (acted) closingText = undefined;
+      else if (text.trim()) closingText = closingText ? `${closingText}\n\n${text}` : text;
       usage.input += m.usage?.input ?? 0;
       usage.output += m.usage?.output ?? 0;
       if (m.stopReason === 'error') lastError = m.errorMessage ?? 'provider error';
       else if (m.stopReason !== 'aborted') lastError = undefined;
-      const saves = m.stopReason !== 'aborted' && m.stopReason !== 'error' && (m.content ?? []).some((c: any) => c?.type === 'toolCall' && SAVE_TOOLS.has(c.name));
-      if (saves) savingSince ??= Date.now(); // its tools run next; hold any abort until turn_end
+      const ok = m.stopReason !== 'aborted' && m.stopReason !== 'error';
+      // Only calls the guard will run (holdable: not a write while finalizing). A bash call that writes is held for at most
+      // BASH_WRITE_HOLD_MS of its run: the write is done in milliseconds, whatever is chained after it is not a save.
+      const calls = ok ? (m.content ?? []).filter((c: any) => c?.type === 'toolCall' && holdable(c.name)) : [];
+      savesRunning = new Set(calls.filter((c: any) => c.name !== 'bash' && saves(c.name)).map((c: any) => String(c.id)));
+      bashWritesRunning.clear();
+      if (o.holdBash) for (const c of calls) if (c.name === 'bash' && bashWrites(c.arguments?.command).length) bashWritesRunning.set(String(c.id), Date.now());
+      generating.clear();
+      // Fully generated: the calls run next and take milliseconds, so the hold restarts here instead of counting from the
+      // start of generation. Counted from the start, a long write had used up saveGraceMs by the time it was written, and
+      // the budget abort landed between generation and execution: run 2026-11-24-1045 lost an 88k-char REPORT.md twice
+      // (17.6 and 13.5 min of generation, 29k tokens each). saveGraceMs still bounds the generation itself.
+      if (savesRunning.size) savingSince = Date.now();
       else savingSince = undefined;
     } else if (e.type === 'turn_end') {
       savingSince = undefined;
+      savesRunning.clear();
+      bashWritesRunning.clear();
+    } else if (e.type === 'tool_execution_end') {
+      bashWritesRunning.delete(String(e.toolCallId));
+      if (savesRunning.delete(String(e.toolCallId)) && savesRunning.size === 0) savingSince = undefined;
     } else if (e.type === 'tool_execution_start') {
       usage.toolCalls++;
     } else if (e.type === 'auto_retry_end' && e.success === false) {
@@ -187,6 +299,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   };
   o.signal?.addEventListener('abort', onAbort);
   if (o.signal?.aborted) onAbort();
+  o.dropSignal?.addEventListener('abort', check);
 
   // One prompt, tolerating rejection (abort and provider failures surface as lastError, not as exceptions).
   const prompt = async (text: string) => {
@@ -196,7 +309,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       lastError = err?.message ?? String(err);
     }
   };
-  const result = (reason: EndReason, extra: Partial<AgentRunResult> = {}): AgentRunResult => ({ reason, usage, steered, finalized: false, ...extra });
+  const result = (reason: EndReason, extra: Partial<AgentRunResult> = {}): AgentRunResult => ({ reason, usage, steered, finalized: false, ...(closingText ? { closingText } : {}), ...extra });
 
   try {
     await prompt(o.prompt);
@@ -210,7 +323,12 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (pending) {
         const reason = pending;
         o.guard.finalizing = true;
-        const fin = await withTimeout(prompt(texts.finalize), b.finalizeGraceMs);
+        o.guard.stopping = true;
+        const answer = prompt(texts.finalize);
+        let fin = await withTimeout(answer, b.finalizeGraceMs);
+        // A save still being written when the grace ends (a file, the result, the planner's tasks: often what the finalize
+        // prompt asked for) gets the rest of saveGraceMs to land. The hard stop aborts the agent itself and ends this wait.
+        while (fin.timedOut && saving() && !hardStopped) fin = await withTimeout(answer, o.tickMs ?? 2000);
         if (fin.timedOut) await agent.abort().catch(() => {});
         return o.isDone() ? result('finished', { finalized: true }) : result(reason);
       }
@@ -230,6 +348,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   } finally {
     clearInterval(tick);
     o.signal?.removeEventListener('abort', onAbort);
+    o.dropSignal?.removeEventListener('abort', check);
     unsub();
   }
 }
