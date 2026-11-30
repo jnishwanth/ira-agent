@@ -51,9 +51,9 @@ export interface IraConfig {
   redTeam: { enabled: boolean; maxFixTasks: number; budgets: { outputTokens: number; toolCalls: number; wallClockMs: number } };
   failurePolicy: { replanAfter: number; wrapUpAfter: number };
   /**
-   * Experiment (off by default): also ask the planner when a task has finished since it last ran, nothing is pending and
-   * tasks are still running, so the next free worker finds work instead of waiting for a planner call. At most one call
-   * per finished task.
+   * Experiment (off by default): also ask the planner when a task has finished since it last ran, no task is ready to start
+   * (tasks waiting on unfinished dependencies don't count) and tasks are still running, so the next free worker finds work
+   * instead of waiting for a planner call. At most one call per finished task.
    */
   planAhead: boolean;
   /**

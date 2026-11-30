@@ -1825,33 +1825,37 @@ test('planAhead: a finished task with nothing pending and a task still running a
   }
 });
 
-test('planAhead: work still pending (waiting on a running task) is not a dry queue', async () => {
-  const seen: string[][] = []; // what was pending at each plan-ahead call
-  const h = await makeHarness({
-    workers: 2,
-    cfg: { planAhead: true },
-    planner: (n, { board, store, prompt }) => {
-      if (/Nothing is queued behind/.test(prompt)) seen.push(board.byStatus('pending').map((t) => t.id));
-      if (n === 1) {
-        store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
-        board.add([task('quick', { touches: ['q'] }), task('slow', { touches: ['s'] }), task('after slow', { touches: ['a'], deps: ['t2'] })]);
-        return;
-      }
-      if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
-    },
-    worker: async (t, cwd) => {
-      await sleep(t.title === 'slow' ? 300 : t.title === 'after slow' ? 150 : 20);
-      write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
-      return done(t.title);
-    },
-  });
-  try {
-    assert.equal(await h.orch.run(), 'completed');
-    // t1 ends while t3 waits for t2: no call. t2 ends and t3 runs with nothing behind it: one call (for two finished
-    // tasks). (Not checked by event order: a task's task_end is logged after its merge, when the next may have started.)
-    assert.deepEqual(seen, [[]], 'one plan-ahead call, made when nothing was pending');
-  } finally {
-    h.cleanup();
+test('planAhead: a task waiting on a running one is not startable work; a ready one is', async () => {
+  for (const blocked of [true, false]) {
+    const seen: Array<{ ready: string[]; running: string[] }> = []; // the board at each plan-ahead call
+    const h = await makeHarness({
+      workers: 2,
+      cfg: { planAhead: true },
+      planner: (n, { board, store, prompt }) => {
+        if (/Nothing is queued behind/.test(prompt)) seen.push({ ready: board.ready().map((t) => t.id), running: board.byStatus('running').map((t) => t.id) });
+        if (n === 1) {
+          store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
+          // t3 waits for t2 (blocked) or for nothing, but shares t1's files, so it starts only once t1 is done.
+          board.add([task('quick', { touches: ['q'] }), task('slow', { touches: ['s'] }), task('after', { touches: blocked ? ['a'] : ['q'], ...(blocked ? { deps: ['t2'] } : {}) })]);
+          return;
+        }
+        if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
+      },
+      worker: async (t, cwd) => {
+        await sleep(t.title === 'slow' ? 400 : t.title === 'after' ? 150 : 20);
+        write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
+        return done(t.title);
+      },
+    });
+    try {
+      assert.equal(await h.orch.run(), 'completed');
+      // Blocked: t1 ends while t3 waits for t2, so nothing can start: the planner is asked then (and again once t3 runs).
+      // Not blocked: t3 starts the moment t1 ends, then runs alone with t2: asked only when nothing is ready.
+      assert.ok(seen.every((r) => r.ready.length === 0), 'never while a task was ready to start');
+      if (blocked) assert.ok(seen.some((r) => r.running.includes('t2')), 'asked while t2 ran and t3 waited for it (the first version waited for t2 to end)');
+    } finally {
+      h.cleanup();
+    }
   }
 });
 

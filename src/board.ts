@@ -92,13 +92,20 @@ export function deliverablePath(text: string): string | undefined {
   return p && p !== '.' ? p : undefined;
 }
 
-/** The run's main deliverable: the first declared deliverable that names a file (a line of free text before it is skipped). */
+/**
+ * The run's main deliverable: the first declared deliverable that names a file (a line of free text before it is skipped)
+ * and is not a notes file, i.e. a document in a subdirectory that holds other declared documents (notes/a.md, notes/b.md).
+ * The planner usually lists the report first, but A/B run 2026-11-26-1608 listed five notes files before REPORT.md: the
+ * endgame took the first, which existed from minute 25, as the deliverable and never protected REPORT.md. Only documents
+ * count as notes (src/a.js, src/b.js stay code), and files at the workspace root never do. If every one is a notes file,
+ * the first.
+ */
 export function mainDeliverable(deliverables: string[] | undefined): string | undefined {
-  for (const d of deliverables ?? []) {
-    const p = deliverablePath(d);
-    if (p) return p;
-  }
-  return undefined;
+  const paths = (deliverables ?? []).map(deliverablePath).filter((p): p is string => p !== undefined);
+  const doc = (p: string) => /\.(md|markdown|txt)$/i.test(p);
+  const dir = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+  const notes = (p: string) => doc(p) && dir(p) !== '' && paths.some((q) => q !== p && doc(q) && dir(q) === dir(p));
+  return paths.find((p) => !notes(p)) ?? paths[0];
 }
 
 /** A review task with no touches only inspects: it changes nothing and conflicts with nothing. */

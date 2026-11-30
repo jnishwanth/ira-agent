@@ -841,3 +841,34 @@ test('holdBash off (inspectors): a bash heredoc being generated does not hold th
     assert.equal(r.finalized, false, 'no finalize step');
   }
 });
+
+test('heldStop: waits for the result tool in flight (up to holdMs), then stops; with nothing in flight it stops at once', async () => {
+  const { runAgent } = await import('../src/agent/run-agent.js');
+  const run = async (writeMs: number | undefined, holdMs: number) => {
+    const { sink, guard } = setup();
+    const stop = new AbortController();
+    const log: string[] = [];
+    const a = new FakeAgent(async (t, ag) => {
+      if (t !== 'go') return;
+      await sleep(10);
+      if (writeMs !== undefined) ag.startToolCall('finish_task'); // the verdict being written
+      setTimeout(() => stop.abort(), 5); // the window's hard end
+      await sleep(writeMs ?? 100);
+      if (ag.aborted) return void log.push('cut off');
+      sink.calls++;
+      ag.callTool('finish_task', 50);
+      log.push('delivered');
+      ag.turnEnd();
+      await ag.idle(500);
+    });
+    const r = await runAgent(a, { prompt: 'go', budgets: budgets({ outputTokens: 1e9 }), isDone: () => sink.calls > 0, guard, tickMs: 5, heldStop: { signal: stop.signal, holdMs } });
+    return { log, delivered: sink.calls > 0, reason: r.reason };
+  };
+  const held = await run(80, 400);
+  assert.deepEqual(held.log, ['delivered'], 'held until the verdict landed');
+  assert.equal(held.delivered, true);
+  assert.deepEqual((await run(300, 60)).log, ['cut off'], 'the hold is capped at holdMs');
+  const idle = await run(undefined, 400);
+  assert.deepEqual(idle.log, ['cut off'], 'nothing in flight: stops at once');
+  assert.equal(idle.reason, 'stopped');
+});

@@ -85,6 +85,13 @@ export interface RunOptions {
    * run lands first (the endgame dropping a planner; a hard abort lost an add_tasks mid-stream, review Nov 26).
    */
   dropSignal?: AbortSignal;
+  /**
+   * A hard stop that waits for a save in flight (the session's result tool being written or run), for at most `holdMs`,
+   * then aborts like `signal`. The wrap-up final verifier's window: its finalize step was cut off by the hard timeout while
+   * writing report_dod and the run lost its verdict (A/B run 2026-11-26-1131, 6 criteria unknown); it may now use the
+   * margin kept free before the deadline.
+   */
+  heldStop?: { signal: AbortSignal; holdMs: number };
   /** Name of the tool that ends the session with a result. Default `finish_task`. */
   resultTool?: string;
   /** More tools whose call holds a budget abort while it is being generated or executed, like write/edit (the planner's board edits). */
@@ -184,6 +191,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   let pending: 'budget' | 'wallclock' | 'wrapup' | undefined; // finalize requested by check()
   let softAt: number | undefined;
   let hardStopped = false;
+  let heldSince: number | undefined; // when heldStop fired
   let lastError: string | undefined;
   let closingText: string | undefined; // see AgentRunResult.closingText
   // Set while a save (write/edit, the result tool, a board edit, a bash heredoc write) is being generated (seen in the
@@ -203,6 +211,11 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     Math.max(usage.output / b.outputTokens, usage.toolCalls / b.toolCalls, (Date.now() - started) / b.wallClockMs);
 
   const check = () => {
+    if (heldSince !== undefined && !hardStopped && (!saving() || Date.now() - heldSince >= o.heldStop!.holdMs)) {
+      hardStopped = true;
+      void agent.abort().catch(() => {});
+      return;
+    }
     if (o.dropSignal?.aborted && !hardStopped && !saving()) {
       hardStopped = true;
       void agent.abort().catch(() => {});
@@ -300,6 +313,12 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
   o.signal?.addEventListener('abort', onAbort);
   if (o.signal?.aborted) onAbort();
   o.dropSignal?.addEventListener('abort', check);
+  const onHeldStop = () => {
+    heldSince ??= Date.now();
+    check();
+  };
+  o.heldStop?.signal.addEventListener('abort', onHeldStop);
+  if (o.heldStop?.signal.aborted) onHeldStop();
 
   // One prompt, tolerating rejection (abort and provider failures surface as lastError, not as exceptions).
   const prompt = async (text: string) => {
@@ -349,6 +368,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
     clearInterval(tick);
     o.signal?.removeEventListener('abort', onAbort);
     o.dropSignal?.removeEventListener('abort', check);
+    o.heldStop?.signal.removeEventListener('abort', onHeldStop);
     unsub();
   }
 }

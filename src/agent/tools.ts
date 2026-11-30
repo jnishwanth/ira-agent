@@ -163,7 +163,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
     parameters: Type.Object({
       approach: Type.String({ description: 'The plan in a few sentences (write this first).' }),
       definitionOfDone: Type.Array(Type.String(), { minItems: 1, maxItems: 8, description: 'Concrete, independently checkable criteria. Each states how it can be verified.' }),
-      deliverables: Type.Array(Type.String(), { description: 'Files/directories that hold the result (e.g. REPORT.md, src/ratelimit.ts).' }),
+      deliverables: Type.Array(Type.String(), { description: 'Files/directories that hold the result, the main one first: the file the user reads (e.g. REPORT.md, src/ratelimit.ts), then any notes files.' }),
       check: Type.Optional(Type.String({ description: 'A shell command that must exit 0 for work to be accepted (e.g. "npm test"). Omit if there is none.' })),
     }),
     async execute(_id, p) {
@@ -473,7 +473,7 @@ A: ${answers[i]?.trim() || (q.default ? `(no preference) use the default: ${q.de
     description: 'Present the plan to the user for approval. They may approve, ask for changes (you will get their feedback; revise and call again) or cancel.',
     parameters: Type.Object({
       definitionOfDone: Type.Array(Type.String(), { minItems: 1, maxItems: 8, description: 'Concrete, independently checkable criteria.' }),
-      deliverables: Type.Array(Type.String()),
+      deliverables: Type.Array(Type.String(), { description: 'Files/directories that hold the result, the main one first: the file the user reads (e.g. REPORT.md, src/ratelimit.ts), then any notes files.' }),
       approach: Type.String({ description: 'The plan in a few sentences.' }),
       check: Type.Optional(Type.String({ description: 'Shell command that must pass for the finished work (e.g. "npm test").' })),
       assumptions: Type.Optional(Type.Array(Type.String(), { description: 'Assumptions this plan rests on, so the user can correct them now.' })),

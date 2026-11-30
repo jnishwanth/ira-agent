@@ -392,7 +392,7 @@ export class Orchestrator {
     if (workLeft > this.endgameMs()) return undefined;
     const missingAll = this.missingDeliverables();
     if (missingAll.length === 0) return undefined;
-    // The main deliverable (the first declared) first. A research plan declares its notes files as deliverables too, and
+    // The main deliverable (the first declared that is not a notes file; mainDeliverable) first. A research plan declares its notes files as deliverables too, and
     // then every research task counted as "a writer": in kapitsa-qwen (2026-11-25-0856) the synthesis kept waiting on
     // them, the slot that came free went to another research task, and the run ended with no report (0/5 criteria).
     // Once it exists, the endgame is over: the declared notes still missing are not worth holding every slot for, and the
@@ -604,6 +604,7 @@ export class Orchestrator {
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       let signal = o.signal;
+      let heldStop: { signal: AbortSignal; holdMs: number } | undefined;
       let wallClockMs: number | undefined;
       if (o.endsAt !== undefined) {
         // Timed from here, once the session exists, not from the start of the window: a 3-min check timed from the start
@@ -613,7 +614,10 @@ export class Orchestrator {
           this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
           return { ok: problems.length === 0, problems };
         }
-        signal = AbortSignal.any([AbortSignal.timeout(times.hardMs), this.userStop.signal]);
+        // The window's end may wait for a report_dod in flight, up to the margin kept free before the deadline; the user's
+        // `ira stop --now` does not wait.
+        signal = this.userStop.signal;
+        heldStop = { signal: AbortSignal.timeout(times.hardMs), holdMs: cfg.wrapUp.finalVerifyMarginMs };
         wallClockMs = times.budgetMs;
       }
       const b = cfg.finalVerify.budgets;
@@ -624,6 +628,7 @@ export class Orchestrator {
         resultTool: 'report_dod',
         guard: handle.guard,
         signal,
+        heldStop,
         serverUp: this.d.serverUp,
         tickMs: this.d.tickMs,
       });
@@ -755,9 +760,11 @@ export class Orchestrator {
     // Queued = ready to start once conflicts clear. A slot idle only because a task runs alone is not a reason to
     // plan (that run called the planner 8 times with 9 tasks queued, and its follow-ups pushed the deliverable back).
     if (this.plannerDirty && board.ready().length < idle && idle > 0) return `A worker slot is idle and little work is queued.${notes}`;
-    // planAhead: plan while the last queued tasks still run, so the next free worker does not wait for the planner.
-    // Running on the board: a finished task stays in this.running through its cleanup, and then nothing runs.
-    if (cfg.planAhead && this.finishedSincePlan > 0 && board.byStatus('pending').length === 0 && board.byStatus('running').length > 0)
+    // planAhead: plan while the last startable tasks still run, so the next free worker does not wait for the planner.
+    // Nothing READY, not nothing pending: a synthesis waiting on its research is pending nearly all run, so the first
+    // version never fired (A/B run 2026-11-26-1326: 0 of 5 planner calls). Running on the board: a finished task stays in
+    // this.running through its cleanup, and then nothing runs.
+    if (cfg.planAhead && this.finishedSincePlan > 0 && board.ready().length === 0 && board.byStatus('running').length > 0)
       return `Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.${notes}`;
     return undefined;
   }
