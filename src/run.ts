@@ -39,6 +39,8 @@ export interface RunMeta {
    * none means it found none. `skipped`: why it did not run.
    */
   redTeam: { ran?: boolean; reported?: boolean; skipped?: string; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  /** The branch head the done-criteria verdicts are about: kept here, so a resumed run still knows when they are out of date. */
+  verdictHead?: string;
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
   finalVerify?: { notChecked: string[] };
   /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */

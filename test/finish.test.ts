@@ -1148,3 +1148,27 @@ test('a red team whose session could not start did not report; it did not find n
     h.cleanup();
   }
 });
+
+test('a resumed run still knows which branch state its verdicts were about', async () => {
+  // The head was only kept in memory: after a restart, work merged and no time to check it, the old passes read as "all passed".
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { finalVerify: { enabled: false } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2().map((d) => ({ ...d, status: 'pass' as const, evidence: 'seen' })), deliverables: ['out.txt'], verdictHead: 'feedface' });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: writer,
+  });
+  try {
+    await h.orch.run();
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /❔ \*\*No criterion was checked\*\*[^]*work merged after the last final check/);
+  } finally {
+    h.cleanup();
+  }
+});

@@ -181,8 +181,6 @@ export class Orchestrator {
   private lastVerify?: { head: string; ok: boolean; problems: string[] };
   /** The red team lost the server: on the way back, reuse lastVerify if nothing merged instead of checking again. */
   private reuseVerdict = false;
-  /** The branch head the done-criteria verdicts in run.json were written for (the last report). */
-  private verdictHead?: string;
   private readonly hardStop = new AbortController();
   /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
   private readonly userStop = new AbortController();
@@ -493,8 +491,9 @@ export class Orchestrator {
    */
   private async staleVerdicts(): Promise<void> {
     const head = await this.d.ws.head().catch(() => undefined);
-    if (!this.verdictHead || !head || head === this.verdictHead) return;
-    this.event('verdicts_stale', { verifiedAt: this.verdictHead.slice(0, 8), head: head.slice(0, 8) });
+    const at = this.d.store.meta.verdictHead;
+    if (!at || !head || head === at) return;
+    this.event('verdicts_stale', { verifiedAt: at.slice(0, 8), head: head.slice(0, 8) });
     this.d.store.update((m) => {
       for (const d of m.dod) {
         if (d.status === 'unknown') continue;
@@ -679,7 +678,7 @@ export class Orchestrator {
       }
       if (report) {
         verified = true;
-        this.verdictHead = this.verifiedHead;
+        const verdictHead = this.verifiedHead; // before the reset below
         // A report that checked nothing (every criterion "unchecked": the verifier was stopped first) verified nothing on
         // this head, like a check the server cut short: wrap-up checks again instead of trusting it (it read as a pass,
         // review Nov 26). A round that checked some keeps the rest as unknown with the earlier verdict as a note.
@@ -700,6 +699,7 @@ export class Orchestrator {
             }
           }
           m.finalVerify = { notChecked: report.notChecked ?? [] };
+          m.verdictHead = verdictHead;
         });
         for (const it of report.items) if (it.status === 'fail') problems.push(`${it.id}: ${it.evidence}`);
       }
