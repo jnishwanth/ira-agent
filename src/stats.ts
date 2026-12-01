@@ -13,6 +13,7 @@ import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
 import { bashWrites, fetchedUrls, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
+import type { LateConflict } from './journal.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 import { SEARCH_STATES, queryOutcomes, searchAnswered, searchTotal, type SearchCounts } from './websearch.js';
 
@@ -173,6 +174,7 @@ export interface RunStats {
   finalVerify: { rounds: number; verdicts: number; skipped: number };
   /** How far the final checks went (absent in a RunStats from before it was counted, a saved --json). */
   checked?: CheckFacts;
+  conflicts?: LateConflict[];
   /**
    * URLs cited in the deliverables, and how many of them web_fetch actually opened during the run (A: 43/44, B: 49/51,
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
@@ -893,6 +895,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     dod,
     finalVerify,
     checked,
+    conflicts: events.filter((e) => e.type === 'late_conflict').map((e) => ({ id: e.id, kept: e.kept ?? [], dropped: e.dropped ?? [], patch: e.patch })),
     slots,
     citations,
     primary,
@@ -1220,10 +1223,10 @@ export function healthLines(s: RunStats): string[] {
  * checks went. Fails open: whatever is
  * wrong with the logs, the report itself is written.
  */
-export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string; checked?: CheckFacts } {
+export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string; checked?: CheckFacts; conflicts?: LateConflict[] } {
   try {
     const s = collectRunStats(runDir);
-    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s), checked: s.checked };
+    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s), checked: s.checked, conflicts: s.conflicts };
   } catch {
     return {};
   }

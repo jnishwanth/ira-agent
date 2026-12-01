@@ -163,11 +163,11 @@ function sampleRun() {
   return { meta, tasks: b.all() };
 }
 
-test('renderReport: section order, flagged assumptions first and de-duplicated, honest outcome line', () => {
+test('renderReport: section order (front page first), notes de-duplicated, honest outcome line', () => {
   const { meta, tasks } = sampleRun();
   const md = renderReport({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
 
-  const order = ['# Run report', '1 of 2 criteria passed', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
+  const order = ['# Run report', '1 of 2 criteria passed', 'How it was checked', '**Check first** (below)', '## Open criteria (1)', '## Check first', '**Red-team findings without a finished fix:**', '**Notes from workers:** 2, under Details', '## Files', '## Details', '### Definition of done', '### Notes from workers (2)', '### Failed tasks (1)', '### Follow-ups reported by workers', '### Commits (2)', '### Stats'];
   let at = -1;
   for (const s of order) {
     const i = md.indexOf(s);
@@ -191,7 +191,8 @@ test('renderReport: stopped/failed outcomes and fresh-workspace review commands;
   const fresh = { ...meta, repoPath: undefined, baseSha: undefined, status: 'stopped' as const, stopReason: 'model server unreachable for 30m', dod: [], deliverables: [], redTeam: { findings: [], taskIds: [] } };
   const md = renderReport({ meta: fresh, tasks: [], commits: [] });
   assert.match(md, /no definition of done was recorded\*\* \(ended after 4h30m, model server unreachable for 30m\)/);
-  assert.match(md, /None flagged\./);
+  assert.match(md, /### Notes from workers \(0\)\n\nNone\./);
+  assert.ok(!/Check first|Open criteria|Failed tasks/.test(md), 'nothing to check: no empty sections');
   assert.match(md, /_No criteria recorded\._/);
   assert.match(md, /0 commits on/);
   assert.match(md, /cd .*\/ws && git log --oneline/);
@@ -358,4 +359,36 @@ test('validateConfig: wrap-up timings that would break a run are refused (a stri
     (cfg.wrapUp as any)[k] = v;
     assert.ok(validateConfig(cfg).some((e) => e.includes(`wrapUp.${k}`)), `${k} = ${JSON.stringify(v)}`);
   }
+});
+
+test('the front page: open criteria before the answer, what to check after it, and the same counts on top', () => {
+  const { meta, tasks } = sampleRun();
+  const m: typeof meta = {
+    ...meta,
+    finalVerify: { notChecked: ['run the CLI on Windows'] },
+    citations: { cited: 30, unopenedCount: 14, unopened: [], primary: { path: 'REPORT.md', cited: 20, unopenedCount: 12, unopened: Array.from({ length: 12 }, (_, i) => `https://x.example/${i}`) } },
+    redTeam: { ran: true, findings: ['[high] Burst bypasses the limit: at the boundary', '[high] Env is ignored: never read', '[low] Typo: in help'], taskIds: ['t1', 't3'], notChecked: ['a load test'] },
+  };
+  const t = [{ ...tasks[0], title: 'Fix: Burst bypasses the limit' }, tasks[1], { ...tasks[2], title: 'Fix: Env is ignored' }]; // t1 done, t3 failed
+  const conflict = { id: 't2', kept: ['REPORT.md'], dropped: ['notes/a.md'], patch: '/r/.ira/attempts/t2-a1.patch' };
+  const left = "t2's edits to notes/a.md conflicted with another task's and were left out; they are in .ira/attempts/t2-a1.patch.";
+  t[1] = { ...t[1], result: { ...t[1].result!, followups: [left, 'polish it'] } };
+  const md = renderReport({ meta: m, tasks: t, commits: ['aaaaaaa one'], answer: { path: 'REPORT.md', heading: 'Summary', words: 2, text: 'Do it.' }, conflicts: [conflict] });
+  assert.match(md, /\*\*Check first\*\* \(below the answer\): 2 merge conflicts settled late, 12 cited pages never opened, 1 check the final verifier did not get to, 2 open red-team findings, 1 thing the red team did not get to, 2 notes from workers\./);
+  const order = ['**Check first** (below the answer)', '## Open criteria (1)\n\n- ❌ Limit is configurable via env\n  - evidence: no env parsing found', '## The answer', '> Do it.', '## Check first', left, "another task had merged (still in the branch's history)", '**Citations:**', '- https://x.example/9', '- (+2 more)', '- run the CLI on Windows', '- [high] Env is ignored', '- [low] Typo', '- a load test', '**Notes from workers:** 2', '## Files', '## Details', '✅ Requests over the limit', '❌ Limit is configurable via env (see Open criteria)', '### Notes from workers (2)', '### Red-team findings that were fixed (1)', '- [high] Burst bypasses', '### Follow-ups', 'polish it', '### Commits (1)'];
+  let at = -1;
+  for (const s of order) {
+    const i = md.indexOf(s, at + 1);
+    assert.ok(i > at, `"${s}" after the previous one`);
+    at = i;
+  }
+  assert.equal(md.split(left).length - 1, 1, 'a left-out edit is not listed again as a follow-up');
+  assert.equal(md.split('npm test: ratelimit.test.ts 6 passing').length - 1, 1);
+  assert.equal(md.split('**Citations:**').length - 1, 1, 'once');
+  assert.ok(!md.includes('https://x.example/10'), 'ten, and how many more');
+  const unchecked = renderReport({ meta: { ...m, dod: [{ ...m.dod[0] }, { ...m.dod[1], status: 'unknown' as const, evidence: 'not looked at' }] }, tasks: [], commits: [] });
+  assert.match(unchecked, /## Open criteria \(1\)\n\n- ❔ Limit is configurable via env\n  - note: not looked at/);
+  const clean = renderReport({ meta: { ...m, dod: m.dod.slice(0, 1), finalVerify: undefined, redTeam: { ran: true, reported: true, findings: [], taskIds: [] }, citations: { cited: 2, unopenedCount: 0, unopened: [] } }, tasks: [], commits: [] });
+  assert.ok(!/Check first|Open criteria/.test(clean));
+  assert.match(clean, /### Definition of done[^]*\*\*Citations:\*\* 2 of 2 cited URLs were opened during the run\.\n/, 'nothing to check, still said');
 });

@@ -9,7 +9,7 @@ import { mainAnswer } from './answer.js';
 import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
+import { conflictLines, Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck, underTouches } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -1057,11 +1057,7 @@ export class Orchestrator {
           journal.entry(`${task.id} conflicted with work already on the branch and there was no time for a retry: ${[kept.length ? `took its version of ${kept.join(', ')}` : '', dropped.length ? `left out its edits to ${dropped.join(', ')}` : ''].filter(Boolean).join('; ')}. All of it is in attempts/${at}.`);
           res = {
             ...res,
-            followups: [
-              ...res.followups,
-              ...(dropped.length ? [`${task.id}'s edits to ${dropped.join(', ')} conflicted with another task's and were left out; they are in .ira/attempts/${at}.`] : []),
-              ...(kept.length ? [`${task.id} replaced the version of ${kept.join(', ')} another task had merged (still in the branch's history).`] : []),
-            ],
+            followups: [...res.followups, ...conflictLines({ id: task.id, kept, dropped, patch })],
           };
         }
       }

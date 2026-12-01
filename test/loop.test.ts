@@ -273,6 +273,8 @@ test('a late merge conflict does not cost the report: the writer keeps its decla
     assert.deepEqual(t2, ['t2:done']);
     assert.equal(read('REPORT.md'), 'the report');
     assert.equal(read('notes/a.md'), 'the researcher');
+    assert.match(report(), /\*\*Check first\*\* \(below\): 1 merge conflict settled late/);
+    assert.equal(report().split("t2's edits to notes/a.md conflicted").length - 1, 1, 'on the front page, not again under follow-ups');
     assert.equal(read('notes/new.md'), 'extra', 'outside its touches, but nothing to conflict with');
     assert.deepEqual([late.id, late.kept, late.dropped], ['t2', [], ['notes/a.md']]);
     assert.match(fs.readFileSync(h.ws.patchPath('t2', 1), 'utf8'), /the report[\s\S]*the writer/);

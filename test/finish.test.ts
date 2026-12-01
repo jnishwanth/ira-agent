@@ -185,7 +185,7 @@ test('red team: material findings become fix tasks (low ignored), run reopens, f
     assert.deepEqual(h.store.meta.redTeam.taskIds, ['t2', 't3']);
     assert.match(h.workerPrompts.get('t2')![0], /repro for Unvalidated input crashes it[\s\S]*Suggested fix: fix Unvalidated/);
     const md = fs.readFileSync(h.store.paths.report, 'utf8');
-    assert.match(md, /## Red-team findings[\s\S]*\[high\] Unvalidated input crashes it[\s\S]*\[low\] Typo in help text[\s\S]*Fix tasks: t2, t3/);
+    assert.match(md, /## Check first[\s\S]*Red-team findings without a finished fix:\*\*\n- \[low\] Typo in help text[\s\S]*### Red-team findings that were fixed \(2\)\n\n- \[high\] Unvalidated input crashes it[\s\S]*Fix tasks: t2, t3/);
   } finally {
     h.cleanup();
   }
@@ -665,7 +665,7 @@ test('`ira stop` during the red team: its findings do not reopen the run; --now 
       const report = fs.readFileSync(h.store.paths.report, 'utf8');
       if (now) {
         assert.equal(h.store.meta.redTeam.stopped, true);
-        assert.match(report, /\*\*Red team:\*\* stopped by the user before it reported/);
+        assert.match(report, /Red team: stopped before it reported\./);
       } else {
         assert.doesNotMatch(report, /\*\*Red team:\*\* stopped/);
         assert.equal(h.finalPrompts.length, 1, 'wrap-up does not verify a stopped run again');
