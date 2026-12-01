@@ -2,6 +2,8 @@
  * Does web search work? In 15 runs on Nov 25-26 it did not (632 of 632 queries "fetch failed") and nothing showed it: the
  * tool answers normally with a note, and IRA counted queries as they were sent, so failed ones read as evidence.
  */
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -77,4 +79,24 @@ export function searchGate(check: SearchCheck, allowNoSearch: boolean): { start:
   if (check.state === 'limited') return { start: true, message: `note: web search answers, but its engines are rate-limited right now (${check.detail}).` };
   if (check.state === 'unknown') return { start: true, message: `note: could not check web search (${check.detail}).` };
   return { start: true };
+}
+
+/**
+ * A fingerprint of the web extension's code (not its tests, notes or packages; the lockfile pins those). It lives outside this
+ * repo and outside git, and changes what every run reads: without this, two runs' web results could not be compared.
+ */
+export function webExtensionHash(webExtension: string): string | undefined {
+  try {
+    const dir = path.dirname(webExtension);
+    const files = ['', 'arxiv'].flatMap((sub) => {
+      const at = path.join(dir, sub);
+      return fs.existsSync(at) ? fs.readdirSync(at).filter((f) => /\.(ts|mjs)$/.test(f) || f === 'package-lock.json').map((f) => path.join(sub, f)) : [];
+    });
+    if (files.length === 0) return undefined;
+    const h = createHash('sha256');
+    for (const f of files.sort()) h.update(`${f}\0`).update(fs.readFileSync(path.join(dir, f))).update('\0');
+    return h.digest('hex').slice(0, 10);
+  } catch {
+    return undefined;
+  }
 }

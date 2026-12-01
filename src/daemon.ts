@@ -8,7 +8,7 @@ import { RunStore } from './run.js';
 import { describeServer, isServerUp } from './server.js';
 import { sleepManager } from './sleep.js';
 import { Evidence } from './evidence.js';
-import { checkSearch } from './websearch.js';
+import { checkSearch, webExtensionHash } from './websearch.js';
 import { Workspace } from './workspace.js';
 import { piSessionFactory } from './agent/factory.js';
 import { loadProjectInstructions } from './agent/prompts.js';
@@ -28,6 +28,9 @@ export async function runDaemon(runDir: string): Promise<number> {
   // Nobody is waiting on an unattended run, so web_search may wait out a rate-limit cool-down (up to 90 s per
   // call) instead of returning nothing; the decode queue serves other sessions meanwhile. Read by the web extension.
   process.env.WEB_SEARCH_WAIT_MS ??= '90000';
+  // Keep every page the run reads, whole: the session logs hold only the slices the model was shown, and a claim can be
+  // checked later only against what it rests on. Read by the web extension.
+  process.env.WEB_PAGES_DIR = store.paths.pages;
 
   const sleepOn = sleepManager.start(true);
   // What this daemon runs with. Recorded on every daemon start, not once per run: a resumed daemon reloads
@@ -35,7 +38,8 @@ export async function runDaemon(runDir: string): Promise<number> {
   // Experiments only when on, so a run without them records what it always did.
   const experiments = { ...(cfg.planAhead ? { planAhead: true } : {}), ...(cfg.plannerTopupThinking ? { plannerTopupThinking: cfg.plannerTopupThinking } : {}) };
   const setup = await (async () => {
-    const recorded = { thinking: cfg.thinking, ...(Object.keys(experiments).length ? { experiments } : {}) };
+    const webHash = webExtensionHash(cfg.webExtension);
+    const recorded = { thinking: cfg.thinking, ...(Object.keys(experiments).length ? { experiments } : {}), ...(webHash ? { webExtension: webHash } : {}) };
     try {
       const model = resolveModel(cfg);
       return { ...recorded, model: { provider: model.provider, id: model.id }, server: await describeServer(model.serverUrl, model.id, { engineHint: model.provider }) };

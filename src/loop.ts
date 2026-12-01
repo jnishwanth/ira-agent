@@ -125,6 +125,14 @@ export function endgameWindowMs(w: IraConfig['wrapUp'], totalMs: number, doneDur
   return Math.min(Math.max(base, typical), w.endgameMaxMs, 0.3 * totalMs);
 }
 
+/** How many more work tasks fit in `workLeftMs` at the pace so far. Undefined until two are done: one is no measure. */
+export function tasksThatFit(doneDurationsMs: number[], workers: number, workLeftMs: number): { typicalMs: number; of: number; more: number } | undefined {
+  if (doneDurationsMs.length < 2) return undefined;
+  const d = [...doneDurationsMs].sort((a, b) => a - b);
+  const typicalMs = d[Math.floor(d.length / 2)];
+  return { typicalMs, of: d.length, more: Math.max(0, Math.floor((workers * workLeftMs) / typicalMs)) };
+}
+
 /**
  * How the final verifier spends a window of `windowMs`: checking until `budgetMs` (runAgent steers at 75% of it, then
  * finalizes: only report_dod is allowed), and the hard timeout at `hardMs`. `stopMs` is the graceful stop it needs to
@@ -357,13 +365,20 @@ export class Orchestrator {
     return ok;
   }
 
-  /** Time/token/evidence picture for the planner, so it can scale ambition to what is left. */
+  /**
+   * Time/token/evidence picture for the planner, so it can scale ambition to what is left. Measured things only: "the model
+   * decodes one request at a time (~30 tokens/s)" stood here, was wrong (29 → 46 tok/s with 2 in flight), and ended up in 7 of
+   * 12 research reports as a fact about the user's machine.
+   */
   private budgetLine(): string {
     const { store } = this.d;
     const elapsed = Date.now() - Date.parse(store.meta.startedAt);
     const left = store.msUntilDeadline();
+    const reserve = this.reserveMs();
+    const fit = tasksThatFit(this.workDurations(), store.meta.workers, left - reserve);
+    const pace = fit ? ` A work task took about ${formatDuration(fit.typicalMs)} (median of ${fit.of} done), so about ${fit.more} more fit before wrap-up.` : '';
     const lines = [
-      `${formatDuration(elapsed)} elapsed, ${formatDuration(Math.max(0, left))} left until the deadline (the last ${formatDuration(this.reserveMs())} are reserved for wrap-up). ${store.meta.workers} workers run in parallel but the model decodes one request at a time (~30 tokens/s).`,
+      `${formatDuration(elapsed)} elapsed, ${formatDuration(Math.max(0, left))} left until the deadline (the last ${formatDuration(reserve)} are reserved for wrap-up). ${store.meta.workers} workers run in parallel and share one model server.${pace}`,
       `Output tokens used so far: ${store.meta.tokens.output.toLocaleString('en-US')}.`,
     ];
     const web = this.evidence.line();
@@ -375,14 +390,17 @@ export class Orchestrator {
     return lines.join('\n');
   }
 
+  /** How long the work tasks done so far took. Not reviews: they are no measure of how long work takes. */
+  private workDurations(): number[] {
+    return this.d.board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? '')).filter((ms) => Number.isFinite(ms) && ms > 0);
+  }
+
   /** The last stretch of work time before the wrap-up reserve (see `endgame`). */
   private endgameMs(): number {
-    const { cfg, store, board } = this.d;
+    const { cfg, store } = this.d;
     const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    // Work tasks only (the synthesis is one); a review is not a measure of how long writing takes.
-    const done = board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
     // Never shrinks: a fast task finishing must not end an endgame that has started.
-    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, done));
+    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, this.workDurations()));
     return this.endgameWindow;
   }
 

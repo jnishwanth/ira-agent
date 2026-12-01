@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { checkSearch, queryOutcomes, searchAnswered, searchGate, searchTotal } from '../src/websearch.js';
+import { checkSearch, queryOutcomes, searchAnswered, searchGate, searchTotal, webExtensionHash } from '../src/websearch.js';
 import { healthLines, readSession, renderStats, searchAlert, webLine } from '../src/stats.js';
 import { collectRunStats } from '../src/stats.js';
 import { createRun, RunStore } from '../src/run.js';
@@ -131,4 +131,56 @@ test('readSession reads both kinds of web_search result', () => {
   const s = readSession([result([{ state: 'ok' }]), old]);
   assert.deepEqual(s.searches, { ok: 1, empty: 0, limited: 0, 'not-sent': 0, failed: 1 });
   assert.deepEqual(s.searchErrors, { 'fetch failed': 1 });
+});
+
+test('webExtensionHash: the extension\'s own code decides it, not its tests, notes or packages', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-exthash-'));
+  const put = (f: string, text: string) => (fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }), fs.writeFileSync(path.join(dir, f), text));
+  const hash = () => webExtensionHash(path.join(dir, 'index.ts'));
+  try {
+    assert.equal(hash(), undefined, 'nothing there');
+    put('index.ts', 'a');
+    put('search.ts', 'b');
+    const h = hash()!;
+    assert.match(h, /^[0-9a-f]{10}$/);
+    put('test/offline.ts', 'x');
+    put('README.md', 'x');
+    put('arxiv/node_modules/p/index.mjs', 'x');
+    assert.equal(hash(), h);
+    put('arxiv/clean.mjs', 'c');
+    const h2 = hash();
+    assert.notEqual(h2, h);
+    put('arxiv/package-lock.json', '{}');
+    assert.notEqual(hash(), h2, 'other package versions are other code');
+    const h3 = hash();
+    put('search.ts', 'b2');
+    assert.notEqual(hash(), h3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ira stats: the web extension a run used, a change of it on resume, and arXiv pages that kept their damaged text', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ws-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    const p = RunStore.open(meta.runDir).paths;
+    const start = (ts: string, webExtension?: string) => JSON.stringify({ ts, type: 'daemon_start', thinking: {}, ...(webExtension ? { webExtension } : {}) }) + '\n';
+    fs.writeFileSync(p.events, start('2026-12-01T10:00:00.000Z', 'aaaaaaaaaa') + start('2026-12-01T10:10:00.000Z'));
+    fs.mkdirSync(path.join(p.sessions, 't1-a1'), { recursive: true });
+    const pages = [{ url: 'https://arxiv.org/html/1', status: 'ok', code: 200, notFound: false, converter: 'latexml' }, { url: 'https://arxiv.org/html/2', status: 'ok', code: 200, notFound: false, converter: 'crw' }, { url: 'https://a.example', status: 'ok', code: 200, notFound: false }];
+    fs.writeFileSync(path.join(p.sessions, 't1-a1', 's.jsonl'), JSON.stringify({ type: 'message', timestamp: '2026-12-01T10:00:00.000Z', message: { role: 'toolResult', toolName: 'web_fetch', toolCallId: 'c', content: [], details: { ok: 3, total: 3, pages } } }) + '\n');
+    const s = collectRunStats(meta.runDir);
+    assert.equal(s.setup?.webExtension, 'aaaaaaaaaa');
+    assert.equal(s.setupChanged, false, 'not recorded is unknown, not different');
+    assert.equal(s.total.damagedPages, 1);
+    const table = renderStats([s]);
+    assert.match(table, /^web extension\s+aaaaaaaaaa$/m);
+    assert.match(table, /^arXiv pages not converted\s+1$/m);
+    assert.match(healthLines(s).join('\n'), /Trouble: 1 arXiv page read with damaged tables \(the converter failed\)/);
+    fs.appendFileSync(p.events, start('2026-12-01T10:20:00.000Z', 'bbbbbbbbbb'));
+    assert.equal(collectRunStats(meta.runDir).setupChanged, true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

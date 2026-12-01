@@ -64,6 +64,8 @@ export interface RunSetup {
   /** Experiment switches that were on (config planAhead, plannerTopupThinking). */
   experiments?: { planAhead?: boolean; plannerTopupThinking?: { level: string; budget: number } };
   model?: { provider: string; id: string };
+  /** Fingerprint of the web extension's code (websearch.webExtensionHash). */
+  webExtension?: string;
   server?: { engine?: string; version?: string; contextLength?: number; efforts?: string[]; defaultEffort?: string };
 }
 
@@ -85,6 +87,8 @@ export interface SessionStats {
   searches: SearchCounts;
   /** Why queries failed (error text → how many). */
   searchErrors: Record<string, number>;
+  /** arXiv pages read with damaged tables and formulas: the web extension's converter failed and it kept the scraper's text. */
+  damagedPages: number;
   /** Time spent generating (sum of turn durations): output / genMs is the role's speed per turn. */
   genMs: number;
   /** Save-like calls (write/edit, result tools, board edits) whose result was "Operation aborted": work thrown away. */
@@ -245,6 +249,7 @@ const emptySession = (): SessionStats => ({
   pages: zeros(PAGE_OUTCOMES),
   searches: noSearches(),
   searchErrors: {},
+  damagedPages: 0,
   genMs: 0,
   lostSaves: 0,
   lostTokens: 0,
@@ -269,6 +274,7 @@ const emptyRole = (): RoleStats => ({
   pages: zeros(PAGE_OUTCOMES),
   searches: noSearches(),
   searchErrors: {},
+  damagedPages: 0,
   genMs: 0,
   lostSaves: 0,
   lostTokens: 0,
@@ -494,6 +500,7 @@ export function readSession(lines: string[]): SessionStats {
             const outcome = p && typeof p === 'object' ? pageOutcome(p) : 'unknown';
             s.pages[outcome]++;
             if (outcome === 'ok' && typeof p.url === 'string') s.openedUrls.push(citationKey(p.url));
+            if (p?.converter === 'crw') s.damagedPages++;
           }
         else if (typeof d.total === 'number') {
           // Before per-page statuses (Nov 15 13:55 and earlier) only the counts were saved: ok, and not ok for an unrecorded reason.
@@ -645,6 +652,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.wastedRepeats += s.wastedRepeats;
   for (const k of ERROR_KINDS) r.errors[k] += s.errors[k];
   for (const k of PAGE_OUTCOMES) r.pages[k] += s.pages[k];
+  r.damagedPages += s.damagedPages;
   for (const k of SEARCH_STATES) r.searches[k] += s.searches[k];
   for (const [e, n] of Object.entries(s.searchErrors)) r.searchErrors[e] = (r.searchErrors[e] ?? 0) + n;
   if (s.thinkingLevel && !r.thinkingLevels.includes(s.thinkingLevel)) r.thinkingLevels.push(s.thinkingLevel);
@@ -698,6 +706,7 @@ function daemonWindows(events: any[], alive: boolean, now: number): Interval[] {
  * A daemon that started while Splash was still loading records no efforts; that is not a change.
  */
 function sameSetup(a: RunSetup, b: RunSetup): boolean {
+  if (a.webExtension !== undefined && b.webExtension !== undefined && a.webExtension !== b.webExtension) return false;
   if (stable(a.thinking) !== stable(b.thinking) || stable(a.model) !== stable(b.model) || stable(a.experiments ?? {}) !== stable(b.experiments ?? {})) return false;
   for (const key of ['engine', 'version', 'contextLength', 'efforts', 'defaultEffort'] as const) {
     const x = a.server?.[key];
@@ -820,6 +829,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
       experiments: e.experiments,
       model: e.model,
       server: e.server,
+      ...(typeof e.webExtension === 'string' ? { webExtension: e.webExtension } : {}),
     }));
   const setupChanged = setups.some((x) => !sameSetup(x, setups[0]));
   // Does the engine enforce the thinking budget? Splash caps through thinking_token_budget, Kapitsa through
@@ -879,6 +889,7 @@ export function renderStats(runs: RunStats[]): string {
   row('server', (r) => r.setup?.server?.version ?? r.setup?.server?.engine ?? 'n/a');
   row('model', (r) => (r.setup?.model?.id ? clip(r.setup.model.id.replace(/^.*\//, ''), 30) : 'n/a'));
   row('context window', (r) => (r.setup?.server?.contextLength ? `${Math.round(r.setup.server.contextLength / 1024)}k` : 'n/a'));
+  if (runs.some((r) => r.setup?.webExtension)) row('web extension', (r) => r.setup?.webExtension ?? 'n/a');
   if (runs.some((r) => r.setup?.experiments))
     row('experiments', (r) => {
       const x = r.setup?.experiments;
@@ -956,6 +967,7 @@ export function renderStats(runs: RunStats[]): string {
   }
   // ok / not ok is the one split every run can make: older runs recorded only how many pages were ok.
   row('web pages ok / not ok', (r) => `${r.total.pages.ok} / ${notOk(r.total.pages)}`);
+  if (runs.some((r) => r.total.damagedPages)) row('arXiv pages not converted', (r) => String(r.total.damagedPages));
   if (runs.some((r) => r.total.curlPages)) row('pages read with curl/wget', (r) => String(r.total.curlPages));
   for (const k of PAGE_OUTCOMES.filter((k) => k !== 'ok' && runs.some((r) => r.total.pages[k] > 0))) {
     row(`  not ok: ${k === 'unknown' ? 'reason n/a' : k}`, (r) => String(r.total.pages[k]));
@@ -1158,6 +1170,7 @@ export function healthLines(s: RunStats): string[] {
   const q = s.total.searches ?? noSearches(); // absent in a RunStats from before searches were counted (a saved --json)
   if (q.failed) lost.push(`web search down for ${q.failed} of ${searchTotal(q)} queries${searchReason(s)}`);
   if (q.limited + q['not-sent']) lost.push(`${q.limited + q['not-sent']} of ${searchTotal(q)} search queries rate-limited`);
+  if (s.total.damagedPages) lost.push(`${s.total.damagedPages} arXiv page${s.total.damagedPages === 1 ? '' : 's'} read with damaged tables (the converter failed)`);
   const failed = FAIL_KINDS.filter((k) => s.failures[k] > 0).map((k) => `${s.failures[k]} ${k}`);
   if (failed.length) lost.push(`failed attempts: ${failed.join(', ')}`);
   const i = s.incidents ?? incidents([], NaN); // a RunStats from before incidents were counted (a saved --json)

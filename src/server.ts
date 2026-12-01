@@ -50,7 +50,7 @@ export interface ServerSetup {
    * so the provider name is the last resort.
    */
   engine?: string;
-  /** e.g. "Splash 1.7.0"; undefined when the version command is unavailable. Splash reports it only through its CLI. */
+  /** e.g. "Splash 1.7.0": the running server's where it can be told (runningSplash), else the installed CLI's. */
   version?: string;
   /** The context window the server gives the model (`max_model_len` / `context_length`). */
   contextLength?: number;
@@ -66,7 +66,7 @@ export interface ServerSetup {
 export async function describeServer(
   serverUrl: string,
   modelId: string,
-  o: { timeoutMs?: number; version?: (engine: string) => Promise<string | undefined>; engineHint?: string } = {},
+  o: { timeoutMs?: number; version?: (engine: string) => Promise<string | undefined>; running?: (serverUrl: string) => Promise<string | undefined>; engineHint?: string } = {},
 ): Promise<ServerSetup> {
   const timeoutMs = o.timeoutMs ?? 3000;
   const res = await fetch(`${serverUrl}/v1/models`, { signal: AbortSignal.timeout(timeoutMs) }).catch(() => undefined);
@@ -82,9 +82,10 @@ export async function describeServer(
   const owner = engineName(model?.owned_by);
   const known = (n?: string) => (n && ENGINE_CLIS.has(n) ? n : undefined);
   const engine = known(header) ?? known(owner) ?? (header && !GENERIC_SERVERS.has(header) ? header : undefined) ?? engineName(o.engineHint) ?? owner ?? header;
-  // Kapitsa reports its version over HTTP (no exec needed); otherwise ask the engine's CLI.
-  const httpVersion = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : undefined;
-  const version = httpVersion ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
+  // Kapitsa reports its version over HTTP (no exec needed). Splash does not, and its CLI may be newer than the server:
+  // Homebrew replaced 1.7.3 under a running server, and three days of runs would have been recorded as 1.7.4 (Dec 1).
+  const own = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : engine === 'splash' ? await (o.running ?? ((u) => runningSplash(u, timeoutMs)))(serverUrl).catch(() => undefined) : undefined;
+  const version = own ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
   const reasoning = model?.reasoning;
   const ctx = Number(model?.max_model_len ?? model?.context_length);
   return {
@@ -114,6 +115,33 @@ async function kapitsaVersion(serverUrl: string, timeoutMs: number): Promise<str
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The version of the Splash that is serving `serverUrl`, from the program its process runs (Homebrew's path names it). Only for a
+ * server on this machine: a pid means nothing elsewhere. `lsof`, not `ps`: the daemon's Seatbelt sandbox refuses setuid programs.
+ */
+export async function runningSplash(serverUrl: string, timeoutMs = 3000, programs = openPrograms): Promise<string | undefined> {
+  let host: string;
+  try {
+    host = new URL(serverUrl).hostname;
+  } catch {
+    return undefined;
+  }
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(host)) return undefined;
+  try {
+    const r = await fetch(`${serverUrl}/status`, { signal: AbortSignal.timeout(timeoutMs) });
+    const pid = r.ok ? ((await r.json()) as any)?.instance?.pid : undefined;
+    if (!Number.isInteger(pid) || pid <= 1) return undefined;
+    const version = /\/Cellar\/splash\/(\d[\w.]*)\//.exec(await programs(pid, timeoutMs))?.[1];
+    return version ? `Splash ${version}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function openPrograms(pid: number, timeoutMs: number): Promise<string> {
+  return new Promise((resolve) => execFile('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-d', 'txt', '-Fn'], { timeout: timeoutMs }, (_err, stdout) => resolve(stdout ?? '')));
 }
 
 /** Web servers and frameworks whose `Server` header says nothing about the inference engine behind them. */

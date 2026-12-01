@@ -413,6 +413,44 @@ test('describeServer: the model’s advertised efforts and the server version; w
   }
 });
 
+test('the version recorded is the running Splash\'s: its CLI may already be a newer one', async () => {
+  const { runningSplash } = await import('../src/server.js');
+  let status: unknown = { instance: { pid: 4321 } };
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/status') res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(status));
+    else if (req.url === '/v1/models') res.writeHead(200, { 'content-type': 'application/json', server: 'Splash' }).end(JSON.stringify({ data: [{ id: 'qwen' }] }));
+    else res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const port = (srv.address() as { port: number }).port;
+  const url = `http://127.0.0.1:${port}`;
+  const asked: number[] = [];
+  const program = (text: string) => async (pid: number) => (asked.push(pid), text);
+  const brew = 'p4321\nftxt\nn/opt/homebrew/Cellar/splash/1.7.3/libexec/python/bin/python3.13\n';
+  try {
+    assert.equal(await runningSplash(url, 1000, program(brew)), 'Splash 1.7.3');
+    assert.equal(await runningSplash(`http://localhost:${port}`, 1000, program(brew)), 'Splash 1.7.3');
+    assert.deepEqual(asked, [4321, 4321]);
+    assert.equal(await runningSplash(url, 1000, program('n/usr/local/bin/python3')), undefined, 'not a Homebrew install: unknown');
+    assert.equal(await runningSplash(url, 1000, async () => { throw new Error('no lsof'); }), undefined);
+    asked.length = 0;
+    for (const pid of ['4321; rm -rf /', 1, -5, 2.5, undefined]) {
+      status = { instance: { pid } };
+      assert.equal(await runningSplash(url, 1000, program(brew)), undefined, String(pid));
+    }
+    status = { instance: { pid: 4321 } };
+    assert.equal(await runningSplash(`http://0.0.0.0:${port}`, 1000, program(brew)), undefined, 'not named as this machine: a pid on another one means nothing here');
+    assert.equal(await runningSplash('not a url', 50, program(brew)), undefined);
+    assert.deepEqual(asked, []);
+    const described = await describeServer(url, 'qwen', { version: async () => 'Splash 1.7.4', running: async () => 'Splash 1.7.3' });
+    assert.equal(described.version, 'Splash 1.7.3');
+    assert.equal((await describeServer(url, 'qwen', { version: async () => 'Splash 1.7.4', running: async () => undefined })).version, 'Splash 1.7.4', 'unknown: the CLI\'s, as before');
+    assert.equal((await describeServer(url, 'qwen', { version: async () => 'Splash 1.7.4', running: async () => { throw new Error('x'); } })).version, 'Splash 1.7.4');
+  } finally {
+    srv.close();
+  }
+});
+
 test('engineVersion runs only known engine CLIs: the name comes from a server reply', async () => {
   const { engineVersion } = await import('../src/server.js');
   assert.equal(await engineVersion('rm'), undefined);

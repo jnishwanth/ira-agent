@@ -255,3 +255,30 @@ test('a run whose searches got no answer says so right under its outcome', async
     h.cleanup();
   }
 });
+
+test('planner prompt: how many more tasks fit is measured from the tasks done, and nothing is claimed before that', async () => {
+  const { tasksThatFit } = await import('../src/loop.js');
+  assert.equal(tasksThatFit([60_000], 2, 600_000), undefined, 'one task is no measure');
+  assert.deepEqual(tasksThatFit([600_000, 60_000, 120_000], 2, 1_200_000), { typicalMs: 120_000, of: 3, more: 20 });
+  assert.equal(tasksThatFit([60_000, 60_000], 2, -5)!.more, 0);
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: TEST_PLAN.dod });
+        board.add([{ title: 'one', instructions: 'i', doneWhen: 'd', touches: ['a.md'] }, { title: 'two', instructions: 'i', doneWhen: 'd', touches: ['b.md'] }]);
+        return;
+      }
+      return { declare: 'ok' };
+    },
+    worker: (t, cwd) => (write(cwd, `${t.id}.md`, 'x'), done()),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    for (const p of h.plannerPrompts) assert.doesNotMatch(p, /tokens\/s|one request at a time/);
+    assert.match(h.plannerPrompts[0], /1 workers run in parallel and share one model server\.\n/, 'nothing measured yet');
+    assert.match(h.plannerPrompts[1], /share one model server\. A work task took about \S+ \(median of 2 done\), so about \d+ more fit before wrap-up\.\n/);
+  } finally {
+    h.cleanup();
+  }
+});
