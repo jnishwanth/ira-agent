@@ -5,6 +5,7 @@ import { Command } from 'commander';
 import { mainAnswer } from './answer.js';
 import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel, settingOverrides } from './config.js';
+import { collectFacts, renderFacts } from './facts.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
 import { Journal, missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
@@ -15,7 +16,7 @@ import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
 import { collectRunStats, collectTaskStats, renderStats, renderTasks, reportNumbers } from './stats.js';
-import { isServerUp } from './server.js';
+import { describeServer, isServerUp } from './server.js';
 import { checkSearch, searchGate } from './websearch.js';
 import { Workspace } from './workspace.js';
 
@@ -102,7 +103,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const meta = createRun({ home, objective, deadline, workers, repoPath, check: o.check, now });
   const store = RunStore.open(meta.runDir);
   const { ws, warnings } = await Workspace.init({ runDir: meta.runDir, slug: meta.slug, objective: meta.objective, repoPath });
-  store.update({ branch: ws.branch, baseSha: ws.baseSha });
+  store.update({ branch: ws.branch, baseSha: ws.baseSha, facts: await collectFacts(model, await describeServer(model.serverUrl, model.id, { engineHint: model.provider }), { now }) });
   for (const w of warnings) console.error(`warning: ${w}`);
 
   // Pre-flight: the user is still here, so this is the moment to ask questions and agree on the plan.
@@ -116,7 +117,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
         io,
         factory: piPreflightFactory(await createAgentEnv(cfg, store.paths)),
         serverUp: () => isServerUp(model.serverUrl),
-        notes: repoPath ? [`The work happens on branch ${ws.branch}, a worktree of ${repoPath}; the user's checkout is never touched.`] : ['This is a fresh, empty git workspace.'],
+        notes: [...(store.meta.facts ? [`\n${renderFacts(store.meta.facts)}\n`] : []), repoPath ? `The work happens on branch ${ws.branch}, a worktree of ${repoPath}; the user's checkout is never touched.` : 'This is a fresh, empty git workspace.'],
         onSession: (file) => new Journal(store.paths).event('session', { role: 'preflight', file }),
       });
       if (res.status === 'quit') {

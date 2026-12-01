@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isExclusive, type Board, type Task } from '../board.js';
+import { renderFacts } from '../facts.js';
 import type { DodItem, RunMeta } from '../run.js';
 import type { CitationGaps } from '../stats.js';
 import { traceCount, type ProcessTraces } from '../traces.js';
@@ -90,7 +91,7 @@ What to look for
 - Call report_findings exactly once (an empty list if you find nothing material).`;
 
 export interface PromptContext {
-  meta: Pick<RunMeta, 'objective' | 'approach' | 'dod' | 'deliverables' | 'check'>;
+  meta: Pick<RunMeta, 'objective' | 'approach' | 'dod' | 'deliverables' | 'check' | 'facts'>;
   /** AGENTS.md / CLAUDE.md of the target repo, already size-capped. */
   projectInstructions?: string;
 }
@@ -118,6 +119,7 @@ export function renderRunContext(ctx: PromptContext): string {
     `Definition of done:\n${dodList(meta.dod)}`,
     meta.deliverables.length ? `Deliverables:\n${meta.deliverables.map((d) => `- ${d}`).join('\n')}` : undefined,
     meta.check ? `Run-level check command (must pass before work is accepted): \`${meta.check}\`` : undefined,
+    meta.facts?.length ? renderFacts(meta.facts) : undefined,
     ctx.projectInstructions ? `# Project instructions (from the repository)\n${ctx.projectInstructions}` : undefined,
   ];
   return parts.filter(Boolean).join('\n\n');
