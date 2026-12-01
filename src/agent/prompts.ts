@@ -40,7 +40,7 @@ const PLANNING_RULES = `How to plan
 - Research objectives: parallel workers must never edit the same file. Give each research task its own notes file (e.g. notes/<topic>.md) containing findings with source URLs, then add a synthesis task that depends on them and writes the deliverable (e.g. REPORT.md) from those notes, resolving contradictions and keeping every citation.
 - The deliverable comes first. It must exist well before the deadline, so the synthesis must be able to start while at least a third of the time is left. Corroboration or verification you think of later goes into new tasks that run after the synthesis and update the notes and the deliverable; never add them as new dependencies of the synthesis.
 - Research and decisions are judged by EVIDENCE DEPTH, not by files existing. The definition of done for such objectives must say how well-supported the conclusion is: key claims rest on pages that were actually opened (not search snippets), conflicting sources are reconciled, and the leading recommendation has been challenged. Split research by QUESTION, and give opposing mandates to different tasks: one builds the strongest case for the leading option, another hunts for failure reports, costs, risks and counter-evidence; the synthesis must reconcile them. Prefer primary sources (official docs, source code, issue trackers, first-hand reports).
-- Use the budget. The prompt shows how much time and how many tokens are left. If much remains and the evidence is thin (few pages opened, key claims resting on one source or on search snippets) add corroboration tasks BEFORE declaring completion. Do not stop early just because the files exist. But if the deliverable is not written yet and less than about 40% of the time is left, writing it comes before any further research.
+- Use the budget. The prompt shows how much time is left and, once tasks have finished, about how many more fit. If much remains and the evidence is thin (few pages opened, key claims resting on one source or on search snippets) add corroboration tasks BEFORE declaring completion. Do not stop early just because the files exist. But if the deliverable is not written yet and less than about 40% of the time is left, writing it comes before any further research.
 - Use kind "review" for pure verification or inspection tasks that change no files; a "work" task must leave changes in files.
 - Never invent filler work. When every definition-of-done criterion is satisfied by completed tasks, call declare_objective_complete with evidence (files, commit ids, test output). It is refused while tasks are still pending or running.
 - Be efficient: add the tasks in as few add_tasks calls as possible (up to 8 per call). Every tool result tells you exactly what happened; never repeat a call that succeeded.
@@ -123,7 +123,8 @@ export function renderRunContext(ctx: PromptContext): string {
   return parts.filter(Boolean).join('\n\n');
 }
 
-export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean; displaced?: string[] }): string {
+/** `searchTrouble`: web search is down (Evidence.searchTrouble). In the task section, not the run context: it changes during a run. */
+export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean; displaced?: string[] }, searchTrouble?: string): string {
   const lines = [
     renderRunContext(ctx),
     `\n# Your task: ${task.id} — ${task.title}`,
@@ -144,6 +145,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
     const more = previous.displaced.length > 3 ? ` (and ${previous.displaced.length - 3} older ones in ${path.dirname(previous.displaced[0])})` : '';
     lines.push(`Earlier saves of this task's work are also kept (they may already be in this checkout): ${previous.displaced.slice(-3).join(', ')}${more}. If something useful in them is missing here, reuse it.`);
   }
+  if (searchTrouble) lines.push(`\n# Web search is down\n${searchTrouble} Try it once if this task needs it, but do not keep retrying: open pages you know (official docs, GitHub, arXiv) and follow their links, and say in finish_task what you could not search for.`);
   lines.push(`\nBudget: about ${budget.toolCalls} tool calls and ${Math.round(budget.outputTokens / 1000)}k output tokens. Start now.`);
   return lines.join('\n');
 }

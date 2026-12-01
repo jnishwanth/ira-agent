@@ -67,6 +67,8 @@ export interface RunPaths {
   wt: string;
   report: string;
   stopFlag: string;
+  /** Every web page the run read, whole (the web extension writes them, WEB_PAGES_DIR). */
+  pages: string;
 }
 
 export function runPaths(runDir: string): RunPaths {
@@ -89,6 +91,7 @@ export function runPaths(runDir: string): RunPaths {
     wt: path.join(runDir, 'wt'),
     report: path.join(runDir, 'RUN_REPORT.md'),
     stopFlag: path.join(state, 'STOP'),
+    pages: path.join(state, 'pages'),
   };
 }
 

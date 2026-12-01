@@ -17,7 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
-import { citationGaps, collectRunStats, healthLines, type CitationGaps } from './stats.js';
+import { citationGaps, reportNumbers, type CitationGaps } from './stats.js';
 import { processTraces, traceCount, type ProcessTraces } from './traces.js';
 import { formatDuration } from './fsutil.js';
 
@@ -123,6 +123,14 @@ export function endgameWindowMs(w: IraConfig['wrapUp'], totalMs: number, doneDur
   const d = doneDurationsMs.filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
   const typical = d.length >= 2 ? w.endgameTaskFactor * d[Math.floor(d.length / 2)] : 0;
   return Math.min(Math.max(base, typical), w.endgameMaxMs, 0.3 * totalMs);
+}
+
+/** How many more work tasks fit in `workLeftMs` at the pace so far. Undefined until two are done: one is no measure. */
+export function tasksThatFit(doneDurationsMs: number[], workers: number, workLeftMs: number): { typicalMs: number; of: number; more: number } | undefined {
+  if (doneDurationsMs.length < 2) return undefined;
+  const d = [...doneDurationsMs].sort((a, b) => a - b);
+  const typicalMs = d[Math.floor(d.length / 2)];
+  return { typicalMs, of: d.length, more: Math.max(0, Math.floor((workers * workLeftMs) / typicalMs)) };
 }
 
 /**
@@ -357,30 +365,42 @@ export class Orchestrator {
     return ok;
   }
 
-  /** Time/token/evidence picture for the planner, so it can scale ambition to what is left. */
+  /**
+   * Time/token/evidence picture for the planner, so it can scale ambition to what is left. Measured things only: "the model
+   * decodes one request at a time (~30 tokens/s)" stood here, was wrong (29 → 46 tok/s with 2 in flight), and ended up in 7 of
+   * 12 research reports as a fact about the user's machine.
+   */
   private budgetLine(): string {
     const { store } = this.d;
     const elapsed = Date.now() - Date.parse(store.meta.startedAt);
     const left = store.msUntilDeadline();
+    const reserve = this.reserveMs();
+    const fit = tasksThatFit(this.workDurations(), store.meta.workers, left - reserve);
+    const pace = fit ? ` A work task took about ${formatDuration(fit.typicalMs)} (median of ${fit.of} done), so about ${fit.more} more fit before wrap-up.` : '';
     const lines = [
-      `${formatDuration(elapsed)} elapsed, ${formatDuration(Math.max(0, left))} left until the deadline (the last ${formatDuration(this.reserveMs())} are reserved for wrap-up). ${store.meta.workers} workers run in parallel but the model decodes one request at a time (~30 tokens/s).`,
+      `${formatDuration(elapsed)} elapsed, ${formatDuration(Math.max(0, left))} left until the deadline (the last ${formatDuration(reserve)} are reserved for wrap-up). ${store.meta.workers} workers run in parallel and share one model server.${pace}`,
       `Output tokens used so far: ${store.meta.tokens.output.toLocaleString('en-US')}.`,
     ];
     const web = this.evidence.line();
     if (web) lines.push(web);
+    const trouble = this.evidence.searchTrouble();
+    if (trouble) lines.push(`${trouble} Plan for it: name the sites and pages to start from in task instructions instead of open-ended searches.`);
     const missing = this.missingDeliverables();
     if (missing.length) lines.push(`Deliverables not written yet: ${missing.join(', ')}.`);
     return lines.join('\n');
   }
 
+  /** How long the work tasks done so far took. Not reviews: they are no measure of how long work takes. */
+  private workDurations(): number[] {
+    return this.d.board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? '')).filter((ms) => Number.isFinite(ms) && ms > 0);
+  }
+
   /** The last stretch of work time before the wrap-up reserve (see `endgame`). */
   private endgameMs(): number {
-    const { cfg, store, board } = this.d;
+    const { cfg, store } = this.d;
     const total = Date.parse(store.meta.deadline) - Date.parse(store.meta.startedAt);
-    // Work tasks only (the synthesis is one); a review is not a measure of how long writing takes.
-    const done = board.byStatus('done').filter((t) => t.kind === 'work').map((t) => Date.parse(t.endedAt ?? '') - Date.parse(t.startedAt ?? ''));
     // Never shrinks: a fast task finishing must not end an endgame that has started.
-    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, done));
+    this.endgameWindow = Math.max(this.endgameWindow, endgameWindowMs(cfg.wrapUp, total, this.workDurations()));
     return this.endgameWindow;
   }
 
@@ -484,13 +504,13 @@ export class Orchestrator {
     });
   }
 
-  /** Health lines for the report, from the run's own logs. Never blocks the report: on any error, none. */
-  private health(): string[] | undefined {
-    try {
-      return healthLines(collectRunStats(this.d.store.paths.runDir));
-    } catch {
-      return undefined;
-    }
+  /** Every event of a worker session: what it read on the web, and whether search still answers. */
+  private observeWeb(taskId: string, e: any): void {
+    const change = this.evidence.observe(taskId, e);
+    if (!change) return;
+    const error = this.evidence.snapshot.search?.error;
+    this.event(change === 'down' ? 'search_down' : 'search_up', change === 'down' ? { id: taskId, error } : { id: taskId });
+    this.d.journal.entry(change === 'down' ? `Web search stopped answering: ${error ?? 'no answer'}. The run goes on; planner and workers are told.` : 'Web search answers again.');
   }
 
   private reserveMs(): number {
@@ -871,7 +891,7 @@ export class Orchestrator {
     // A retry continues from the previous attempt's work instead of redoing it (a rejected research note is usually
     // one gap away from done). If the patch no longer applies to the moved branch, the worker is pointed at it.
     const previous = await this.carryForward(task);
-    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls }, previous);
+    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls }, previous, this.evidence.searchTrouble());
     const soft = new AbortController();
     this.taskSoft.set(task.id, soft);
     let handle: WorkerHandle | undefined;
@@ -879,7 +899,7 @@ export class Orchestrator {
     try {
       handle = await factory.worker({ task, cwd, prompt });
       this.recordSession('worker', handle, task);
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.observeWeb(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
     }
@@ -1127,7 +1147,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: this.health() }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), ...reportNumbers(store.paths.runDir) }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

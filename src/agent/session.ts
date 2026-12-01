@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   createAgentSession,
@@ -87,6 +89,38 @@ export function withToolNotes(base: string, enabled: string[], defs: Guided[]): 
     }
   }
   return rules.length ? `${base}\n\nTool notes (from the tools themselves)\n${rules.join('\n')}` : base;
+}
+
+/**
+ * Why sessions would have no web tools, or undefined when they would have both. pi leaves out an extension it cannot load and says
+ * so only in a list nobody reads: on Dec 1 a type declared twice (which Node and tsx accept) left a run's workers without web_search
+ * and web_fetch. They read pages with curl, which no evidence counts, and the search check, which imports search.ts by itself, said "ok".
+ */
+export async function webToolsProblem(webExtension: string): Promise<string | undefined> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-web-'));
+  const notLoaded = (why: unknown) => `the web extension does not load (${String(why).split('\n')[0].trim()})`;
+  try {
+    const loader = new DefaultResourceLoader({
+      cwd: dir,
+      agentDir: dir,
+      settingsManager: SettingsManager.inMemory({}),
+      noExtensions: true,
+      additionalExtensionPaths: [webExtension],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    });
+    await loader.reload();
+    const { extensions, errors } = loader.getExtensions();
+    if (errors.length) return notLoaded(errors[0].error);
+    const missing = ['web_search', 'web_fetch'].filter((t) => !extensions.some((e) => e.tools.has(t)));
+    return missing.length ? `the web extension has no ${missing.join(' and no ')}` : undefined;
+  } catch (err: any) {
+    return notLoaded(err?.message ?? err);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export async function createRoleSession(env: AgentEnv, spec: SessionSpec): Promise<AgentSession> {
