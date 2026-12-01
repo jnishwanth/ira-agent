@@ -30,16 +30,13 @@ export function namedSources(text: string): string[] {
   return [...out];
 }
 
-/**
- * The planner's reply when its tasks name sources the run has not seen, or undefined. It is told once and can rewrite the
- * tasks that have not started; nothing is refused, since the user may have asked for exactly these.
- */
-export function memoryNote(tasks: Array<{ id: string; text: string }>, seen: (source: string) => boolean): string | undefined {
-  const found = tasks.map((t) => ({ id: t.id, sources: namedSources(t.text).filter((s) => !seen(s)) })).filter((t) => t.sources.length);
+/** The planner's reply when its tasks name sources the run has not seen, or undefined. Nothing is refused: the user may want exactly these. */
+export function memoryNote(tasks: Array<{ id: string; sources: string[] }>): string | undefined {
+  const found = tasks.filter((t) => t.sources.length);
   if (!found.length) return undefined;
   const n = found.reduce((a, t) => a + t.sources.length, 0);
   const list = found.map((t) => `${t.id}: ${t.sources.slice(0, 6).join(', ')}${t.sources.length > 6 ? ` (+${t.sources.length - 6})` : ''}`).join('; ');
-  return `FROM MEMORY (${n}, nowhere in this run yet): ${list}. Remembered sources are often the wrong one and never recent: use update_task to say what to find instead, unless the objective needs exactly these.`;
+  return `FROM MEMORY (${n}, nowhere in this run yet): ${list}. Remembered sources are often the wrong one and never recent: the workers are told they are unverified. Say what to find instead (update_task for tasks that have not started), unless the objective needs exactly these.`;
 }
 
 const TEXT_FILE = /\.(md|markdown|txt|rst|adoc|html?|json|jsonl|csv|tsv|bib|tex|ya?ml|toml|xml|ts|tsx|js|mjs|py|go|rs|java|c|h|cpp|rb|sh)$/i;

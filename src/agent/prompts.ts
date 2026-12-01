@@ -134,6 +134,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
     task.instructions,
     `\nDone when: ${task.doneWhen}`,
   ];
+  if (task.fromMemory?.length) lines.push(`\nNamed from memory by the planner, not verified: ${task.fromMemory.join(', ')}. Check that each is what the task says it is, and look for newer or better sources before you rely on it.`);
   if (task.check) lines.push(`Check command for this task (must exit 0): \`${task.check}\``);
   if (task.touches.length) lines.push(`Expected to touch: ${isExclusive(task) ? 'anything (this task runs alone)' : task.touches.join(', ')}`);
   if (task.feedback.length) {

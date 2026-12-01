@@ -3,7 +3,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js';
 import { atomicWriteString } from '../fsutil.js';
-import { memoryNote, seenIn } from '../leads.js';
+import { memoryNote, namedSources, seenIn } from '../leads.js';
 import type { RunStore } from '../run.js';
 
 const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ type: 'text' as const, text: t }], details: {}, ...extra });
@@ -74,11 +74,19 @@ export interface PlannerCtx {
   actions: { count: number };
 }
 
-/** What the planner is told about sources it named from memory (leads.ts). Fails open: it must not cost the call. */
-function fromMemory(store: RunStore, tasks: Array<{ id: string; text: string }>): string[] {
+/**
+ * Marks the sources these tasks name from memory (leads.ts) and says so. The mark is what reaches the worker: 57 tasks of 34
+ * runs had started before the planner call that added them was over, too late for the planner to rewrite them. Fails open.
+ */
+function markMemory(store: RunStore, board: Board, ids: string[]): string[] {
   try {
+    const tasks = ids.map((id) => board.get(id)).filter((t) => t !== undefined);
+    const named = tasks.map((t) => ({ id: t.id, sources: namedSources(`${t.instructions}\n${t.doneWhen}`) }));
     const p = store.paths;
-    const note = tasks.length ? memoryNote(tasks, seenIn({ texts: [store.meta.objective], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions })) : undefined;
+    const seen = named.some((t) => t.sources.length) ? seenIn({ texts: [store.meta.objective], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions }) : () => true;
+    const marked = named.map((t) => ({ id: t.id, sources: t.sources.filter((s) => !seen(s)) }));
+    for (const t of marked) board.update(t.id, { fromMemory: t.sources.length ? t.sources : undefined });
+    const note = memoryNote(marked);
     return note ? [note] : [];
   } catch {
     return [];
@@ -220,10 +228,10 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       const take = Math.min(TASKS_PER_CALL, room);
       const rest = p.tasks.slice(take);
       const { created, errors } = addTaskBatch(board, p.tasks.slice(0, take) as BatchTask[]);
-      ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
+      const memory = markMemory(store, board, ok.map((c) => c.id)); // before anything can start one
+      ctx.persist();
       if (ok.length) ctx.actions.count++;
-      const memory = fromMemory(store, created.flatMap((c, i) => (c ? [{ id: c.id, text: `${p.tasks[i].instructions}\n${p.tasks[i].doneWhen}` }] : [])));
       if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`), ...memory].join('\n'));
       // The skipped tasks are re-sent in a new call, where `after` can no longer point at these: give each position its id.
       const left = LIVE_CAP - live();
@@ -258,9 +266,10 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       if (missing) return text(`ERROR ${id}: ${missing}`);
       try {
         board.update(id, patch);
+        const memory = markMemory(store, board, [id]);
         ctx.persist();
         ctx.actions.count++;
-        return text([`Updated ${id}.`, ...fromMemory(store, [{ id, text: `${patch.instructions ?? ''}\n${patch.doneWhen ?? ''}` }])].join('\n'));
+        return text([`Updated ${id}.`, ...memory].join('\n'));
       } catch (e: any) {
         return text(`ERROR ${e.message}`);
       }

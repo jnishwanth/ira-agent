@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { memoryNote, namedSources, seenIn } from '../src/leads.js';
 import { makePlannerTools } from '../src/agent/tools.js';
-import { PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
+import { buildWorkerPrompt, PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
 import { collectRunStats, readSession, renderStats } from '../src/stats.js';
 import { createRun, RunStore } from '../src/run.js';
 import { Board } from '../src/board.js';
@@ -48,14 +48,13 @@ test('seenIn: the objective, the workspace, saved pages and what search answered
   }
 });
 
-test('memoryNote: which tasks name what, how many; nothing when all of it was seen', () => {
-  const seen = (s: string) => s === '2411.15100';
-  assert.equal(memoryNote([{ id: 't1', text: 'arXiv 2411.15100' }, { id: 't2', text: 'search for it' }], seen), undefined);
-  const many = Array.from({ length: 8 }, (_, i) => `2401.0000${i}`).join(' ');
-  assert.match(memoryNote([{ id: 't1', text: 'arXiv 2411.15100 and 2308.01247' }, { id: 't2', text: many }], seen)!, /^FROM MEMORY \(9, nowhere in this run yet\): t1: 2308\.01247; t2: 2401\.00000, .*2401\.00005 \(\+2\)\. Remembered sources/);
+test('memoryNote: which tasks name what, how many; nothing when there is nothing to say', () => {
+  assert.equal(memoryNote([{ id: 't1', sources: [] }]), undefined);
+  const many = Array.from({ length: 8 }, (_, i) => `2401.0000${i}`);
+  assert.match(memoryNote([{ id: 't1', sources: ['2308.01247'] }, { id: 't3', sources: [] }, { id: 't2', sources: many }])!, /^FROM MEMORY \(9, nowhere in this run yet\): t1: 2308\.01247; t2: 2401\.00000, .*2401\.00005 \(\+2\)\. Remembered sources/);
 });
 
-test('add_tasks and update_task tell the planner, add the task all the same, and the stats count it', async () => {
+test('add_tasks and update_task tell the planner, mark the task for its worker, and the stats count it', async () => {
   const { dir, store, p, put } = world();
   try {
     const board = new Board();
@@ -65,8 +64,15 @@ test('add_tasks and update_task tell the planner, add the task all the same, and
     const added = await call('add_tasks', { tasks: [t('a', 'Read arXiv 2308.01247 and https://example.org/asked'), { ...t('bad', 'github.com/x/y'), touches: [] }, t('c', 'Find recent work')] });
     assert.match(added, /^Added: t1, t2\.\nERROR [^\n]*\nFROM MEMORY \(1, nowhere in this run yet\): t1: 2308\.01247\./, 'not what the user named, not a task that was refused');
     assert.equal(board.all().length, 2);
+    assert.deepEqual(board.all().map((x) => x.fromMemory), [['2308.01247'], undefined]);
+    const prompt = (id: string) => buildWorkerPrompt({ meta: store.meta }, board.get(id)!, { outputTokens: 1000, toolCalls: 5 });
+    assert.match(prompt('t1'), /Named from memory by the planner, not verified: 2308\.01247\. Check that each/);
+    assert.doesNotMatch(prompt('t2'), /Named from memory/);
+    assert.deepEqual(Board.fromJSON(board.toJSON(), 3).get('t1')!.fromMemory, ['2308.01247'], 'kept across a restart');
     assert.match(await call('update_task', { id: 't2', doneWhen: 'github.com/q/r is cited' }), /^Updated t2\.\nFROM MEMORY \(1, .*t2: github\.com\/q\/r\./);
     assert.equal(await call('update_task', { id: 't1', instructions: 'Find recent work' }), 'Updated t1.');
+    assert.deepEqual([board.get('t1')!.fromMemory, board.get('t2')!.fromMemory], [undefined, ['github.com/q/r']], 'rewritten: no longer marked');
+    assert.match(await call('update_task', { id: 't2', title: 'other' }), /FROM MEMORY \(1, /, 'still there');
     put(path.join(p.ws, 'notes/a.md'), 'arXiv:2308.01247');
     assert.equal(await call('add_tasks', { tasks: [t('d', 'Read arXiv 2308.01247')] }), 'Added: t3.', 'seen by now');
     const many = await call('add_tasks', { tasks: Array.from({ length: 9 }, (_, i) => t(`m${i}`, i ? 'x' : 'github.com/a/b')) });
