@@ -3,6 +3,7 @@ import path from 'node:path';
 import { appendLine, formatDuration } from './fsutil.js';
 import { deliverablePath, type Task } from './board.js';
 import type { RunMeta, RunPaths } from './run.js';
+import type { CheckFacts } from './stats.js';
 
 /** Append-only logs: events.jsonl (machine), journal.md (human timeline), assumptions.md (flagged guesses). */
 export class Journal {
@@ -49,6 +50,8 @@ export interface ReportInput {
   health?: string[];
   /** What the run searched and read, in one line of the header (stats.webLine). */
   web?: string;
+  /** How far the final checks went (stats.reportNumbers). */
+  checked?: CheckFacts;
   /** A condition the whole run should be read under, right below the outcome (stats.searchAlert). */
   alert?: string;
   now?: Date;
@@ -66,37 +69,74 @@ export function missingDeliverables(deliverables: string[], wsDir: string): stri
 
 const ICON = { pass: '✅', fail: '❌', unknown: '❔' } as const;
 
-/** What a stopped run did get done. "0/5 met" would be misleading when verification simply never ran. */
-function stoppedDetail(meta: RunMeta, tasks: Task[]): string {
-  const total = meta.dod.length;
-  const pass = meta.dod.filter((d) => d.status === 'pass').length;
-  const fail = meta.dod.filter((d) => d.status === 'fail').length;
-  const unknown = total - pass - fail;
-  const live = tasks.filter((t) => t.status !== 'cancelled');
-  const parts: string[] = [];
-  if (live.length) {
-    const open = live.filter((t) => t.status === 'pending' || t.status === 'running').length;
-    parts.push(`${live.filter((t) => t.status === 'done').length}/${live.length} tasks done${open ? `, ${open} unfinished` : ''}`);
-  }
-  if (total === 0) parts.push('no definition of done recorded');
-  else if (unknown === total) parts.push('done-criteria not verified before the run ended');
-  else parts.push(`${pass}/${total} done-criteria verified${fail ? `, ${fail} failed` : ''}${unknown ? `, ${unknown} unchecked` : ''}`);
-  return parts.join('; ');
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+function elapsed(meta: RunMeta, now = new Date()): string {
+  return formatDuration((meta.endedAt ? new Date(meta.endedAt) : now).getTime() - new Date(meta.startedAt).getTime());
 }
 
-function outcomeLine(meta: RunMeta, tasks: Task[] = []): string {
+/** Planned checks run to 400 characters of grep (Nov 23-26); only a short one is worth reading in the headline. */
+const checkName = (cmd: string) => (cmd.length <= 40 ? `\`${cmd}\`` : 'the check command');
+
+/** How the run ended and what it got done. Reaching the deadline is the usual end of a long run, not a failure. */
+function ending(meta: RunMeta, tasks: Task[]): string {
+  const took = elapsed(meta);
+  const how =
+    meta.status === 'completed' ? `declared complete by the planner after ${took}`
+    : meta.stopReason === 'deadline reached' ? `used its full time: ${took}`
+    : `ended after ${took}${meta.stopReason ? `, ${meta.stopReason}` : ''}`;
+  const live = tasks.filter((t) => t.status !== 'cancelled');
+  return live.length ? `${how}, ${live.filter((t) => t.status === 'done').length} of ${plural(live.length, 'task')} done` : how;
+}
+
+/**
+ * What the final check established. 10 of 16 runs with every criterion passing used to be headed "Stopped early", because
+ * the deadline ended them. A tick only when nothing is left open: an unchecked criterion, a late red-team finding, a file
+ * that was not written or a failing check command takes it away.
+ */
+function outcomeLine({ meta, tasks, missingDeliverables: missing, checked }: ReportInput): string {
   const total = meta.dod.length;
-  const pass = meta.dod.filter((d) => d.status === 'pass').length;
-  const reason = meta.stopReason ? ` — ${meta.stopReason}` : '';
-  if (meta.status === 'failed') return `❌ **Run failed**${reason}`;
-  if (meta.status === 'stopped') return `⏹ **Stopped early**${reason} (${stoppedDetail(meta, tasks)})`;
+  const count = (s: 'pass' | 'fail' | 'unknown') => meta.dod.filter((d) => d.status === s).length;
+  const [pass, fail, unknown] = [count('pass'), count('fail'), count('unknown')];
+  if (meta.status === 'failed') return `❌ **Run failed**${meta.stopReason ? ` — ${meta.stopReason}` : ''}`;
   if (meta.status === 'running' || meta.status === 'paused') return `⏳ **Still ${meta.status}** (${pass}/${total} done-criteria met so far)`;
-  if (total === 0) return '⚠️ **Finished, but no definition of done was recorded**';
-  const fail = meta.dod.filter((d) => d.status === 'fail').length;
-  const late = meta.redTeam?.late && meta.redTeam.taskIds.length ? `, but the red team found ${meta.redTeam.taskIds.length} material problem${meta.redTeam.taskIds.length === 1 ? '' : 's'} too late to fix (see Red team)` : '';
-  if (pass === total) return `✅ **Objective met** (${pass}/${total} done-criteria verified)${late}`;
-  if (fail === 0) return `✅ **Declared complete** by the planner. ${pass}/${total} done-criteria were independently verified; the rest are unchecked, so skim the deliverables below.${late ? ` Note${late.replace(/^, but/, ':')}.` : ''}`;
-  return `⚠️ **Partially met**: ${pass}/${total} done-criteria verified, ${fail} failed${late}`;
+  const end = ` (${ending(meta, tasks)})`;
+  if (total === 0) return `⚠️ **Finished, but no definition of done was recorded**${end}`;
+  const open: string[] = [];
+  const late = meta.redTeam?.late ? meta.redTeam.taskIds.length : 0;
+  if (late) open.push(`the red team found ${plural(late, 'material problem')} too late to fix (see Red team)`);
+  if (missing?.length) open.push(`${missing.slice(0, 2).map((f) => `\`${f}\``).join(', ')}${missing.length > 2 ? ` and ${missing.length - 2} more` : ''} ${missing.length === 1 ? 'was' : 'were'} not written`);
+  if (meta.check && checked?.checkOk === false && !checked.stale) open.push(`${checkName(meta.check)} fails`);
+  const but = open.length ? `${pass === total ? ', but ' : '; '}${open.join(' and ')}` : '';
+  const icon = fail || open.length ? '⚠️' : unknown ? '❔' : '✅';
+  const rest = [fail ? `${fail} failed` : '', unknown ? `${unknown} not checked` : ''].filter(Boolean).join(', ');
+  const claim =
+    unknown === total ? '**No criterion was checked**'
+    : pass === total ? `**${total === 1 ? 'The one criterion' : `All ${total} criteria`} passed the final check**`
+    : `**${pass} of ${total} criteria passed the final check**, ${rest}`;
+  return `${icon} ${claim}${but}${end}`;
+}
+
+function redTeamState(meta: RunMeta, tasks: Task[]): string {
+  const r = meta.redTeam;
+  if (!r.ran) return `not run${r.skipped ? ` (${r.skipped})` : ''}`;
+  if (r.stopped) return 'stopped before it reported';
+  if (!r.findings.length) return r.reported ? 'ran, found no problems' : r.reported === false ? 'ran, but did not report' : 'ran, no findings recorded';
+  const fixed = tasks.filter((t) => r.taskIds.includes(t.id) && t.status === 'done').length;
+  return `ran, ${plural(r.findings.length, 'finding')}${r.taskIds.length ? `, ${fixed} of ${plural(r.taskIds.length, 'fix task')} done` : ''}`;
+}
+
+/** Who vouches for the headline, and how far they looked. Nothing here for a run that is still going. */
+function checkedLine({ meta, tasks, checked: c }: ReportInput): string | undefined {
+  if (meta.status === 'running' || meta.status === 'paused') return undefined;
+  const parts: string[] = [];
+  if (c?.stale) parts.push('work merged after the last final check, so what it found is shown as not checked.');
+  else if (meta.dod.some((d) => d.status !== 'unknown')) parts.push('by the same model that did the work.');
+  else parts.push('no final check gave a verdict.');
+  if (c && !c.stale && c.verdicts > 0 && c.pages) parts.push(`It re-opened ${c.pages.reopened || 'none'} of the ${plural(c.pages.cited, 'page')} \`${c.pages.path}\` cites.`);
+  if (meta.check && !c?.stale) parts.push(`${checkName(meta.check)} ${c?.checkOk === undefined ? 'was not run by a final check' : c.checkOk ? 'passes' : 'fails'}.`.replace(/^t/, 'T'));
+  parts.push(`Red team: ${redTeamState(meta, tasks)}.`);
+  return `**How it was checked:** ${parts.join(' ')}`;
 }
 
 function notChecked(out: string[], items: string[] | undefined, label: string): void {
@@ -115,7 +155,9 @@ export function renderReport(input: ReportInput): string {
 
   out.push(`# Run report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
   out.push('');
-  out.push(outcomeLine(meta, tasks));
+  out.push(outcomeLine(input));
+  const how = checkedLine(input);
+  if (how) out.push('', how);
   if (input.alert) out.push('', `⚠️ ${input.alert}`);
   out.push('');
   out.push(`- Run: \`${meta.id}\` · ${formatDuration(elapsedMs)} · phase \`${meta.phase}\``);

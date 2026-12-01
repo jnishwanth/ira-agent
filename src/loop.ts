@@ -641,7 +641,7 @@ export class Orchestrator {
         // would eat the whole stop, and the session's creation would come out of it too (review, Nov 26).
         const times = splitFinalVerify(o.endsAt - Date.now(), cfg.budgets.finalizeGraceMs);
         if (!times) {
-          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
+          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now(), checkOk: check?.ok });
           return { ok: problems.length === 0, problems };
         }
         // The window's end may wait for a report_dod in flight (verdictHoldMs); the user's `ira stop --now` does not wait.
@@ -715,7 +715,7 @@ export class Orchestrator {
   /** One adversarial pass. Material findings (up to maxFixTasks) become fix tasks. Returns how many were queued. */
   private async redTeam(): Promise<number | 'server'> {
     const { ws, store, board, cfg, factory } = this.d;
-    store.update((m) => void (m.redTeam.ran = true)); // set first: a crash must not trigger a second pass
+    store.update((m) => void Object.assign(m.redTeam, { ran: true, reported: false })); // set first: a crash must not trigger a second pass
     let handle: RedTeamHandle | undefined;
     let created = false;
     try {
@@ -757,6 +757,7 @@ export class Orchestrator {
       ).added;
       store.update((m) => {
         m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
+        m.redTeam.reported = !!handle!.findings();
         m.redTeam.notChecked = handle!.notChecked?.() ?? [];
         m.redTeam.taskIds = added.map((t) => t.id);
       });
@@ -1166,6 +1167,10 @@ export class Orchestrator {
       await ws.commitWorkspace('ira: wrap-up');
     } catch (e: any) {
       this.event('warning', { warning: `wrap-up commit failed: ${e.message}` });
+    }
+    if (!store.meta.redTeam.ran) {
+      const why = !this.d.cfg.redTeam.enabled ? 'turned off' : status === 'completed' || reason === 'deadline reached' ? 'no time left' : 'the run ended before it';
+      store.update((m) => void (m.redTeam.skipped = why));
     }
     const meta = store.update({ status: status === 'completed' ? 'completed' : status === 'stopped' ? 'stopped' : 'failed', phase: 'done', endedAt: new Date().toISOString(), stopReason: reason });
     let commits: string[] = [];

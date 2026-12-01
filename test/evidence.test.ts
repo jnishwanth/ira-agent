@@ -247,8 +247,9 @@ test('a run whose searches got no answer says so right under its outcome', async
   try {
     assert.equal(await h.orch.run(), 'completed');
     const report = fs.readFileSync(h.store.paths.report, 'utf8').split('\n');
-    const outcome = report.findIndex((l) => /Declared complete|Objective met/.test(l));
-    assert.match(report[outcome + 2], /^⚠️ \*\*Web search answered none of 1 queries\*\* \(fetch failed\): findings rest on pages/);
+    const outcome = report.findIndex((l) => /declared complete by the planner/.test(l));
+    assert.match(report[outcome + 2], /^\*\*How it was checked:\*\*/);
+    assert.match(report[outcome + 4], /^⚠️ \*\*Web search answered none of 1 queries\*\* \(fetch failed\): findings rest on pages/);
     assert.ok(report.includes('- Web: 0 of 1 search queries answered, 0 pages read'));
     assert.match(report.join('\n'), /Trouble: web search down for 1 of 1 queries \(fetch failed\)/);
   } finally {

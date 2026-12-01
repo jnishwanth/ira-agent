@@ -446,7 +446,7 @@ test('graceful stop flag: finishes nothing new, writes RUN_REPORT.md, status sto
     assert.equal(h.store.meta.stopReason, 'stopped by user');
     assert.equal(h.board.get('t1')!.status, 'done', 'the running task was allowed to finish');
     assert.equal(h.board.get('t2')!.status, 'pending', 'no new task started');
-    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Stopped early/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\(ended after \w+, stopped by user/);
   } finally {
     h.cleanup();
   }

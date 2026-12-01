@@ -167,14 +167,14 @@ test('renderReport: section order, flagged assumptions first and de-duplicated, 
   const { meta, tasks } = sampleRun();
   const md = renderReport({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
 
-  const order = ['# Run report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
+  const order = ['# Run report', '1 of 2 criteria passed', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
   let at = -1;
   for (const s of order) {
     const i = md.indexOf(s);
     assert.ok(i > at, `"${s}" present and after the previous section`);
     at = i;
   }
-  assert.match(md, /⚠️ \*\*Partially met\*\*: 1\/2 done-criteria verified/);
+  assert.match(md, /⚠️ \*\*1 of 2 criteria passed the final check\*\*, 1 failed \(declared complete by the planner after 4h30m, 2 of 3 tasks done\)/);
   assert.match(md, /✅ Requests over the limit get HTTP 429/);
   assert.match(md, /❌ Limit is configurable via env/);
   assert.equal((md.match(/in-memory token bucket/gi) ?? []).length, 1, 'duplicate assumption (different case) listed once');
@@ -190,7 +190,7 @@ test('renderReport: stopped/failed outcomes and fresh-workspace review commands;
   const { meta } = sampleRun();
   const fresh = { ...meta, repoPath: undefined, baseSha: undefined, status: 'stopped' as const, stopReason: 'model server unreachable for 30m', dod: [], deliverables: [], redTeam: { findings: [], taskIds: [] } };
   const md = renderReport({ meta: fresh, tasks: [], commits: [] });
-  assert.match(md, /⏹ \*\*Stopped early\*\* — model server unreachable for 30m/);
+  assert.match(md, /no definition of done was recorded\*\* \(ended after 4h30m, model server unreachable for 30m\)/);
   assert.match(md, /None flagged\./);
   assert.match(md, /_No criteria recorded\._/);
   assert.match(md, /0 commits on/);
@@ -199,24 +199,69 @@ test('renderReport: stopped/failed outcomes and fresh-workspace review commands;
   assert.match(renderReport({ meta: { ...fresh, status: 'failed', stopReason: 'boom' }, tasks: [], commits: [] }), /❌ \*\*Run failed\*\* — boom/);
   assert.match(renderReport({ meta: { ...fresh, status: 'completed', stopReason: undefined }, tasks: [], commits: [] }), /no definition of done was recorded/);
 
-  const unchecked = { ...fresh, status: 'completed' as const, stopReason: undefined, dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'pass' as const }] };
-  assert.match(renderReport({ meta: unchecked, tasks: [], commits: [] }), /Declared complete\*\* by the planner\. 1\/2 done-criteria were independently verified/, 'unchecked is not "partially met"');
-  const oneFailed = { ...unchecked, dod: [...unchecked.dod, { id: 'd3', text: 'z', status: 'fail' as const }] };
-  assert.match(renderReport({ meta: oneFailed, tasks: [], commits: [] }), /Partially met\*\*: 1\/3 done-criteria verified, 1 failed/);
-  const allPass = { ...unchecked, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }] };
-  assert.match(renderReport({ meta: allPass, tasks: [], commits: [] }), /Objective met\*\* \(1\/1/);
+});
+
+type Status = 'pass' | 'fail' | 'unknown';
+const dod = (...s: Status[]) => s.map((status, i) => ({ id: `d${i + 1}`, text: `criterion ${i + 1}`, status }));
+const headline = (input: Partial<Parameters<typeof renderReport>[0]> & { dod?: Status[]; end?: Partial<ReturnType<typeof sampleRun>['meta']> }) => {
+  const { meta, tasks } = sampleRun();
+  const l = renderReport({ tasks, commits: [], ...input, meta: { ...meta, deliverables: [], redTeam: { findings: [], taskIds: [] }, ...(input.dod ? { dod: dod(...input.dod) } : {}), ...input.end } }).split('\n');
+  return { head: l[2], how: l[4] };
+};
+const deadline = { status: 'stopped' as const, stopReason: 'deadline reached' };
+
+test('the headline: a run whose criteria all passed is not "stopped early" because its deadline ended it', () => {
+  assert.equal(headline({ dod: ['pass', 'pass'], end: deadline }).head, '✅ **All 2 criteria passed the final check** (used its full time: 4h30m, 2 of 3 tasks done)');
+  assert.equal(headline({ dod: ['pass'], end: { status: 'completed' } }).head, '✅ **The one criterion passed the final check** (declared complete by the planner after 4h30m, 2 of 3 tasks done)');
+  assert.match(headline({ dod: ['pass', 'pass'], end: { status: 'stopped', stopReason: 'stopped by user' } }).head, /^✅ .*\(ended after 4h30m, stopped by user, 2 of 3 tasks done\)$/);
+});
+
+test('the headline: what is still open takes the tick away', () => {
+  assert.match(headline({ dod: ['pass', 'unknown'] }).head, /^❔ \*\*1 of 2 criteria passed the final check\*\*, 1 not checked \(/, 'unchecked is neither passed nor failed');
+  assert.match(headline({ dod: ['pass', 'unknown', 'fail'] }).head, /^⚠️ \*\*1 of 3 criteria passed the final check\*\*, 1 failed, 1 not checked \(/);
+  assert.match(headline({ dod: ['unknown', 'unknown'] }).head, /^❔ \*\*No criterion was checked\*\* \(/);
+  assert.match(headline({ dod: ['pass', 'pass'], missingDeliverables: ['a.md', 'b.md', 'c.md'] }).head, /^⚠️ \*\*All 2 criteria passed the final check\*\*, but `a\.md`, `b\.md` and 1 more were not written \(/);
+  const checked = { verdicts: 1, checkOk: false, stale: false };
+  assert.match(headline({ dod: ['pass', 'pass'], end: { check: 'npm test' }, checked }).head, /^⚠️ \*\*All 2 criteria passed the final check\*\*, but `npm test` fails \(/);
+  assert.match(headline({ dod: ['fail', 'fail'], end: { check: 'npm test' }, checked }).head, /^⚠️ \*\*0 of 2 criteria passed the final check\*\*, 2 failed; `npm test` fails \(/);
+  assert.match(headline({ dod: ['pass', 'pass'], end: { check: 'npm test' }, checked: { ...checked, checkOk: true } }).head, /^✅ /);
+  assert.doesNotMatch(headline({ dod: ['unknown', 'unknown'], end: { check: 'npm test' }, checked: { ...checked, stale: true } }).head, /fails/, 'it ran before the last merge');
+});
+
+test('how it was checked: who checked, the pages re-opened, the check command and the red team', () => {
+  const pages = { path: 'REPORT.md', cited: 65, reopened: 15 };
+  const c = { verdicts: 1, pages, checkOk: true, stale: false };
+  const how = (o: Parameters<typeof headline>[0]) => headline({ dod: ['pass', 'pass'], checked: c, ...o }).how;
+  const long = 'test -s REPORT.md && grep -qi repair REPORT.md && grep -qi thinking REPORT.md';
+  assert.equal(how({ end: { ...deadline, check: long, redTeam: { findings: [], taskIds: [], skipped: 'no time left' } } }), '**How it was checked:** by the same model that did the work. It re-opened 15 of the 65 pages `REPORT.md` cites. The check command passes. Red team: not run (no time left).');
+  assert.match(how({ checked: { ...c, pages: { ...pages, reopened: 0 } } }), /re-opened none of the 65 pages/);
+  assert.doesNotMatch(how({ checked: { ...c, pages: undefined } }), /re-opened/, 'code cites no pages');
+  assert.match(how({ end: { check: 'npm test' }, checked: { ...c, checkOk: undefined } }), /`npm test` was not run by a final check\./);
+  const none = how({ dod: ['unknown', 'unknown'], checked: { ...c, verdicts: 0 } });
+  assert.match(none, /no final check gave a verdict\. Red team: not run\.$/);
+  assert.doesNotMatch(none, /re-opened/, 'a check cut short vouches for nothing');
+  const stale = how({ dod: ['unknown', 'unknown'], end: { check: 'npm test' }, checked: { ...c, stale: true } });
+  assert.equal(stale, '**How it was checked:** work merged after the last final check, so what it found is shown as not checked. Red team: not run.');
+  assert.match(how({ checked: undefined }), /^\*\*How it was checked:\*\* by the same model that did the work\. Red team: not run\.$/, 'unreadable logs');
+  assert.ok(!headline({ dod: ['pass'], end: { status: 'running' } }).how?.includes('How it was checked'));
+  const rt = (r: object) => how({ end: { redTeam: { ran: true, findings: [], taskIds: [], ...r } } });
+  assert.match(rt({ reported: true }), /Red team: ran, found no problems\./);
+  assert.match(rt({ reported: false }), /Red team: ran, but did not report\./, 'no report is not a clean bill');
+  assert.match(rt({}), /Red team: ran, no findings recorded\./, 'runs from before it was recorded');
+  assert.match(rt({ stopped: true }), /Red team: stopped before it reported\./);
+  assert.match(rt({ reported: true, findings: ['x', 'y'], taskIds: ['t1', 't3'] }), /Red team: ran, 2 findings, 1 of 2 fix tasks done\./);
 });
 
 test('renderReport: a stopped run says what got done, and does not claim "0 met" when verification never ran', () => {
   const { meta, tasks } = sampleRun();
   const base = { ...meta, status: 'stopped' as const, stopReason: 'deadline reached', dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'unknown' as const }] };
   const never = renderReport({ meta: base, tasks, commits: [] });
-  assert.match(never, /⏹ \*\*Stopped early\*\* — deadline reached \(\d+\/\d+ tasks done.*; done-criteria not verified before the run ended\)/);
-  assert.ok(!/0\/2 done-criteria met/.test(never));
+  assert.match(never, /❔ \*\*No criterion was checked\*\* \(used its full time: 4h30m, 2 of 3 tasks done\)/);
+  assert.ok(!/0 of 2/.test(never));
   const some = renderReport({ meta: { ...base, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }, { id: 'd2', text: 'y', status: 'fail' as const }, { id: 'd3', text: 'z', status: 'unknown' as const }] }, tasks, commits: [] });
-  assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
+  assert.match(some, /1 of 3 criteria passed the final check\*\*, 1 failed, 1 not checked \(/);
   const open = renderReport({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
-  assert.match(open, /1 unfinished/);
+  assert.match(open, /2 of 4 tasks done/);
 });
 
 test('renderReport marks declared deliverable files that were never written', () => {
