@@ -1007,3 +1007,41 @@ test('a wrap-up that cannot check the new head (no time left) does not keep the 
     h.cleanup();
   }
 });
+
+test('wrap-up final verifier: the time its session takes to start comes out of checking, not out of the graceful stop', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    cfg: {
+      wrapUp: { reserveMinMs: 15_000, reserveFraction: 0, workerGraceMs: 4000, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 4000, finalVerifyMaxMs: 4000 },
+      budgets: { finalizeGraceMs: 1200 },
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('long job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'ready');
+      h.endsIn(15_050);
+      while (!agent.steers.length && !agent.aborted) await new Promise((r) => setTimeout(r, 5));
+      return done('wrapped up when told', { status: 'partial' });
+    },
+    finalVerifierStartMs: 1500,
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) await agent.idle(10_000); // checks until its budget ends
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      return { items: [{ id: 'd1', status: 'pass', evidence: 'out.txt exists' }, { id: 'd2', status: 'pass', evidence: 'says ready' }] };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'finalized and delivered: the budget ended before the window did');
+    assert.deepEqual(fv[0].items, ['d1:pass', 'd2:pass']);
+  } finally {
+    h.cleanup();
+  }
+});

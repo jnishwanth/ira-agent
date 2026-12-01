@@ -37,6 +37,8 @@ export interface HarnessOptions {
   finalVerifier?: FinalVerifierScript;
   /** Call the final-verifier script for every message, not only the first prompt (e.g. one that answers only when finalized). */
   finalVerifierHearsAll?: boolean;
+  /** How long creating the final verifier's session takes (a real one resolves the model, loads extensions, ...). */
+  finalVerifierStartMs?: number;
   /** Enables the red-team pass; omit to leave it disabled. */
   redTeam?: RedTeamScript;
   /** Enables the verifier; called once per verification. Omit to leave the verifier disabled. */
@@ -128,6 +130,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     async finalVerifier({ cwd, prompt }): Promise<FinalVerifierHandle> {
       h.finalPrompts.push(prompt);
       const call = h.finalPrompts.length;
+      if (o.finalVerifierStartMs) await new Promise((r) => setTimeout(r, o.finalVerifierStartMs));
       let report: DodReport | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt && !o.finalVerifierHearsAll) return;
