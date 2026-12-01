@@ -72,6 +72,12 @@ export interface Harness {
   redPrompts: string[];
   maxConcurrent: number;
   events(): any[];
+  /**
+   * Move the deadline to `ms` from now, in a run that counts as an hour old (so no share-of-the-run cap binds). A script
+   * calls it once what the test needs is running: the order of events then never depends on how long git took. Five
+   * tests with a fixed 2.4 s deadline failed whenever the CPU was starved (Dec 1), on every version.
+   */
+  endsIn(ms: number): void;
   cleanup(): void;
 }
 
@@ -84,7 +90,8 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   const meta0 = createRun({ home: tmp, objective: 'Test objective', deadline, workers: o.workers ?? 1, check: o.check, repoPath: o.repoPath });
   const { ws } = await Workspace.init({ runDir: meta0.runDir, slug: meta0.slug, objective: meta0.objective, repoPath: o.repoPath });
   const store = RunStore.open(meta0.runDir);
-  store.update({ branch: ws.branch, baseSha: ws.baseSha });
+  // The deadline counts from here: creating the workspace must not come out of a short one.
+  store.update({ branch: ws.branch, baseSha: ws.baseSha, ...(o.deadlineMs !== undefined ? { deadline: new Date(Date.now() + o.deadlineMs).toISOString() } : {}) });
   const board = new Board(cfg.maxAttempts);
   o.seed?.(board, store);
   const journal = new Journal(store.paths);
@@ -220,6 +227,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         return [];
       }
     },
+    endsIn: (ms) => void store.update({ startedAt: new Date(Date.now() - 3_600_000).toISOString(), deadline: new Date(Date.now() + ms).toISOString() }),
     cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }),
   };
 }

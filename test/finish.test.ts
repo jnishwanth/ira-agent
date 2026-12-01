@@ -310,12 +310,13 @@ test('the removed disposable worktrees leave no stray branches behind', async ()
 });
 
 test('wrap-up final verifier that ignores the steer still delivers when finalized; unchecked criteria and leftovers reach run.json and RUN_REPORT.md', async () => {
-  const h = await makeHarness({
+  const h: Harness = await makeHarness({
     workers: 1,
-    deadlineMs: 2400,
     cfg: {
-      wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 400, finalVerifyMaxMs: 400 },
-      budgets: { finalizeGraceMs: 150 },
+      // The window (3 s: 2 s of checking, a 1 s graceful stop) also pays for its checkout, which takes a while on a starved
+      // machine; the reserve is only an upper bound (the worker brings the deadline close, h.endsIn).
+      wrapUp: { reserveMinMs: 15_000, reserveFraction: 0, workerGraceMs: 4000, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 3000, finalVerifyMaxMs: 3000 },
+      budgets: { finalizeGraceMs: 1000 },
     },
     planner: (n, { board, store }) => {
       if (n === 1) {
@@ -325,13 +326,14 @@ test('wrap-up final verifier that ignores the steer still delivers when finalize
     },
     worker: async (_t, cwd, { agent }) => {
       write(cwd, 'out.txt', 'ready');
-      for (let i = 0; i < 1000 && !agent.steers.length; i++) await new Promise((r) => setTimeout(r, 5));
+      h.endsIn(15_050);
+      while (!agent.steers.length && !agent.aborted) await new Promise((r) => setTimeout(r, 5));
       return done('wrapped up when told', { status: 'partial' });
     },
     finalVerifierHearsAll: true,
     finalVerifier: async ({ text, prompt, agent }) => {
       if (text === prompt) {
-        await agent.idle(5_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
+        await agent.idle(10_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
         return 'no-report';
       }
       if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
