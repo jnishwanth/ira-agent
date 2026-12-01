@@ -59,6 +59,7 @@ export const BLOCK_REASONS = {
   budget: 'Your budget is exhausted.',
   policy: 'Blocked by IRA safety policy',
   outside: 'Writes are limited to your task workspace',
+  pdf: 'read shows only the raw bytes of a PDF',
 } as const;
 
 export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; state: GuardState } {
@@ -104,6 +105,9 @@ export function makeGuard(opts: GuardOptions): { extension: ExtensionFactory; st
           return block(tool, cmd, `${BLOCK_REASONS.outside} (${root}). This command would write ${target}, which is outside it.`);
         }
       }
+
+      // It "succeeds" with "%PDF-1.7 …", which a live run took for the content (Nov 16). Only where read_pdf exists (pdf.ts).
+      if (tool === 'read' && process.platform === 'darwin' && /\.pdf$/i.test(String(input.path ?? ''))) return block(tool, String(input.path), `${BLOCK_REASONS.pdf}. Use read_pdf instead.`);
 
       if (tool === 'write' || tool === 'edit') {
         const target = resolveForWrite(root, String(input.path ?? ''));

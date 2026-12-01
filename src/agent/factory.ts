@@ -3,6 +3,7 @@ import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
 import type { Role } from '../config.js';
 import { makeGuard, type GuardOptions } from './guard.js';
+import { pdfTools } from './pdf.js';
 import { PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT } from './run-agent.js';
 import type { PreflightFactory } from '../preflight.js';
 import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, workerSystem } from './prompts.js';
@@ -41,7 +42,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: workerSystem(env.cfg.finalVerify.enforceTraces),
         tools: WORKER_TOOLS,
-        customTools: [makeFinishTool(sink)],
+        customTools: [makeFinishTool(sink), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: true,
         name: `${task.id}-a${task.attempts}`,
@@ -63,7 +64,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: VERIFIER_SYSTEM,
         tools: VERIFIER_TOOLS,
-        customTools: [makeVerdictTool(sink)],
+        customTools: [makeVerdictTool(sink), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: false,
         name: `${task.id}-a${task.attempts}-verify`,
@@ -79,7 +80,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: FINAL_VERIFIER_SYSTEM,
         tools: INSPECTOR_TOOLS,
-        customTools: [makeDodTool(sink, guard.state)],
+        customTools: [makeDodTool(sink, guard.state), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: true,
         name: `final-verify-${Date.now()}`,
@@ -95,7 +96,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: REDTEAM_SYSTEM,
         tools: INSPECTOR_TOOLS,
-        customTools: [makeFindingsTool(sink)],
+        customTools: [makeFindingsTool(sink), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: true,
         name: `red-team-${Date.now()}`,
@@ -112,7 +113,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: PLANNER_SYSTEM,
         tools: PLANNER_TOOLS,
-        customTools: makePlannerTools(ctx),
+        customTools: [...makePlannerTools(ctx), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: false,
         name: `planner-${Date.now()}`,
@@ -132,7 +133,7 @@ export function piPreflightFactory(env: AgentEnv): PreflightFactory {
       cwd,
       systemPrompt: PREFLIGHT_SYSTEM,
       tools: PLANNER_TOOLS,
-      customTools: tools,
+      customTools: [...tools, ...pdfTools(cwd)],
       extensions: [guard.extension],
       web: false,
       name: 'preflight',
