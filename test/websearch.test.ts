@@ -63,6 +63,7 @@ test('searchGate: down stops a run unless allowed; rate limits and an unknown st
 });
 
 test('checkSearch asks the web extension itself, and never throws', async () => {
+  const loads = async () => undefined;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ext-'));
   const ext = (name: string, body?: string) => {
     fs.mkdirSync(path.join(dir, name));
@@ -70,13 +71,16 @@ test('checkSearch asks the web extension itself, and never throws', async () => 
     return path.join(dir, name, 'index.ts');
   };
   try {
-    assert.deepEqual(await checkSearch(ext('ok', 'export async function searchHealth(): Promise<object> { return { state: "ok", url: "http://s", ms: 3 }; }')), { state: 'ok', url: 'http://s', ms: 3 });
-    assert.equal((await checkSearch(ext('down', 'export const searchHealth = async () => ({ state: "failed", detail: "fetch failed (x)" });'))).detail, 'fetch failed (x)');
-    assert.deepEqual(await checkSearch(ext('old', 'export const searchOne = 1;')), { state: 'unknown', detail: 'this web extension has no search check' });
-    assert.equal((await checkSearch(ext('odd', 'export const searchHealth = async () => "fine";'))).state, 'unknown');
-    assert.deepEqual(await checkSearch(ext('throws', 'export const searchHealth = async () => { throw new Error("boom\\nmore"); };')), { state: 'unknown', detail: 'boom' });
-    assert.equal((await checkSearch(ext('none'))).state, 'unknown');
-    assert.equal((await checkSearch(ext('slow', 'export const searchHealth = ({ signal }) => new Promise((_r, reject) => signal.addEventListener("abort", () => reject(signal.reason)));'), 30)).state, 'unknown');
+    assert.deepEqual(await checkSearch(ext('ok', 'export async function searchHealth(): Promise<object> { return { state: "ok", url: "http://s", ms: 3 }; }'), loads), { state: 'ok', url: 'http://s', ms: 3 });
+    assert.equal((await checkSearch(ext('down', 'export const searchHealth = async () => ({ state: "failed", detail: "fetch failed (x)" });'), loads)).detail, 'fetch failed (x)');
+    assert.deepEqual(await checkSearch(ext('old', 'export const searchOne = 1;'), loads), { state: 'unknown', detail: 'this web extension has no search check' });
+    assert.equal((await checkSearch(ext('odd', 'export const searchHealth = async () => "fine";'), loads)).state, 'unknown');
+    assert.deepEqual(await checkSearch(ext('throws', 'export const searchHealth = async () => { throw new Error("boom\\nmore"); };'), loads), { state: 'unknown', detail: 'boom' });
+    assert.equal((await checkSearch(ext('none'), loads)).state, 'unknown');
+    const asked = 'export const searchHealth = async () => { throw new Error("searched"); };';
+    assert.deepEqual(await checkSearch(ext('noload', asked), async (e) => `no tools in ${path.basename(path.dirname(e))}`), { state: 'failed', detail: 'no tools in noload' }, 'without the tools it does not matter that search itself answers');
+    assert.equal((await checkSearch(ext('loadthrows', asked), async () => { throw new Error('odd'); })).state, 'unknown');
+    assert.equal((await checkSearch(ext('slow', 'export const searchHealth = ({ signal }) => new Promise((_r, reject) => signal.addEventListener("abort", () => reject(signal.reason)));'), loads, 30)).state, 'unknown');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

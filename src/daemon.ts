@@ -12,7 +12,7 @@ import { checkSearch, webExtensionHash } from './websearch.js';
 import { Workspace } from './workspace.js';
 import { piSessionFactory } from './agent/factory.js';
 import { loadProjectInstructions } from './agent/prompts.js';
-import { createAgentEnv } from './agent/session.js';
+import { createAgentEnv, webToolsProblem } from './agent/session.js';
 
 /** The unattended process: runs one run to completion. Returns the process exit code. */
 export async function runDaemon(runDir: string): Promise<number> {
@@ -61,7 +61,7 @@ export async function runDaemon(runDir: string): Promise<number> {
   // Checked here too, not only by the CLI: this is the process that will search. A run whose search is down goes on (the user
   // is gone, and not all work needs it), but the planner, the workers and the report say so.
   const evidence = new Evidence(`${store.paths.state}/evidence.json`);
-  const search = await checkSearch(cfg.webExtension);
+  const search = await checkSearch(cfg.webExtension, webToolsProblem);
   journal.event('search_check', { ...search });
   evidence.noteCheck(search);
   if (search.state === 'failed') journal.entry(`Web search is down: ${search.detail ?? 'no answer'}. The run starts without it; planner and workers are told.`);

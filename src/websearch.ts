@@ -53,12 +53,15 @@ export interface SearchCheck {
 }
 
 /**
- * Can this process search right now? Asked of the web extension, so it is the tools' own code and settings. Never throws.
- * Run by the CLI (the user is still there to fix it) and again by the daemon: search goes over the user's private network,
- * and the sandboxed, detached daemon is another process than the terminal that passed.
+ * Would a run started now have web search? First whether sessions get the web tools at all (`toolsProblem`:
+ * session.webToolsProblem, passed in because this module must not pull in pi), then whether search answers, asked of the web
+ * extension itself. Never throws. Run by the CLI (the user is still there to fix it) and again by the daemon: search goes over
+ * the user's private network, and the sandboxed, detached daemon is another process than the terminal that passed.
  */
-export async function checkSearch(webExtension: string, timeoutMs = 60_000): Promise<SearchCheck> {
+export async function checkSearch(webExtension: string, toolsProblem: (webExtension: string) => Promise<string | undefined>, timeoutMs = 60_000): Promise<SearchCheck> {
   try {
+    const problem = await toolsProblem(webExtension);
+    if (problem) return { state: 'failed', detail: problem };
     const mod = await import(pathToFileURL(path.join(path.dirname(webExtension), 'search.ts')).href);
     if (typeof mod.searchHealth !== 'function') return { state: 'unknown', detail: 'this web extension has no search check' };
     const h = await mod.searchHealth({ signal: AbortSignal.timeout(timeoutMs) });

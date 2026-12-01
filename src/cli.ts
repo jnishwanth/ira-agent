@@ -9,7 +9,7 @@ import { Journal, missingDeliverables, renderReport } from './journal.js';
 import { Evidence } from './evidence.js';
 import { persistBoard } from './loop.js';
 import { applyPlan, runPreflight, terminalIO } from './preflight.js';
-import { createAgentEnv } from './agent/session.js';
+import { createAgentEnv, webToolsProblem } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
@@ -94,7 +94,7 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const workers = o.workers ? Number(o.workers) : cfg.workers;
   if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error('--workers must be an integer 1-8');
   const repoPath = o.repo ? path.resolve(o.repo) : undefined;
-  const search = searchGate(await checkSearch(cfg.webExtension), !!o.allowNoSearch);
+  const search = searchGate(await checkSearch(cfg.webExtension, webToolsProblem), !!o.allowNoSearch);
   if (search.message) console.error(search.message);
   if (!search.start) return 1;
 
