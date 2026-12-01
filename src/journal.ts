@@ -145,8 +145,10 @@ function checkedLine({ meta, tasks, checked: c }: ReportInput): string | undefin
 }
 
 function answerLines(a: Answer): string[] {
-  if (a.text) return [`From \`${a.path}\`, "${a.heading}", word for word:`, '', ...a.text.split('\n').map((l) => `> ${l}`.trimEnd())];
-  if (a.heading) return [`In \`${a.path}\`, "${a.heading}" (${a.words!.toLocaleString('en-US')} words, too long to quote here).`];
+  if (a.text) {
+    const quote = [`From \`${a.path}\`, "${a.heading}", word for word:`, '', ...a.text.split('\n').map((l) => `> ${l}`.trimEnd())];
+    return a.cut ? [...quote, '', `It goes on in \`${a.path}\` (${a.words!.toLocaleString('en-US')} words in all).`] : quote;
+  }
   return [`\`${a.path}\` has no summary.${a.sections?.length ? ` Its sections: ${a.sections.join('; ')}.` : ''}`];
 }
 
@@ -216,9 +218,10 @@ function checkFirst(input: ReportInput, ranked: ReturnType<typeof byScore>): Gro
   const unverified = meta.finalVerify?.notChecked ?? [];
   add(unverified.length, `${plural(unverified.length, 'check')} the final verifier did not get to`, list('Not checked before verification had to stop:', unverified));
   const findings = openFindings(meta, tasks);
+  const unfinished = meta.redTeam.taskIds.filter((id) => !tasks.some((t) => t.id === id && t.status === 'done'));
   add(findings.length, plural(findings.length, 'open red-team finding'), [
     ...list('Red-team findings without a finished fix:', findings),
-    ...(meta.redTeam.taskIds.length ? ['', `Fix tasks: ${meta.redTeam.taskIds.join(', ')}${meta.redTeam.late ? ' (queued too late to run: not done)' : ''}`] : []),
+    ...(unfinished.length ? ['', `Fix tasks: ${unfinished.join(', ')}${meta.redTeam.late ? ' (queued too late to run: not done)' : ''}`] : []),
   ]);
   const untried = meta.redTeam.notChecked ?? [];
   add(untried.length, `${plural(untried.length, 'thing')} the red team did not get to`, list('Not tried before the red team had to stop:', untried));
@@ -248,9 +251,14 @@ function citationLines(meta: RunMeta): { unopened: number; lines: string[] } {
   };
 }
 
-/** An unknown criterion's text says what was not checked (and any earlier verdict), not observed proof. */
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
+
+/**
+ * An unknown criterion's text says what was not checked (and any earlier verdict), not observed proof. What is open is told
+ * whole: the verifier says what works first, and 26 of 32 failures were cut before they came to what does not (max 1,059).
+ */
 const criterion = (d: RunMeta['dod'][number], evidence: boolean) =>
-  `- ${ICON[d.status]} ${d.text}${evidence && d.evidence ? `\n  - ${d.status === 'unknown' ? 'note' : 'evidence'}: ${d.evidence.trim().replace(/\n/g, ' ').slice(0, 300)}` : ''}`;
+  `- ${ICON[d.status]} ${d.text}${evidence && d.evidence ? `\n  - ${d.status === 'unknown' ? 'note' : 'evidence'}: ${clip(d.evidence.trim().replace(/\n/g, ' '), d.status === 'pass' ? 300 : 3000)}` : ''}`;
 
 /**
  * The front page first (what happened, the answer, what to check, where the files are), then everything else. Its order
@@ -264,7 +272,7 @@ export function renderReport(input: ReportInput): string {
   const ranked = byScore(meta, workerNotes(tasks));
   const groups = checkFirst(input, ranked);
 
-  out.push(`# Run report: ${meta.objective.split('\n')[0].slice(0, 120)}`, '', outcomeLine(input));
+  out.push(`# Run report: ${clip(meta.objective.split('\n')[0], 120)}`, '', outcomeLine(input));
   const how = checkedLine(input);
   if (how) out.push('', how);
   if (input.alert) out.push('', `⚠️ ${input.alert}`);
@@ -307,7 +315,7 @@ export function renderReport(input: ReportInput): string {
   }
   out.push('```');
 
-  h('Details');
+  out.push('\n## Details');
   h('Definition of done', 3);
   if (meta.dod.length === 0) out.push('_No criteria recorded._');
   for (const d of meta.dod) out.push(d.status === 'pass' ? criterion(d, true) : `${criterion(d, false)} (see Open criteria)`);
@@ -321,7 +329,7 @@ export function renderReport(input: ReportInput): string {
       t.noAnswerFirst ? (t.noAnswerFirst.later ? `the summary at ${t.noAnswerFirst.later.atPct}%` : 'no summary up front') : '',
     ].filter(Boolean);
     out.push('', `**For its reader:** ${t.path} has ${parts.join(', ')} (at final verification).`);
-    for (const l of t.process.slice(0, 5)) out.push(`- ${l}`);
+    for (const l of t.process.slice(0, 5)) out.push(`- ${l.replace(/^[-*+]\s+/, '')}`);
   }
 
   const rest = ranked.notes.slice(ranked.front);
@@ -347,7 +355,7 @@ export function renderReport(input: ReportInput): string {
   if (settled.length) {
     h(`Red-team findings that were fixed (${settled.length})`, 3);
     for (const f of settled) out.push(`- ${f.trim()}`);
-    out.push('', `Fix tasks: ${meta.redTeam.taskIds.join(', ')}`);
+    out.push('', `Fix tasks: ${meta.redTeam.taskIds.filter((id) => tasks.some((t) => t.id === id && t.status === 'done')).join(', ')}`);
   }
 
   // Follow-ups workers reported. The planner may already have turned some into later tasks and the report cannot tell

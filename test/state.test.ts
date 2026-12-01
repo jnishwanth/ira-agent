@@ -385,6 +385,13 @@ test('the front page: open criteria before the answer, what to check after it, a
   assert.equal(md.split(left).length - 1, 1, 'a left-out edit is not listed again as a follow-up');
   assert.equal(md.split('npm test: ratelimit.test.ts 6 passing').length - 1, 1);
   assert.equal(md.split('**Citations:**').length - 1, 1, 'once');
+  assert.match(md, /- \[low\] Typo: in help\n\nFix tasks: t3\n/, 'not the fix task that finished');
+  assert.match(md, /- \[high\] Burst bypasses[^\n]*\n\nFix tasks: t1\n/);
+  const evidence = `What works. ${'x'.repeat(900)} What does not.`;
+  const told = (status: 'pass' | 'fail') => renderReport({ meta: { ...m, objective: 'o'.repeat(200), dod: [{ id: 'd1', text: 'c', status, evidence }] }, tasks: [], commits: [] });
+  assert.ok(told('fail').includes(evidence), 'a failure is told whole');
+  assert.match(told('pass'), /- evidence: What works\. x{287}…\n/);
+  assert.match(told('pass'), /^# Run report: o{119}…\n/);
   assert.ok(!md.includes('https://x.example/10'), 'ten, and how many more');
   const unchecked = renderReport({ meta: { ...m, dod: [{ ...m.dod[0] }, { ...m.dod[1], status: 'unknown' as const, evidence: 'not looked at' }] }, tasks: [], commits: [] });
   assert.match(unchecked, /## Open criteria \(1\)\n\n- ❔ Limit is configurable via env\n  - note: not looked at/);

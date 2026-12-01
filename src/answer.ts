@@ -12,15 +12,33 @@ export interface Answer {
   path: string;
   /** The summary section's heading. Undefined: the document has none, and `sections` lists what it does have. */
   heading?: string;
+  /** The section's length; `text` is its start if that is over MAX_WORDS. */
   words?: number;
-  /** Undefined with a heading: too long to quote. */
   text?: string;
+  cut?: boolean;
   sections?: string[];
 }
 
-// Not a cut: it only keeps a heading that took in most of the document from being quoted whole. 14 of 16 research reports
-// had a summary, a median of 388 words; the longest was 1,106.
-const MAX_WORDS = 1500;
+// Only for the front page (the user's choice, Dec 2): the document has the rest. 14 of 16 research reports had a summary of
+// 112-1,106 words (median 388); 6 of them are cut.
+const MAX_WORDS = 400;
+// A lead-in line before one long list item: cutting at whole paragraphs left 5-30 words of 6 reports.
+const MIN_WORDS = 150;
+
+/** The text's first lines, up to MAX_WORDS. Whole lines: half a list item or table row reads as a different claim. */
+function start(text: string): string {
+  const out: string[] = [];
+  let n = 0;
+  for (const l of text.split('\n')) {
+    const k = l.trim() ? l.trim().split(/\s+/).length : 0;
+    if (n >= MIN_WORDS && n + k > MAX_WORDS) break;
+    out.push(l);
+    n += k;
+  }
+  // Not ending on the heading or lead-in of what was cut ("Do in this order:").
+  while (out.length > 1 && /^\s*$|:\**\s*$|^\s*#{1,6}\s/.test(out.at(-1)!)) out.pop();
+  return out.join('\n').trim();
+}
 
 export function findAnswer(file: string, text: string): Answer {
   const { heads, top } = headings(text);
@@ -32,10 +50,11 @@ export function findAnswer(file: string, text: string): Answer {
   // "Overview" often only says what the document covers: taken when nothing better is there.
   const weak = (t: string) => !SUMMARY.test(t.replace(/\boverview\b/gi, ''));
   for (const h of [...summaries.filter((x) => !weak(x.title)), ...summaries.filter((x) => weak(x.title))]) {
-    const body = text.slice(h.end, heads.find((x) => x.at > h.at && x.level <= h.level)?.at ?? text.length).trim();
+    const body = text.slice(h.end, heads.find((x) => x.at > h.at && x.level <= h.level)?.at ?? text.length).trim().replace(/\s*\n(-{3,}|\*{3,}|_{3,})$/, ''); // a rule before the next section is not part of it
     if (!body) continue;
     const words = body.split(/\s+/).length;
-    return { path: file, heading: h.title, words, ...(words <= MAX_WORDS ? { text: body } : {}) };
+    const quoted = words > MAX_WORDS ? start(body) : body;
+    return { path: file, heading: h.title, words, text: quoted, ...(quoted.length < body.length ? { cut: true } : {}) };
   }
   return { path: file, sections: sections.map((h) => h.title) };
 }

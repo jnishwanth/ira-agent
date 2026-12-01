@@ -24,12 +24,20 @@ test('findAnswer: "Overview" only when nothing better is there; a section withou
   assert.equal(findAnswer('R.md', '# T\n\n## Summary\n\n## Recommendation\n\nDo it.').text, 'Do it.');
 });
 
-test('findAnswer: no summary lists the sections; one that takes in the whole document is pointed to, not quoted', () => {
+test('findAnswer: no summary lists the sections', () => {
   assert.deepEqual(findAnswer('R.md', '# Recommendation report\n\n## Setup\n\nx\n\n### Recommendation\n\ny\n\n## Repair\n\nz'), { path: 'R.md', sections: ['Setup', 'Repair'] }, 'neither the title nor a subsection');
   assert.deepEqual(findAnswer('R.md', 'Just text, no headings.'), { path: 'R.md', sections: [] });
-  const long = findAnswer('R.md', `# T\n\n## Summary\n\n${words(1501)}\n\n## B\n\nx`);
-  assert.deepEqual([long.heading, long.words, long.text], ['Summary', 1501, undefined]);
-  assert.equal(findAnswer('R.md', `# T\n\n## Summary\n\n${words(1500)}\n\n## B\n\nx`).text?.length, words(1500).length);
+});
+
+test('findAnswer: a long summary is cut for the front page, at a line end, never to a mere lead-in', () => {
+  const doc = (body: string) => findAnswer('R.md', `# T\n\n## Summary\n\n${body}\n\n---\n\n## B\n\nx`);
+  assert.deepEqual(doc(words(400)), { path: 'R.md', heading: 'Summary', words: 400, text: words(400) }, 'whole, and without the rule before the next section');
+  const items = Array.from({ length: 10 }, (_, i) => `${i + 1}. ${words(99)}`);
+  const long = doc(`Ranked:\n\n${items.join('\n')}`);
+  assert.deepEqual([long.words, long.cut, long.text], [1001, true, `Ranked:\n\n${items.slice(0, 3).join('\n')}`]);
+  assert.equal(doc(`Ranked:\n\n1. ${words(450)}\n2. ${words(50)}`).text, `Ranked:\n\n1. ${words(450)}`, 'one long line is better than a lead-in alone');
+  assert.equal(doc(`${words(300)}\n\n### Next\n\n**In this order:**\n\n1. ${words(200)}`).text, words(300), 'not a heading or a lead-in with nothing after it');
+  assert.equal(doc(words(500)).cut, undefined, 'nothing left to cut');
 });
 
 test('mainAnswer: the main deliverable if it is a document in the workspace; anything else is no answer, never an error', () => {
@@ -53,13 +61,13 @@ test('mainAnswer: the main deliverable if it is a document in the workspace; any
   }
 });
 
-test('the report quotes the answer, points to one too long to quote, and says when there is none', () => {
+test('the report quotes the answer, says where it goes on, and when there is none', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-answer-'));
   try {
     const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
     const section = (answer?: Parameters<typeof renderReport>[0]['answer']) => renderReport({ meta, tasks: [], commits: [], answer }).match(/## The answer\n\n([^]*?)\n\n## (?=[^#])/)?.[1];
     assert.equal(section({ path: 'REPORT.md', heading: 'TL;DR', words: 3, text: 'One.\n\n## Two\n| a |' }), 'From `REPORT.md`, "TL;DR", word for word:\n\n> One.\n>\n> ## Two\n> | a |', 'its headings stay inside the quote');
-    assert.equal(section({ path: 'REPORT.md', heading: 'Summary', words: 2340 }), 'In `REPORT.md`, "Summary" (2,340 words, too long to quote here).');
+    assert.match(section({ path: 'REPORT.md', heading: 'Summary', words: 2340, text: 'One.', cut: true })!, /> One\.\n\nIt goes on in `REPORT\.md` \(2,340 words in all\)\.$/);
     assert.equal(section({ path: 'REPORT.md', sections: ['Setup', 'Repair'] }), '`REPORT.md` has no summary. Its sections: Setup; Repair.');
     assert.equal(section({ path: 'REPORT.md', sections: [] }), '`REPORT.md` has no summary.');
     assert.equal(section(undefined), undefined, 'a code run has no such section');
