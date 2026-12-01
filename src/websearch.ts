@@ -91,7 +91,7 @@ export function searchGate(check: SearchCheck, allowNoSearch: boolean): { start:
 export function webExtensionHash(webExtension: string): string | undefined {
   try {
     const dir = path.dirname(webExtension);
-    const files = ['', 'arxiv'].flatMap((sub) => {
+    const files = ['', 'arxiv', 'convert'].flatMap((sub) => {
       const at = path.join(dir, sub);
       return fs.existsSync(at) ? fs.readdirSync(at).filter((f) => /\.(ts|mjs)$/.test(f) || f === 'package-lock.json').map((f) => path.join(sub, f)) : [];
     });
