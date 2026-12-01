@@ -53,6 +53,7 @@ export interface HarnessOptions {
   worker: WorkerScript;
   serverUp?: () => Promise<boolean>;
   waitServer?: LoopDeps['waitServer'];
+  rankNotes?: LoopDeps['rankNotes'];
   /** Pre-populate before run() (e.g. crash-recovery tests). */
   seed?: (board: Board, store: RunStore) => void;
 }
@@ -204,6 +205,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     factory,
     promptCtx: () => ({ meta: store.meta }),
     serverUp: o.serverUp ?? (async () => true),
+    rankNotes: o.rankNotes,
     waitServer: o.waitServer,
     tickMs: 5,
   });

@@ -47,6 +47,8 @@ export interface RunMeta {
   citations?: { cited: number; unopenedCount: number; unopened: string[]; primary?: { path: string; cited: number; unopenedCount: number; unopened: string[] } };
   /** Traces of IRA's process in the main deliverable at final verification (src/traces.ts); lists keep the first 10. */
   traces?: { path: string; processCount: number; process: string[]; files: string[]; noAnswerFirst?: { later?: { heading: string; atPct: number } } };
+  /** How much the result depends on a choice each worker note made (rank.ts), for ordering the report's notes. */
+  noteScores?: Array<{ text: string; score: number }>;
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

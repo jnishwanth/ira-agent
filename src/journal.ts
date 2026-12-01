@@ -174,12 +174,21 @@ interface Note {
 }
 
 /** What workers recorded under "assumptions", each once. */
-function workerNotes(tasks: Task[]): Note[] {
+export function workerNotes(tasks: Task[]): Note[] {
   const seen = new Set<string>();
   return tasks
     .flatMap((t) => (t.result?.assumptions ?? []).map((a) => ({ id: t.id, title: t.title, text: a.trim() })))
     .filter((n) => !seen.has(n.text.toLowerCase()) && seen.add(n.text.toLowerCase()));
 }
+
+/** Notes by their score, and how many of them go on the front page. Unranked unless every note has a score. */
+function byScore(meta: RunMeta, notes: Note[]): { notes: Note[]; front: number } {
+  const score = new Map((meta.noteScores ?? []).map((s) => [s.text, s.score]));
+  if (!notes.length || notes.some((n) => !score.has(n.text))) return { notes, front: 0 };
+  return { notes: [...notes].sort((a, b) => score.get(b.text)! - score.get(a.text)!), front: Math.ceil(notes.length / 2) };
+}
+
+const noteLine = (n: Note) => `${n.text}  _(${n.id}: ${n.title})_`;
 
 /** Findings without a done fix task. A fix task's title is the finding's, cut at 90 characters (Orchestrator.redTeam). */
 function openFindings(meta: RunMeta, tasks: Task[]): string[] {
@@ -195,7 +204,7 @@ interface Group {
 
 const list = (title: string, items: string[]) => [`**${title}**`, ...items.map((t) => `- ${t.trim().replace(/\n/g, ' ')}`)];
 
-function checkFirst(input: ReportInput, notes: Note[]): Group[] {
+function checkFirst(input: ReportInput, ranked: ReturnType<typeof byScore>): Group[] {
   const { meta, tasks } = input;
   const groups: Group[] = [];
   const add = (n: number, count: string, lines: string[]) => n > 0 && groups.push({ count, lines });
@@ -213,7 +222,10 @@ function checkFirst(input: ReportInput, notes: Note[]): Group[] {
   ]);
   const untried = meta.redTeam.notChecked ?? [];
   add(untried.length, `${plural(untried.length, 'thing')} the red team did not get to`, list('Not tried before the red team had to stop:', untried));
-  add(notes.length, plural(notes.length, 'note from workers', 'notes from workers'), [`**Notes from workers:** ${notes.length}, under Details. Guesses made instead of waiting for you, and gaps they ran into; overturn any that are wrong.`]);
+  const { notes, front } = ranked;
+  const what = 'guesses made instead of waiting for you, and gaps they ran into; overturn any that are wrong';
+  if (front) add(front, `${front} of ${plural(notes.length, 'note from workers', 'notes from workers')}`, list(`Notes from workers, likely decisions first (${front} of ${notes.length}${front < notes.length ? ', the rest under Details' : ''}): ${what}.`, notes.slice(0, front).map(noteLine)));
+  else add(notes.length, plural(notes.length, 'note from workers', 'notes from workers'), [`**Notes from workers:** ${notes.length}, under Details: ${what}.`]);
   return groups;
 }
 
@@ -249,8 +261,8 @@ export function renderReport(input: ReportInput): string {
   const elapsedMs = (meta.endedAt ? new Date(meta.endedAt) : (input.now ?? new Date())).getTime() - new Date(meta.startedAt).getTime();
   const out: string[] = [];
   const h = (s: string, level = 2) => out.push(`\n${'#'.repeat(level)} ${s}\n`);
-  const notes = workerNotes(tasks);
-  const groups = checkFirst(input, notes);
+  const ranked = byScore(meta, workerNotes(tasks));
+  const groups = checkFirst(input, ranked);
 
   out.push(`# Run report: ${meta.objective.split('\n')[0].slice(0, 120)}`, '', outcomeLine(input));
   const how = checkedLine(input);
@@ -312,9 +324,10 @@ export function renderReport(input: ReportInput): string {
     for (const l of t.process.slice(0, 5)) out.push(`- ${l}`);
   }
 
-  h(`Notes from workers (${notes.length})`, 3);
-  if (!notes.length) out.push('None.');
-  for (const n of notes) out.push(`- ${n.text}  _(${n.id}: ${n.title})_`);
+  const rest = ranked.notes.slice(ranked.front);
+  if (rest.length || !ranked.front) h(`Notes from workers (${rest.length}${ranked.front ? ' more' : ''})`, 3);
+  if (!ranked.notes.length) out.push('None.');
+  for (const n of rest) out.push(`- ${noteLine(n)}`);
 
   const failed = tasks.filter((t) => t.status === 'failed');
   const cancelled = tasks.filter((t) => t.status === 'cancelled');

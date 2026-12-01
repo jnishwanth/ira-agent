@@ -4,6 +4,7 @@ import { iraHome, loadConfig, resolveModel } from './config.js';
 import { readJson } from './fsutil.js';
 import { Journal } from './journal.js';
 import { Orchestrator, persistBoard } from './loop.js';
+import { scoreNotes } from './rank.js';
 import { RunStore } from './run.js';
 import { describeServer, isServerUp } from './server.js';
 import { sleepManager } from './sleep.js';
@@ -80,6 +81,8 @@ export async function runDaemon(runDir: string): Promise<number> {
       promptCtx: () => ({ meta: store.meta, projectInstructions }),
       serverUp: () => isServerUp(env.model.serverUrl),
       evidence,
+      // Only Splash has the endpoint (rank.ts).
+      rankNotes: 'server' in setup && setup.server.engine === 'splash' ? (notes, signal) => scoreNotes(env.model.serverUrl, env.model.id, notes, signal) : undefined,
     });
     const end = await orch.run();
     return end === 'failed' ? 1 : 0;

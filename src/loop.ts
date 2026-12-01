@@ -9,7 +9,7 @@ import { mainAnswer } from './answer.js';
 import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { conflictLines, Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
+import { conflictLines, Journal, journalEntryForTask, missingDeliverables, renderReport, workerNotes } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck, underTouches } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -90,7 +90,12 @@ export interface LoopDeps {
   tickMs?: number;
   /** Web evidence tracker (counts searches/pages actually opened). Optional: created in memory if absent. */
   evidence?: Evidence;
+  /** A score per note, by how much the result depends on a choice it made (rank.ts). Absent: notes stay in worker order. */
+  rankNotes?: (notes: string[], signal: AbortSignal) => Promise<number[]>;
 }
+
+/** The longest the report's notes may take to rank: ~0.5 s a note on Splash, and the largest run so far left 42. */
+const RANK_NOTES_MS = 30_000;
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
 
@@ -1137,6 +1142,28 @@ export class Orchestrator {
   }
 
   // ---------------------------------------------------------------------------------- wrap up
+  /** Scores the workers' notes for the report's order. Fails open: false leaves the report as it is. */
+  private async rankNotes(): Promise<boolean> {
+    const { store, board, rankNotes } = this.d;
+    const notes = workerNotes(board.all()).map((n) => n.text);
+    if (!rankNotes || notes.length < 2 || this.userStop.signal.aborted) return false;
+    const left = store.msUntilDeadline();
+    if (left < 2 * RANK_NOTES_MS) {
+      this.event('notes_rank_skipped', { leftMs: left });
+      return false;
+    }
+    const t0 = Date.now();
+    try {
+      const scores = await rankNotes(notes, AbortSignal.any([this.userStop.signal, AbortSignal.timeout(RANK_NOTES_MS)]));
+      store.update((m) => void (m.noteScores = notes.map((text, i) => ({ text, score: Math.round(scores[i] * 1000) / 1000 }))));
+      this.event('notes_ranked', { notes: notes.length, ms: Date.now() - t0 });
+      return true;
+    } catch (err: any) {
+      this.event('notes_rank_error', { error: String(err?.message ?? err), ms: Date.now() - t0 });
+      return false;
+    }
+  }
+
   private async wrapUp(status: RunEnd, reason?: string): Promise<RunEnd> {
     const { store, board, ws, journal } = this.d;
     store.update({ phase: 'wrap-up' });
@@ -1174,8 +1201,11 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), answer: mainAnswer(ws.wsDir, meta.deliverables), ...reportNumbers(store.paths.runDir) }));
+    const write = () => atomicWriteString(store.paths.report, renderReport({ meta: store.meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), answer: mainAnswer(ws.wsDir, meta.deliverables), ...reportNumbers(store.paths.runDir) }));
+    write();
     this.persist();
+    // A nicety after the report exists, so it can cost neither the report nor the deadline.
+    if (await this.rankNotes()) write();
     journal.event('run_end', { status, reason });
     return status;
   }
