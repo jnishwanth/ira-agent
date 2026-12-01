@@ -1852,9 +1852,9 @@ test('planAhead: a task waiting on a running one is not startable work; a ready 
         if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
       },
       worker: async (t, cwd, { agent }) => {
-        // Blocked: "slow" runs until the planner was asked ahead (or 15 s: a trigger that never fires fails below).
-        const over = () => (blocked ? seen.length >= 1 : h.events().some((e) => e.type === 'task_end' && e.id === 't1'));
-        for (const end = Date.now() + 15_000; t.title === 'slow' && !over() && !agent.aborted && Date.now() < end; ) await sleep(10);
+        // Tasks run until the call the test watches for was made (or 15 s: a trigger that never fires fails below).
+        const until = t.title === 'quick' ? 0 : t.title === 'after' && blocked ? 2 : 1;
+        for (const end = Date.now() + 15_000; seen.length < until && !agent.aborted && Date.now() < end; ) await sleep(10);
         write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
         return done(t.title);
       },
@@ -1864,7 +1864,9 @@ test('planAhead: a task waiting on a running one is not startable work; a ready 
       // Blocked: t1 ends while t3 waits for t2, so nothing can start: the planner is asked then (and again once t3 runs).
       // Not blocked: t3 starts the moment t1 ends, then runs alone with t2: asked only when nothing is ready.
       assert.ok(seen.every((r) => r.ready.length === 0), 'never while a task was ready to start');
-      if (blocked) assert.ok(seen.some((r) => r.running.includes('t2')), 'asked while t2 ran and t3 waited for it (the first version waited for t2 to end)');
+      // The first version waited for t2 to end; asking on every tick would add calls while t2 runs.
+      if (blocked) assert.deepEqual(seen.map((r) => r.running), [['t2'], ['t3']], 'once while t3 waited for t2, once while t3 ran');
+      else assert.deepEqual(seen[0]?.running, ['t2', 't3'], 'asked once t3, which was ready, had started');
     } finally {
       h.cleanup();
     }

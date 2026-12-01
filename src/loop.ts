@@ -138,6 +138,16 @@ export function splitFinalVerify(windowMs: number, stopMs: number): { budgetMs: 
   return { budgetMs: windowMs - stopMs, hardMs: windowMs };
 }
 
+/**
+ * How long the end of the wrap-up window may wait for a verdict being written: up to `marginMs`, but never into the last half
+ * of the margin before the deadline. Stopping the verifier, the commit and RUN_REPORT.md come after it, and a drain that ran
+ * long can leave the margin as all the time there is (review, Dec 1: the hold used all of it, and the rest ran past the
+ * deadline).
+ */
+export function verdictHoldMs(msUntilDeadline: number, hardMs: number, marginMs: number): number {
+  return Math.max(0, Math.min(marginMs, msUntilDeadline - hardMs - marginMs / 2));
+}
+
 export class Orchestrator {
   private readonly running = new Map<string, Promise<void>>();
   private planner?: Promise<void>;
@@ -614,10 +624,9 @@ export class Orchestrator {
           this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
           return { ok: problems.length === 0, problems };
         }
-        // The window's end may wait for a report_dod in flight, up to the margin kept free before the deadline; the user's
-        // `ira stop --now` does not wait.
+        // The window's end may wait for a report_dod in flight (verdictHoldMs); the user's `ira stop --now` does not wait.
         signal = this.userStop.signal;
-        heldStop = { signal: AbortSignal.timeout(times.hardMs), holdMs: cfg.wrapUp.finalVerifyMarginMs };
+        heldStop = { signal: AbortSignal.timeout(times.hardMs), holdMs: verdictHoldMs(store.msUntilDeadline(), times.hardMs, cfg.wrapUp.finalVerifyMarginMs) };
         wallClockMs = times.budgetMs;
       }
       const b = cfg.finalVerify.budgets;
