@@ -1,0 +1,69 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findAnswer, mainAnswer } from '../src/answer.js';
+import { renderReport } from '../src/journal.js';
+import { createRun } from '../src/run.js';
+
+const words = (n: number) => 'word '.repeat(n).trim();
+
+test('findAnswer: the summary section, whole and word for word, wherever it is', () => {
+  const body = 'Ranked by value:\n\n1. **Repair** first [1].\n2. Budgets.\n\n### Why\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```sh\n# not a heading\nrun\n```\n\nLast line.';
+  const doc = `# Recommendations for X\n\nScope.\n\n## 1. Setup\n\nText.\n\n### Recommendation\n\nOf one part.\n\n## Executive summary\n\n${body}\n\n## Sources\n\n[1] x\n`;
+  assert.deepEqual(findAnswer('REPORT.md', doc), { path: 'REPORT.md', heading: 'Executive summary', words: body.split(/\s+/).length, text: body });
+  assert.equal(findAnswer('R.md', `# T\n\n## TL;DR\n\nShort.`).text, 'Short.', 'the last section runs to the end');
+  assert.equal(findAnswer('R.md', `# Summary\n\nA.\n\n## Detail\n\nB.\n\n# Part two\n\nC.`).text, 'A.\n\n## Detail\n\nB.', 'several level-1 sections: none is the title');
+});
+
+test('findAnswer: "Overview" only when nothing better is there; a section without text is not an answer', () => {
+  assert.equal(findAnswer('R.md', '# T\n\n## Overview\n\nWhat this covers.\n\n## A\n\nx\n\n## Conclusions\n\nDo it.').text, 'Do it.');
+  assert.equal(findAnswer('R.md', '# T\n\n## Overview\n\nWhat this covers.\n\n## A\n\nx').text, 'What this covers.');
+  assert.equal(findAnswer('R.md', '# T\n\n## Overview and recommendations\n\nDo it.\n\n## Conclusions\n\nLater.').text, 'Do it.');
+  assert.equal(findAnswer('R.md', '# T\n\n## Summary\n\n## Recommendation\n\nDo it.').text, 'Do it.');
+});
+
+test('findAnswer: no summary lists the sections; one that takes in the whole document is pointed to, not quoted', () => {
+  assert.deepEqual(findAnswer('R.md', '# Recommendation report\n\n## Setup\n\nx\n\n### Recommendation\n\ny\n\n## Repair\n\nz'), { path: 'R.md', sections: ['Setup', 'Repair'] }, 'neither the title nor a subsection');
+  assert.deepEqual(findAnswer('R.md', 'Just text, no headings.'), { path: 'R.md', sections: [] });
+  const long = findAnswer('R.md', `# T\n\n## Summary\n\n${words(1501)}\n\n## B\n\nx`);
+  assert.deepEqual([long.heading, long.words, long.text], ['Summary', 1501, undefined]);
+  assert.equal(findAnswer('R.md', `# T\n\n## Summary\n\n${words(1500)}\n\n## B\n\nx`).text?.length, words(1500).length);
+});
+
+test('mainAnswer: the main deliverable if it is a document in the workspace; anything else is no answer, never an error', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-answer-'));
+  try {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(path.join(ws, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'REPORT.md'), '# T\n\n## Summary\n\nYes.\n');
+    fs.writeFileSync(path.join(ws, 'notes/a.md'), '# T\n\n## Summary\n\nNo.\n');
+    fs.writeFileSync(path.join(ws, 'a.ts'), '# T\n\n## Summary\n\nNo.\n');
+    fs.writeFileSync(path.join(dir, 'secret.md'), '# T\n\n## Summary\n\nSecret.\n');
+    fs.symlinkSync(path.join(dir, 'secret.md'), path.join(ws, 'link.md'));
+    assert.equal(mainAnswer(ws, ['notes/a.md', 'REPORT.md — the report'])?.text, 'Yes.', 'not the notes listed before it');
+    assert.equal(mainAnswer(ws, ['a.ts']), undefined);
+    assert.equal(mainAnswer(ws, ['gone.md']), undefined);
+    assert.equal(mainAnswer(ws, ['link.md']), undefined, 'a link out of the workspace');
+    assert.equal(mainAnswer(ws, []), undefined);
+    assert.equal(mainAnswer(path.join(dir, 'none'), ['REPORT.md']), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the report quotes the answer, points to one too long to quote, and says when there is none', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-answer-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    const section = (answer?: Parameters<typeof renderReport>[0]['answer']) => renderReport({ meta, tasks: [], commits: [], answer }).match(/## The answer\n\n([^]*?)\n\n## (?=[^#])/)?.[1];
+    assert.equal(section({ path: 'REPORT.md', heading: 'TL;DR', words: 3, text: 'One.\n\n## Two\n| a |' }), 'From `REPORT.md`, "TL;DR", word for word:\n\n> One.\n>\n> ## Two\n> | a |', 'its headings stay inside the quote');
+    assert.equal(section({ path: 'REPORT.md', heading: 'Summary', words: 2340 }), 'In `REPORT.md`, "Summary" (2,340 words, too long to quote here).');
+    assert.equal(section({ path: 'REPORT.md', sections: ['Setup', 'Repair'] }), '`REPORT.md` has no summary. Its sections: Setup; Repair.');
+    assert.equal(section({ path: 'REPORT.md', sections: [] }), '`REPORT.md` has no summary.');
+    assert.equal(section(undefined), undefined, 'a code run has no such section');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

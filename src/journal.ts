@@ -4,6 +4,7 @@ import { appendLine, formatDuration } from './fsutil.js';
 import { deliverablePath, type Task } from './board.js';
 import type { RunMeta, RunPaths } from './run.js';
 import type { CheckFacts } from './stats.js';
+import type { Answer } from './answer.js';
 
 /** Append-only logs: events.jsonl (machine), journal.md (human timeline), assumptions.md (flagged guesses). */
 export class Journal {
@@ -50,6 +51,8 @@ export interface ReportInput {
   health?: string[];
   /** What the run searched and read, in one line of the header (stats.webLine). */
   web?: string;
+  /** The main deliverable's own summary (answer.mainAnswer). */
+  answer?: Answer;
   /** How far the final checks went (stats.reportNumbers). */
   checked?: CheckFacts;
   /** A condition the whole run should be read under, right below the outcome (stats.searchAlert). */
@@ -139,6 +142,12 @@ function checkedLine({ meta, tasks, checked: c }: ReportInput): string | undefin
   return `**How it was checked:** ${parts.join(' ')}`;
 }
 
+function answerLines(a: Answer): string[] {
+  if (a.text) return [`From \`${a.path}\`, "${a.heading}", word for word:`, '', ...a.text.split('\n').map((l) => `> ${l}`.trimEnd())];
+  if (a.heading) return [`In \`${a.path}\`, "${a.heading}" (${a.words!.toLocaleString('en-US')} words, too long to quote here).`];
+  return [`\`${a.path}\` has no summary.${a.sections?.length ? ` Its sections: ${a.sections.join('; ')}.` : ''}`];
+}
+
 function notChecked(out: string[], items: string[] | undefined, label: string): void {
   if (!items?.length) return;
   out.push('', `**${label}:**`);
@@ -164,6 +173,11 @@ export function renderReport(input: ReportInput): string {
   out.push(`- Branch: \`${meta.branch}\`${meta.repoPath ? ` in \`${meta.repoPath}\`` : ''}`);
   out.push(`- Workspace: \`${meta.runDir}/ws\``);
   if (input.web) out.push(`- ${input.web}`);
+
+  if (input.answer) {
+    h('The answer');
+    out.push(...answerLines(input.answer));
+  }
 
   // 1. Flagged assumptions come first: these are decisions the agent made for you.
   const assumed = tasks.flatMap((t) => (t.result?.assumptions ?? []).map((a) => ({ id: t.id, title: t.title, text: a })));
