@@ -92,20 +92,26 @@ export function deliverablePath(text: string): string | undefined {
   return p && p !== '.' ? p : undefined;
 }
 
+// Lowercase `sources` only: Swift packages keep their code in Sources/.
+const NOTES_FOLDER = /^([Nn]otes?|[Rr]esearch|[Ss]cratch|sources)$/;
+
+/** Working notes by name: a notes-like folder, or a document or data file inside one (research/train.py is code). */
+function isNotes(p: string): boolean {
+  const parts = p.split('/');
+  const folders = /\.\w+$/.test(p) ? parts.slice(0, -1) : parts;
+  return folders.some((f) => NOTES_FOLDER.test(f)) && (folders.length === parts.length || /\.(md|markdown|txt|json|csv)$/i.test(p));
+}
+
 /**
  * The run's main deliverable: the first declared deliverable that names a file (a line of free text before it is skipped)
- * and is not a notes file, i.e. a document in a subdirectory that holds other declared documents (notes/a.md, notes/b.md).
- * The planner usually lists the report first, but A/B run 2026-11-26-1608 listed five notes files before REPORT.md: the
- * endgame took the first, which existed from minute 25, as the deliverable and never protected REPORT.md. Only documents
- * count as notes (src/a.js, src/b.js stay code), and files at the workspace root never do. If every one is a notes file,
- * the first.
+ * and is not working notes; if all are, the first. The planner usually lists the report first (set_plan asks for it), but
+ * A/B run 2026-11-26-1608 listed five notes files before REPORT.md: the endgame took the first, which existed from minute
+ * 25, as the deliverable and never protected REPORT.md. Notes go by name: a first rule that took any two documents in one
+ * folder for notes skipped docs/REPORT.md beside docs/appendix.md, and missed notes/a.md alone (review, Dec 1).
  */
 export function mainDeliverable(deliverables: string[] | undefined): string | undefined {
   const paths = (deliverables ?? []).map(deliverablePath).filter((p): p is string => p !== undefined);
-  const doc = (p: string) => /\.(md|markdown|txt)$/i.test(p);
-  const dir = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
-  const notes = (p: string) => doc(p) && dir(p) !== '' && paths.some((q) => q !== p && doc(q) && dir(q) === dir(p));
-  return paths.find((p) => !notes(p)) ?? paths[0];
+  return paths.find((p) => !isNotes(p)) ?? paths[0];
 }
 
 /** A review task with no touches only inspects: it changes nothing and conflicts with nothing. */

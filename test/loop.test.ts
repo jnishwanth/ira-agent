@@ -1837,12 +1837,13 @@ test('planAhead: a finished task with nothing pending and a task still running a
 
 test('planAhead: a task waiting on a running one is not startable work; a ready one is', async () => {
   for (const blocked of [true, false]) {
-    const seen: Array<{ ready: string[]; running: string[] }> = []; // the board at each plan-ahead call
+    const seen: Array<{ ready: string[]; running: string[]; why: string }> = []; // the board at each plan-ahead call
     const h: Harness = await makeHarness({
       workers: 2,
       cfg: { planAhead: true },
       planner: (n, { board, store, prompt }) => {
-        if (/Nothing is queued behind/.test(prompt)) seen.push({ ready: board.ready().map((t) => t.id), running: board.byStatus('running').map((t) => t.id) });
+        const why = /Nothing is queued behind|No queued task can start yet \(waiting on other tasks: [^)]*\)/.exec(prompt)?.[0];
+        if (why) seen.push({ ready: board.ready().map((t) => t.id), running: board.byStatus('running').map((t) => t.id), why });
         if (n === 1) {
           store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
           // t3 waits for t2 (blocked) or for nothing, but shares t1's files, so it starts only once t1 is done.
@@ -1866,6 +1867,7 @@ test('planAhead: a task waiting on a running one is not startable work; a ready 
       assert.ok(seen.every((r) => r.ready.length === 0), 'never while a task was ready to start');
       // The first version waited for t2 to end; asking on every tick would add calls while t2 runs.
       if (blocked) assert.deepEqual(seen.map((r) => r.running), [['t2'], ['t3']], 'once while t3 waited for t2, once while t3 ran');
+      if (blocked) assert.deepEqual(seen.map((r) => r.why), ['No queued task can start yet (waiting on other tasks: t3)', 'Nothing is queued behind'], 'the planner is told which it is');
       else assert.deepEqual(seen[0]?.running, ['t2', 't3'], 'asked once t3, which was ready, had started');
     } finally {
       h.cleanup();

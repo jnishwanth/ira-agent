@@ -773,8 +773,13 @@ export class Orchestrator {
     // Nothing READY, not nothing pending: a synthesis waiting on its research is pending nearly all run, so the first
     // version never fired (A/B run 2026-11-26-1326: 0 of 5 planner calls). Running on the board: a finished task stays in
     // this.running through its cleanup, and then nothing runs.
-    if (cfg.planAhead && this.finishedSincePlan > 0 && board.ready().length === 0 && board.byStatus('running').length > 0)
-      return `Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.${notes}`;
+    if (cfg.planAhead && this.finishedSincePlan > 0 && board.ready().length === 0 && board.byStatus('running').length > 0) {
+      // Say which it is: A/B run 2026-11-26-1608 was told nothing was queued while its synthesis was, and added research.
+      const waiting = board.byStatus('pending').map((t) => t.id);
+      return waiting.length > 0
+        ? `No queued task can start yet (waiting on other tasks: ${waiting.join(', ')}) and a worker will soon be free. Add only tasks that can start now and are worth doing before those; if there are none, leave the board as it is.${notes}`
+        : `Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.${notes}`;
+    }
     return undefined;
   }
 
