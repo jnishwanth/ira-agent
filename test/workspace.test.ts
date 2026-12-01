@@ -117,6 +117,97 @@ test('conflicting tasks: integrate reports files, aborts the rebase, leaves the 
   assert.match(fs.readFileSync(path.join(ws.wsDir, 'a.txt'), 'utf8'), /CHANGED-BY-T1/);
 });
 
+/** t1 is merged; t2 conflicts with it in every way one path can, and has files of its own. */
+async function conflicting(name: string) {
+  const repo = fixtureRepo(`repo-${name}`);
+  write(repo, 'gone-here.txt', 'base\n');
+  write(repo, 'gone-there.txt', 'base\n');
+  sh(repo, 'git add -A && git commit -q -m more && git config merge.ff only');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, `run-${name}`), slug: name, objective: 'x', repoPath: repo });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2');
+  for (const [d, who] of [[d1, 'T1'], [d2, 'T2']] as const) {
+    write(d, 'a.txt', `line1\n${who}\nline3\n`);
+    write(d, 'notes/ü [x].md', `${who}'s note\n`);
+    write(d, 'REPORT.md', `${who}'s report\n`);
+  }
+  fs.rmSync(path.join(d1, 'gone-there.txt'));
+  write(d2, 'gone-there.txt', 'T2 changed it\n');
+  write(d1, 'gone-here.txt', 'T1 changed it\n');
+  fs.rmSync(path.join(d2, 'gone-here.txt'));
+  write(d1, 'one.txt', 'T1 only\n');
+  write(d2, 'two.txt', 'T2 only\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  write(d2, 'b.txt', 'bee, changed by T2\n');
+  await ws.commitTask('t2', 'ira(t2): first commit');
+  write(d2, 'REPORT.md', "T2's report, finished\n");
+  const work = (await ws.commitTask('t2', 'ira(t2): the writer\n\nAssumption: kept'))!;
+  assert.equal((await ws.integrate('t1')).ok, true);
+  const read = (f: string) => (fs.existsSync(path.join(ws.wsDir, f)) ? fs.readFileSync(path.join(ws.wsDir, f), 'utf8').trim() : undefined);
+  return { ws, d2, work, read };
+}
+const CONFLICTS = ['REPORT.md', 'a.txt', 'gone-here.txt', 'gone-there.txt', 'notes/ü [x].md'];
+
+test('a settled conflict: the task keeps its declared files whole, the branch the others, and what did not conflict merges', async () => {
+  const { ws, work, read } = await conflicting('settle');
+  let asked: string[] = [];
+  const declared = (f: string) => ['REPORT.md', 'gone-here.txt'].includes(f);
+  const r = await ws.integrate('t2', { declared, replaceDeclared: true, accept: async (files) => ((asked = files), true) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.settled!.kept.sort(), ['REPORT.md', 'gone-here.txt']);
+  assert.deepEqual(r.settled!.dropped.sort(), ['a.txt', 'gone-there.txt', 'notes/ü [x].md']);
+  assert.equal(read('REPORT.md'), "T2's report, finished");
+  assert.equal(read('gone-here.txt'), undefined, 'a declared file it deleted stays deleted');
+  assert.match(read('a.txt')!, /T1/);
+  assert.equal(read('notes/ü [x].md'), "T1's note");
+  assert.equal(read('gone-there.txt'), undefined, 'the branch deleted it');
+  assert.equal(read('one.txt'), 'T1 only');
+  assert.equal(read('two.txt'), 'T2 only');
+  assert.equal(read('b.txt'), 'bee, changed by T2', 'also from an earlier commit of the task');
+  assert.deepEqual(asked.sort(), ['REPORT.md', 'b.txt', 'gone-here.txt', 'two.txt']);
+  assert.equal(sh(ws.wsDir, 'git log -1 --format=%B'), 'ira(t2): the writer\n\nAssumption: kept');
+  assert.equal(sh(ws.wsDir, 'git rev-list --merges --count HEAD'), '0');
+  assert.equal(sh(ws.wsDir, 'git status --porcelain'), '');
+  assert.notEqual(r.sha, work);
+});
+
+test('a conflict the rule cannot settle stays one, with the task worktree as it was', async () => {
+  const all = () => true;
+  const none = () => false;
+  const cases: Array<[string, Parameters<Workspace['integrate']>[1]]> = [
+    ['not-replaced', { declared: (f) => f === 'REPORT.md', replaceDeclared: false, accept: async () => true }],
+    ['refused', { declared: all, replaceDeclared: true, accept: async () => false }],
+    ['throws', { declared: none, replaceDeclared: true, accept: async () => { throw new Error('check'); } }],
+  ];
+  for (const [name, rule] of cases) {
+    const { ws, d2, work, read } = await conflicting(name);
+    const r = await ws.integrate('t2', { ...rule!, accept: (f) => (write(d2, 'left-by-the-check.txt', 'x'), rule!.accept(f)) });
+    assert.equal(r.ok, false, name);
+    assert.ok(r.conflict!.files.length > 0, name);
+    assert.equal(r.settled, undefined);
+    assert.equal(sh(d2, 'git rev-parse HEAD'), work, name);
+    assert.equal(sh(d2, 'git status --porcelain'), '', name);
+    assert.match(read('REPORT.md')!, /T1's report/, name);
+    assert.match(fs.readFileSync((await ws.savePatch('t2', 1))!, 'utf8'), /T2's report, finished/, name);
+  }
+});
+
+test('a task whose every edit would be dropped is still a conflict: there is nothing left to merge', async () => {
+  const repo = fixtureRepo('repo-nothing');
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-nothing'), slug: 'nothing', objective: 'x', repoPath: repo });
+  const d1 = await ws.createTaskWorktree('t1');
+  const d2 = await ws.createTaskWorktree('t2');
+  write(d1, 'a.txt', 'T1\n');
+  write(d2, 'a.txt', 'T2\n');
+  await ws.commitTask('t1', 'ira(t1)');
+  await ws.commitTask('t2', 'ira(t2)');
+  assert.equal((await ws.integrate('t1')).ok, true);
+  const head = await ws.head();
+  let asked = false;
+  const r = await ws.integrate('t2', { declared: () => false, replaceDeclared: true, accept: async () => (asked = true) });
+  assert.deepEqual([r.ok, asked, await ws.head()], [false, false, head]);
+});
+
 test('savePatch keeps a failed attempt\'s work (including new files) and returns undefined when empty', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-patch'), slug: 'patch', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

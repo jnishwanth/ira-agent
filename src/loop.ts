@@ -10,7 +10,7 @@ import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
 import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
 import type { RunStore } from './run.js';
-import { gateTask, runCheck } from './verify.js';
+import { gateTask, runCheck, underTouches } from './verify.js';
 import { Workspace } from './workspace.js';
 import { PLANNER_BOARD_TOOLS, PLANNER_TEXTS, runAgent, type AgentLike, type AgentRunResult, type RunBudgets } from './agent/run-agent.js';
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, type PromptContext } from './agent/prompts.js';
@@ -1037,7 +1037,32 @@ export class Orchestrator {
     const sha = await ws.commitTask(task.id, `ira(${task.id}): ${task.title}${trailers ? `\n\n${trailers}` : ''}`);
     let merged: string | undefined;
     if (sha) {
-      const ir = await ws.integrate(task.id);
+      let ir = await ws.integrate(task.id);
+      // No time for a retry (the run is stopping, as for a late verifier rejection, or the endgame told this task to finish):
+      // run 2026-12-01-2114's writer lost a finished, verified REPORT.md to a conflict in a note outside its touches, and its
+      // "retry" came after the deadline. So the task keeps its declared files, and the branch the others it conflicts in.
+      if (!ir.ok && (this.stopping || !this.timeForFixes() || soft?.aborted)) {
+        const patch = await ws.savePatch(task.id, task.attempts); // first: what is dropped below is then only there
+        ir = await ws.integrate(task.id, {
+          declared: (f) => task.touches.length === 0 || underTouches(f, task.touches),
+          replaceDeclared: res.status === 'done', // unfinished or rejected work does not replace what another task merged
+          accept: async (files) => (await gateTask(task, files, cwd, store.meta.check, this.d.check, ws.wsDir)).ok,
+        });
+        if (ir.settled) {
+          const { kept, dropped } = ir.settled;
+          const at = patch ? path.basename(patch) : 'no patch';
+          this.event('late_conflict', { id: task.id, kept, dropped, patch });
+          journal.entry(`${task.id} conflicted with work already on the branch and there was no time for a retry: ${[kept.length ? `took its version of ${kept.join(', ')}` : '', dropped.length ? `left out its edits to ${dropped.join(', ')}` : ''].filter(Boolean).join('; ')}. All of it is in attempts/${at}.`);
+          res = {
+            ...res,
+            followups: [
+              ...res.followups,
+              ...(dropped.length ? [`${task.id}'s edits to ${dropped.join(', ')} conflicted with another task's and were left out; they are in .ira/attempts/${at}.`] : []),
+              ...(kept.length ? [`${task.id} replaced the version of ${kept.join(', ')} another task had merged (still in the branch's history).`] : []),
+            ],
+          };
+        }
+      }
       if (!ir.ok) {
         const files = ir.conflict?.files.join(', ') ?? '?';
         // A conflict mostly reflects planning (overlapping tasks), not worker quality: the first two don't use up an attempt.

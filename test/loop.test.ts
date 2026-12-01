@@ -240,6 +240,134 @@ test('merge conflict between concurrent tasks: loser retries on the new base WIT
   }
 });
 
+/** t1 and t2 start together; t2 ends once t1 is merged. In a 5-min run there is never time for a retry (timeForFixes). */
+async function lateConflict(o: { t1: Record<string, string>; t2: Record<string, string>; touches?: string[]; end?: 'done' | 'partial' | 'no-result'; check?: string; rejected?: boolean; deadlineMs?: number }) {
+  const h: Harness = await makeHarness({
+    workers: 2,
+    deadlineMs: o.deadlineMs ?? 5 * 60_000,
+    check: o.check,
+    cfg: { maxAttempts: 1 },
+    planner: (n, { board, store }) => {
+      if (n > 1) return { declare: 'ok' };
+      store.update({ dod: TEST_PLAN.dod });
+      board.add([task('research', { touches: ['notes/a.md'] }), task('write the report', { touches: o.touches ?? ['REPORT.md'] })]);
+    },
+    worker: async (t, cwd) => {
+      for (const [f, text] of Object.entries(t.id === 't1' ? o.t1 : o.t2)) write(cwd, f, text);
+      if (t.id === 't1') return done();
+      if (h.workerPrompts.get('t2')!.length > 1) return done('redone', { status: 'failed' }); // a retry must not be needed
+      while (h.board.get('t1')!.status !== 'done') await sleep(5);
+      return o.end === 'no-result' ? 'no-result' : done('wrote it', { status: o.end ?? 'done' });
+    },
+    verifier: (t) => (t.id === 't2' && o.rejected ? { pass: false, issues: ['thin'] } : { pass: true }),
+  });
+  await h.orch.run();
+  const read = (f: string) => (fs.existsSync(path.join(h.ws.wsDir, f)) ? fs.readFileSync(path.join(h.ws.wsDir, f), 'utf8') : undefined);
+  return { h, read, t2: outcomes(h).filter((x) => x.startsWith('t2')), late: h.events().find((e) => e.type === 'late_conflict'), report: () => fs.readFileSync(h.store.paths.report, 'utf8') };
+}
+
+test('a late merge conflict does not cost the report: the writer keeps its declared file, the branch the note, the patch has both', async () => {
+  // Run 2026-12-01-2114: a verified REPORT.md, lost to a conflict in a note outside the writer's touches.
+  const { h, read, t2, late, report } = await lateConflict({ t1: { 'notes/a.md': 'the researcher' }, t2: { 'REPORT.md': 'the report', 'notes/a.md': 'the writer', 'notes/new.md': 'extra' } });
+  try {
+    assert.deepEqual(t2, ['t2:done']);
+    assert.equal(read('REPORT.md'), 'the report');
+    assert.equal(read('notes/a.md'), 'the researcher');
+    assert.equal(read('notes/new.md'), 'extra', 'outside its touches, but nothing to conflict with');
+    assert.deepEqual([late.id, late.kept, late.dropped], ['t2', [], ['notes/a.md']]);
+    assert.match(fs.readFileSync(h.ws.patchPath('t2', 1), 'utf8'), /the report[\s\S]*the writer/);
+    assert.equal(h.board.get('t2')!.result!.status, 'done');
+    assert.match(report(), /t2's edits to notes\/a\.md conflicted with another task's and were left out; they are in \.ira\/attempts\/t2-a1\.patch/);
+    assert.match(fs.readFileSync(h.store.paths.journal, 'utf8'), /t2 conflicted with work already on the branch and there was no time for a retry: left out its edits to notes\/a\.md\. All of it is in attempts\/t2-a1\.patch/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a late conflict: accepted work replaces its declared file; unfinished or rejected work does not, but still merges past others', async () => {
+  const both = { t1: { 'notes/a.md': 'a', 'REPORT.md': 'strayed here' }, t2: { 'REPORT.md': 'the report' } };
+  const accepted = await lateConflict(both);
+  try {
+    assert.deepEqual(accepted.t2, ['t2:done']);
+    assert.equal(accepted.read('REPORT.md'), 'the report');
+    assert.deepEqual([accepted.late.kept, accepted.late.dropped], [['REPORT.md'], []]);
+    assert.match(accepted.report(), /t2 replaced the version of REPORT\.md another task had merged \(still in the branch's history\)/);
+  } finally {
+    accepted.h.cleanup();
+  }
+  for (const o of [{ end: 'partial' as const }, { end: 'no-result' as const }, { rejected: true }]) {
+    const no = await lateConflict({ ...both, ...o });
+    try {
+      assert.equal(no.read('REPORT.md'), 'strayed here', JSON.stringify(o));
+      assert.equal(no.t2[0], 't2:retry');
+      assert.equal(no.late, undefined);
+      assert.match(fs.readFileSync(no.h.ws.patchPath('t2', 1), 'utf8'), /the report/);
+    } finally {
+      no.h.cleanup();
+    }
+    const note = await lateConflict({ t1: { 'notes/a.md': 'the researcher' }, t2: { 'REPORT.md': 'as far as it got', 'notes/a.md': 'the writer' }, ...o });
+    try {
+      assert.deepEqual(note.t2, ['t2:done']);
+      assert.equal(note.read('REPORT.md'), 'as far as it got');
+      assert.equal(note.read('notes/a.md'), 'the researcher');
+      assert.equal(note.h.board.get('t2')!.result!.status, 'partial');
+    } finally {
+      note.h.cleanup();
+    }
+  }
+});
+
+test('a late conflict is settled only if what is left still passes the check, and only when a retry cannot come', async () => {
+  const work = { t1: { 'lib.txt': 'v1' }, t2: { 'uses-v2.txt': 'x', 'lib.txt': 'v2' }, touches: ['uses-v2.txt'], check: '! test -e uses-v2.txt || grep -q v2 lib.txt' };
+  const broken = await lateConflict(work);
+  try {
+    assert.equal(broken.t2[0], 't2:retry');
+    assert.equal(broken.read('uses-v2.txt'), undefined, 'without its edit to lib.txt it would break the check');
+    assert.equal(broken.read('lib.txt'), 'v1');
+    assert.match(fs.readFileSync(broken.h.ws.patchPath('t2', 1), 'utf8'), /v2/);
+  } finally {
+    broken.h.cleanup();
+  }
+  const early = await lateConflict({ t1: { 'notes/a.md': 'the researcher' }, t2: { 'REPORT.md': 'the report', 'notes/a.md': 'the writer' }, deadlineMs: 3_600_000 });
+  try {
+    assert.equal(early.t2[0], 't2:retry', 'with time left the worker merges both versions itself');
+    assert.equal(early.late, undefined);
+  } finally {
+    early.h.cleanup();
+  }
+});
+
+test('a task the endgame told to finish gets no retry either: its conflict is settled although time is left', async () => {
+  const h: Harness = await makeHarness({
+    workers: 2,
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 3_600_000, endgameFraction: 0, endgameMaxMs: 3_600_000 } },
+    planner: (n, { board, store }) => {
+      if (n > 1) return { declare: 'ok' };
+      store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
+      board.add([task('research a', { touches: ['notes/a.md'] }), task('research b', { touches: ['notes/b.md'] }), task('synthesis', { touches: ['REPORT.md'], deps: ['t1', 't2'] })]);
+    },
+    worker: async (t, cwd, { agent }) => {
+      if (t.id === 't3') return write(cwd, 'REPORT.md', 'report'), done();
+      write(cwd, 'notes/shared.md', t.id);
+      if (t.id === 't1') return done();
+      write(cwd, 'notes/b.md', 'b');
+      while (h.board.get('t1')!.status !== 'done') await sleep(5);
+      h.endsIn(25 * 60_000); // inside the endgame (0.3 × 85 min), with well over 10 min left
+      while (!agent.steers.length) await sleep(5);
+      return done('saved what I had', { status: 'partial' });
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h).filter((x) => x.startsWith('t2')), ['t2:done']);
+    assert.equal(fs.readFileSync(path.join(h.ws.wsDir, 'notes/shared.md'), 'utf8'), 't1');
+    assert.equal(fs.readFileSync(path.join(h.ws.wsDir, 'notes/b.md'), 'utf8'), 'b');
+    assert.deepEqual(h.events().find((e) => e.type === 'late_conflict')?.dropped, ['notes/shared.md']);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('server outage: task is requeued WITHOUT consuming an attempt, loop pauses, resumes, completes', async () => {
   let outage = true;
   let waited = 0;

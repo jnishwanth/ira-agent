@@ -60,6 +60,18 @@ export interface IntegrateResult {
   /** Rebase conflict: the task worktree is left clean (rebase aborted) so the worker can be resumed. */
   conflict?: { files: string[] };
   sha?: string;
+  /** The conflict was settled by a ConflictRule: conflicting files that took the task's version, and those that kept the branch's. */
+  settled?: { kept: string[]; dropped: string[] };
+}
+
+/** How to settle a conflict when no retry can come: the alternative is that nothing of the work reaches the branch. */
+export interface ConflictRule {
+  /** Files the task declared it writes: its version wins, whole (mixed hunks would be a text nobody wrote or checked). */
+  declared: (file: string) => boolean;
+  /** May a declared file replace what the branch has? If not, a conflict in one stays a conflict. */
+  replaceDeclared: boolean;
+  /** What is left is not what was checked: is it still good? `files`: what it changes on the run branch. */
+  accept: (files: string[]) => Promise<boolean>;
 }
 
 export class Workspace {
@@ -282,20 +294,64 @@ export class Workspace {
 
   /**
    * Rebase the task branch onto the run branch and fast-forward the run branch to it.
-   * Serialized: only one integration at a time. On conflict the rebase is aborted and the files are reported.
+   * Serialized: only one integration at a time. On conflict the rebase is aborted and the files are reported, unless `rule`
+   * settles it. Save the patch before passing one: what the rule drops is then only there.
    */
-  integrate(taskId: string): Promise<IntegrateResult> {
+  integrate(taskId: string, rule?: ConflictRule): Promise<IntegrateResult> {
     return this.mergeLock.run(async () => {
       const dir = this.taskDir(taskId);
       const rebase = await git(dir, ['rebase', this.branch], { allowFail: true });
       if (!rebase.ok) {
         const files = (await git(dir, ['diff', '--name-only', '--diff-filter=U'], { allowFail: true })).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
         await git(dir, ['rebase', '--abort'], { allowFail: true });
-        return { ok: false, conflict: { files } };
+        const settled = rule && (await this.settleConflict(dir, rule));
+        if (!settled) return { ok: false, conflict: { files } };
+        await git(this.wsDir, ['merge', '--ff-only', '-q', this.taskBranch(taskId)]);
+        return { ok: true, sha: await this.head(), settled };
       }
       await git(this.wsDir, ['merge', '--ff-only', '-q', this.taskBranch(taskId)]);
       return { ok: true, sha: await this.head() };
     });
+  }
+
+  /**
+   * The task's work as one commit on top of the run branch, with conflicting files settled by the rule. Squashed, not rebased:
+   * a rebase stops at each commit's conflict, and the rule needs all of them. Undefined, with the worktree as it was, when the
+   * rule does not allow it, nothing is left, or git will not have it.
+   */
+  private async settleConflict(dir: string, rule: ConflictRule): Promise<{ kept: string[]; dropped: string[] } | undefined> {
+    const work = (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim();
+    const names = (out: string) => out.split('\0').filter(Boolean);
+    try {
+      await git(dir, ['reset', '-q', '--hard', this.branch]);
+      // no-renames: a conflict is then about one path, which the rule can judge. The settings undo a user's own (ff=only refuses).
+      const merge = await git(dir, ['-c', 'merge.ff=true', '-c', 'rerere.enabled=false', 'merge', '-q', '--squash', '-X', 'no-renames', work], { allowFail: true });
+      const unmerged = names((await git(dir, ['diff', '-z', '--name-only', '--diff-filter=U'])).stdout);
+      const kept = unmerged.filter(rule.declared);
+      const dropped = unmerged.filter((f) => !rule.declared(f));
+      const allowed = (merge.ok || unmerged.length > 0) && (kept.length === 0 || rule.replaceDeclared);
+      if (allowed) {
+        for (const f of unmerged) {
+          const mine = rule.declared(f);
+          const stages = (await git(dir, ['--literal-pathspecs', 'ls-files', '-u', '-z', '--', f])).stdout;
+          // Stage 2 is the branch's version, 3 the task's; without one, that side deleted the file.
+          if (new RegExp(`^\\d+ [0-9a-f]+ ${mine ? 3 : 2}\\t`, 'm').test(stages.replaceAll('\0', '\n'))) {
+            await git(dir, ['--literal-pathspecs', 'checkout', '-q', mine ? '--theirs' : '--ours', '--', f]);
+            await git(dir, ['--literal-pathspecs', 'add', '--', f]);
+          } else await git(dir, ['--literal-pathspecs', 'rm', '-q', '-f', '--', f]);
+        }
+        const files = names((await git(dir, ['diff', '-z', '--cached', '--no-renames', '--name-only', this.branch])).stdout);
+        if (files.length > 0) {
+          await git(dir, ['commit', '-q', '-C', work]);
+          if (await rule.accept(files)) return { kept, dropped };
+        }
+      }
+    } catch {
+      // back to the conflict it was
+    }
+    await git(dir, ['reset', '-q', '--hard', work]);
+    await git(dir, ['clean', '-fdq']);
+    return undefined;
   }
 
   /** Commit anything left uncommitted in the run workspace (e.g. files the daemon itself wrote). */
