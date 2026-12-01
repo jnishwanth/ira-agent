@@ -35,15 +35,20 @@ export interface RunMeta {
   dod: DodItem[];
   /**
    * `stopped`: the user stopped the run before the red team reported, so `findings` is not a clean bill. `late`: its
-   * material findings came too late to fix, and their fix tasks never started.
+   * material findings came too late to fix, and their fix tasks never started. `reported`: it delivered its findings, so
+   * none means it found none. `skipped`: why it did not run. `fixes`: the fix task of each finding, if it got one.
    */
-  redTeam: { ran?: boolean; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  redTeam: { ran?: boolean; reported?: boolean; skipped?: string; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; fixes?: Array<string | null>; notChecked?: string[] };
+  /** The branch head the done-criteria verdicts are about: kept here, so a resumed run still knows when they are out of date. */
+  verdictHead?: string;
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */
   finalVerify?: { notChecked: string[] };
   /** At the last final verification: URLs cited in the deliverables, how many no web_fetch in the run opened, and the first 30. */
   citations?: { cited: number; unopenedCount: number; unopened: string[]; primary?: { path: string; cited: number; unopenedCount: number; unopened: string[] } };
   /** Traces of IRA's process in the main deliverable at final verification (src/traces.ts); lists keep the first 10. */
   traces?: { path: string; processCount: number; process: string[]; files: string[]; noAnswerFirst?: { later?: { heading: string; atPct: number } } };
+  /** How much the result depends on a choice each worker note made (rank.ts), for ordering the report's notes. */
+  noteScores?: Array<{ text: string; score: number }>;
   tokens: { input: number; output: number };
   consecutiveFailures: number;
   stopReason?: string;

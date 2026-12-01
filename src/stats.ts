@@ -13,6 +13,7 @@ import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
 import { bashWrites, fetchedUrls, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
+import type { LateConflict } from './journal.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 import { SEARCH_STATES, queryOutcomes, searchAnswered, searchTotal, type SearchCounts } from './websearch.js';
 
@@ -128,6 +129,20 @@ export interface RoleStats extends Omit<
   thinkingCap?: { turns: number; atCap: number; overCap: number };
 }
 
+/**
+ * How far the final verifier went, for the line under the report's headline. "6/6 verified" is the same model's word, and
+ * over 16 research runs (Nov 23-26) it re-opened a median of 8.5 of the 61.5 pages the report cites.
+ */
+export interface CheckFacts {
+  /** Pages the main deliverable cites, and how many of them a final check opened itself. */
+  pages?: { path: string; cited: number; reopened: number };
+  /** The run-level check command, the last time a final check ran it, and whether work merged since. */
+  checkOk?: boolean;
+  checkStale?: boolean;
+  /** Work merged after the last verdict. */
+  stale: boolean;
+}
+
 export interface RunStats {
   id: string;
   objective: string;
@@ -156,6 +171,9 @@ export interface RunStats {
   dod: { pass: number; fail: number; unknown: number };
   /** Final verification rounds, how many delivered a verdict, and how many were skipped for lack of time. */
   finalVerify: { rounds: number; verdicts: number; skipped: number };
+  /** How far the final checks went (absent in a RunStats from before it was counted, a saved --json). */
+  checked?: CheckFacts;
+  conflicts?: LateConflict[];
   /**
    * URLs cited in the deliverables, and how many of them web_fetch actually opened during the run (A: 43/44, B: 49/51,
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
@@ -738,6 +756,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const roles: Partial<Record<StatsRole, RoleStats>> = {};
   const spans: Array<Span & { role: StatsRole }> = [];
   const opened = new Set<string>();
+  const reopened = new Set<string>(); // by a final verifier
   const turnThinking: Partial<Record<StatsRole, number[]>> = {};
   for (const folder of entries(p.sessions, true)) {
     const role = roleOf.get(folder) ?? roleFromFolder(folder);
@@ -745,6 +764,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
       const s = readSession(lines(path.join(p.sessions, folder, file)));
       spans.push(...s.spans.map((t) => ({ ...t, role })));
       for (const u of s.openedUrls) opened.add(u);
+      if (role === 'finalverify') for (const u of s.openedUrls) reopened.add(u);
       (turnThinking[role] ??= []).push(...s.turnThinking);
       addTo((roles[role] ??= emptyRole()), s);
       addTo(total, s);
@@ -807,6 +827,17 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const citations = cited.length
     ? { cited: cited.length, opened: cited.filter((u) => opened.has(u)).length, ...(mainCited.length ? { primary: { path: primaryPath!, cited: mainCited.length, opened: mainCited.filter((u) => opened.has(u)).length } } : {}) }
     : undefined;
+  // What the main deliverable cites: its claims are what the headline vouches for, not the notes' search results.
+  const checkedUrls = mainCited.length ? mainCited : primaryPath && (meta.deliverables?.length ?? 0) === 1 ? cited : [];
+  const lastAt = (type: string) => events.findLastIndex((e) => e.type === type);
+  // Runs from before `final_check` recorded the result only with the verdict.
+  const checkAt = Math.max(lastAt('final_check'), events.findLastIndex((e) => e.type === 'final_verify' && typeof e.checkOk === 'boolean'));
+  const check = events[checkAt];
+  const checked: CheckFacts = {
+    ...(checkedUrls.length ? { pages: { path: primaryPath!, cited: checkedUrls.length, reopened: checkedUrls.filter((u) => reopened.has(u)).length } } : {}),
+    ...(check ? { checkOk: !!(check.ok ?? check.checkOk), checkStale: events.slice(checkAt).some((e) => e.type === 'task_end' && e.outcome === 'done' && e.commit) } : {}),
+    stale: lastAt('verdicts_stale') > lastAt('final_verify'),
+  };
   const dod = { pass: 0, fail: 0, unknown: 0 };
   for (const d of meta.dod ?? []) dod[d.status === 'pass' || d.status === 'fail' ? d.status : 'unknown']++;
 
@@ -864,6 +895,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     incidents: incidents(events, ts(events.at(-1) ?? {})),
     dod,
     finalVerify,
+    checked,
+    conflicts: events.filter((e) => e.type === 'late_conflict').map((e) => ({ id: e.id, kept: e.kept ?? [], dropped: e.dropped ?? [], patch: e.patch })),
     slots,
     citations,
     primary,
@@ -1187,13 +1220,14 @@ export function healthLines(s: RunStats): string[] {
 }
 
 /**
- * What RUN_REPORT.md takes from the logs: its health lines, the header's web line and the warning on top. Fails open: whatever is
+ * What RUN_REPORT.md takes from the logs: its health lines, the header's web line, the warning on top and how far the final
+ * checks went. Fails open: whatever is
  * wrong with the logs, the report itself is written.
  */
-export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string } {
+export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string; checked?: CheckFacts; conflicts?: LateConflict[] } {
   try {
     const s = collectRunStats(runDir);
-    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s) };
+    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s), checked: s.checked, conflicts: s.conflicts };
   } catch {
     return {};
   }

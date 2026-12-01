@@ -163,18 +163,18 @@ function sampleRun() {
   return { meta, tasks: b.all() };
 }
 
-test('renderReport: section order, flagged assumptions first and de-duplicated, honest outcome line', () => {
+test('renderReport: section order (front page first), notes de-duplicated, honest outcome line', () => {
   const { meta, tasks } = sampleRun();
   const md = renderReport({ meta, tasks, commits: ['bbbbbbb ira(t2): tests', 'aaaaaaa ira(t1): limiter'], now: new Date(2026, 10, 16, 3, 0) });
 
-  const order = ['# Run report', 'Partially met', 'Assumptions I made for you (2)', 'Definition of done', 'What was produced', 'Review it', 'Failed tasks (1)', 'Red-team findings', 'Follow-ups reported by workers', 'Stats'];
+  const order = ['# Run report', '1 of 2 criteria passed', 'How it was checked', '**Check first** (below)', '## Open criteria (1)', '## Check first', '**Red-team findings without a finished fix:**', '**Notes from workers:** 2, under Details', '## Files', '## Details', '### Definition of done', '### Notes from workers (2)', '### Failed tasks (1)', '### Follow-ups reported by workers', '### Commits (2)', '### Stats'];
   let at = -1;
   for (const s of order) {
     const i = md.indexOf(s);
     assert.ok(i > at, `"${s}" present and after the previous section`);
     at = i;
   }
-  assert.match(md, /⚠️ \*\*Partially met\*\*: 1\/2 done-criteria verified/);
+  assert.match(md, /⚠️ \*\*1 of 2 criteria passed the final check\*\*, 1 failed; 1 material problem the red team found is not fixed \(see Check first\) \(declared complete by the planner after 4h30m, 2 of 3 tasks done\)/);
   assert.match(md, /✅ Requests over the limit get HTTP 429/);
   assert.match(md, /❌ Limit is configurable via env/);
   assert.equal((md.match(/in-memory token bucket/gi) ?? []).length, 1, 'duplicate assumption (different case) listed once');
@@ -190,8 +190,9 @@ test('renderReport: stopped/failed outcomes and fresh-workspace review commands;
   const { meta } = sampleRun();
   const fresh = { ...meta, repoPath: undefined, baseSha: undefined, status: 'stopped' as const, stopReason: 'model server unreachable for 30m', dod: [], deliverables: [], redTeam: { findings: [], taskIds: [] } };
   const md = renderReport({ meta: fresh, tasks: [], commits: [] });
-  assert.match(md, /⏹ \*\*Stopped early\*\* — model server unreachable for 30m/);
-  assert.match(md, /None flagged\./);
+  assert.match(md, /no definition of done was recorded\*\* \(ended after 4h30m, model server unreachable for 30m\)/);
+  assert.match(md, /### Notes from workers \(0\)\n\nNone\./);
+  assert.ok(!/Check first|Open criteria|Failed tasks/.test(md), 'nothing to check: no empty sections');
   assert.match(md, /_No criteria recorded\._/);
   assert.match(md, /0 commits on/);
   assert.match(md, /cd .*\/ws && git log --oneline/);
@@ -199,24 +200,80 @@ test('renderReport: stopped/failed outcomes and fresh-workspace review commands;
   assert.match(renderReport({ meta: { ...fresh, status: 'failed', stopReason: 'boom' }, tasks: [], commits: [] }), /❌ \*\*Run failed\*\* — boom/);
   assert.match(renderReport({ meta: { ...fresh, status: 'completed', stopReason: undefined }, tasks: [], commits: [] }), /no definition of done was recorded/);
 
-  const unchecked = { ...fresh, status: 'completed' as const, stopReason: undefined, dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'pass' as const }] };
-  assert.match(renderReport({ meta: unchecked, tasks: [], commits: [] }), /Declared complete\*\* by the planner\. 1\/2 done-criteria were independently verified/, 'unchecked is not "partially met"');
-  const oneFailed = { ...unchecked, dod: [...unchecked.dod, { id: 'd3', text: 'z', status: 'fail' as const }] };
-  assert.match(renderReport({ meta: oneFailed, tasks: [], commits: [] }), /Partially met\*\*: 1\/3 done-criteria verified, 1 failed/);
-  const allPass = { ...unchecked, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }] };
-  assert.match(renderReport({ meta: allPass, tasks: [], commits: [] }), /Objective met\*\* \(1\/1/);
+});
+
+type Status = 'pass' | 'fail' | 'unknown';
+const dod = (...s: Status[]) => s.map((status, i) => ({ id: `d${i + 1}`, text: `criterion ${i + 1}`, status }));
+const headline = (input: Partial<Parameters<typeof renderReport>[0]> & { dod?: Status[]; end?: Partial<ReturnType<typeof sampleRun>['meta']> }) => {
+  const { meta, tasks } = sampleRun();
+  const l = renderReport({ tasks, commits: [], ...input, meta: { ...meta, deliverables: [], redTeam: { findings: [], taskIds: [] }, ...(input.dod ? { dod: dod(...input.dod) } : {}), ...input.end } }).split('\n');
+  return { head: l[2], how: l[4] };
+};
+const deadline = { status: 'stopped' as const, stopReason: 'deadline reached' };
+
+test('the headline: a run whose criteria all passed is not "stopped early" because its deadline ended it', () => {
+  assert.equal(headline({ dod: ['pass', 'pass'], end: deadline }).head, '✅ **All 2 criteria passed the final check** (used its full time: 4h30m, 2 of 3 tasks done)');
+  assert.equal(headline({ dod: ['pass'], end: { status: 'completed' } }).head, '✅ **The one criterion passed the final check** (declared complete by the planner after 4h30m, 2 of 3 tasks done)');
+  assert.match(headline({ dod: ['pass', 'pass'], end: { status: 'stopped', stopReason: 'stopped by user' } }).head, /^✅ .*\(ended after 4h30m, stopped by user, 2 of 3 tasks done\)$/);
+});
+
+test('the headline: what is still open takes the tick away', () => {
+  assert.match(headline({ dod: ['pass', 'unknown'] }).head, /^❔ \*\*1 of 2 criteria passed the final check\*\*, 1 not checked \(/, 'unchecked is neither passed nor failed');
+  assert.match(headline({ dod: ['pass', 'unknown', 'fail'] }).head, /^⚠️ \*\*1 of 3 criteria passed the final check\*\*, 1 failed, 1 not checked \(/);
+  assert.match(headline({ dod: ['unknown', 'unknown'] }).head, /^❔ \*\*No criterion was checked\*\* \(/);
+  assert.match(headline({ dod: ['pass', 'pass'], missingDeliverables: ['a.md', 'b.md', 'c.md'] }).head, /^⚠️ \*\*All 2 criteria passed the final check\*\*, but `a\.md`, `b\.md` and 1 more were not written \(/);
+  const checked = { checkOk: false, stale: false };
+  assert.match(headline({ dod: ['pass', 'pass'], end: { check: 'npm test' }, checked }).head, /^⚠️ \*\*All 2 criteria passed the final check\*\*, but `npm test` fails \(/);
+  assert.match(headline({ dod: ['fail', 'fail'], end: { check: 'npm test' }, checked }).head, /^⚠️ \*\*0 of 2 criteria passed the final check\*\*, 2 failed; `npm test` fails \(/);
+  assert.match(headline({ dod: ['pass', 'pass'], end: { check: 'npm test' }, checked: { ...checked, checkOk: true } }).head, /^✅ /);
+  assert.doesNotMatch(headline({ dod: ['unknown', 'unknown'], end: { check: 'npm test' }, checked: { ...checked, checkStale: true } }).head, /fails/, 'it ran before the last merge');
+  assert.match(headline({ dod: ['unknown', 'unknown'], end: { check: 'npm test' }, checked: { ...checked, stale: true } }).head, /^⚠️ .*; `npm test` fails/, 'the verdicts are out of date, the check is not');
+  const rt = (redTeam: object, done: 'done' | 'partial' | 'failed' = 'done') => {
+    const { tasks } = sampleRun();
+    const t = done === 'failed' ? tasks[2] : { ...tasks[0], result: { ...tasks[0].result!, status: done } };
+    return headline({ dod: ['pass', 'pass'], tasks: [{ ...t, id: 't7', title: 'Fix: renamed since' }], end: { redTeam: { ran: true, reported: true, findings: ['[high] Crash: x', '[low] Typo: y'], taskIds: ['t7'], fixes: ['t7', null], ...redTeam } } }).head;
+  };
+  assert.match(rt({}), /^✅ /, 'fixed; a low finding is a suggestion');
+  assert.match(rt({}, 'partial'), /^⚠️ \*\*All 2 criteria passed the final check\*\*, but 1 material problem the red team found is not fixed \(see Check first\)/, 'partial work is not a fix');
+  assert.match(rt({}, 'failed'), /^⚠️ /);
+  assert.match(rt({ findings: ['[high] Crash: x', '[medium] Leak: y'] }), /^⚠️ .*1 material problem/, 'one that got no fix task');
+});
+
+test('how it was checked: who checked, the pages re-opened, the check command and the red team', () => {
+  const pages = { path: 'REPORT.md', cited: 65, reopened: 15 };
+  const c = { pages, checkOk: true, stale: false };
+  const how = (o: Parameters<typeof headline>[0]) => headline({ dod: ['pass', 'pass'], checked: c, ...o }).how;
+  const long = 'test -s REPORT.md && grep -qi repair REPORT.md && grep -qi thinking REPORT.md';
+  assert.equal(how({ end: { ...deadline, check: long, redTeam: { findings: [], taskIds: [], skipped: 'no time left' } } }), '**How it was checked:** by the same model that did the work. It re-opened 15 of the 65 pages `REPORT.md` cites. The check command passes. Red team: not run (no time left).');
+  assert.match(how({ checked: { ...c, pages: { ...pages, reopened: 0 } } }), /re-opened none of the 65 pages/);
+  assert.doesNotMatch(how({ checked: { ...c, pages: undefined } }), /re-opened/, 'code cites no pages');
+  assert.match(how({ end: { check: 'npm test' }, checked: { ...c, checkOk: undefined } }), /`npm test` was not run by a final check\./);
+  const none = how({ dod: ['unknown', 'unknown'], checked: c });
+  assert.match(none, /no final check gave a verdict\. Red team: not run\.$/);
+  assert.doesNotMatch(none, /re-opened/, 'a check cut short vouches for nothing');
+  const stale = how({ dod: ['unknown', 'unknown'], end: { check: 'npm test' }, checked: { ...c, stale: true, checkStale: true } });
+  assert.equal(stale, '**How it was checked:** work merged after the last final check, so what it found is shown as not checked. `npm test` passed before the last work merged. Red team: not run.');
+  assert.match(how({ end: { check: long }, checked: { ...c, checkOk: false, checkStale: true } }), /\. The check command failed before the last work merged\./);
+  assert.match(how({ checked: undefined }), /^\*\*How it was checked:\*\* by the same model that did the work\. Red team: not run\.$/, 'unreadable logs');
+  assert.ok(!headline({ dod: ['pass'], end: { status: 'running' } }).how?.includes('How it was checked'));
+  const rt = (r: object) => how({ end: { redTeam: { ran: true, findings: [], taskIds: [], ...r } } });
+  assert.match(rt({ reported: true }), /Red team: ran, found no problems\./);
+  assert.match(rt({ reported: false }), /Red team: ran, but did not report\./, 'no report is not a clean bill');
+  assert.match(rt({}), /Red team: ran, no findings recorded\./, 'runs from before it was recorded');
+  assert.match(rt({ stopped: true }), /Red team: stopped before it reported\./);
+  assert.match(rt({ reported: true, findings: ['x', 'y'], taskIds: ['t1', 't3'] }), /Red team: ran, 2 findings, 1 of 2 fix tasks done\./);
 });
 
 test('renderReport: a stopped run says what got done, and does not claim "0 met" when verification never ran', () => {
   const { meta, tasks } = sampleRun();
   const base = { ...meta, status: 'stopped' as const, stopReason: 'deadline reached', dod: [{ id: 'd1', text: 'x', status: 'unknown' as const }, { id: 'd2', text: 'y', status: 'unknown' as const }] };
   const never = renderReport({ meta: base, tasks, commits: [] });
-  assert.match(never, /⏹ \*\*Stopped early\*\* — deadline reached \(\d+\/\d+ tasks done.*; done-criteria not verified before the run ended\)/);
-  assert.ok(!/0\/2 done-criteria met/.test(never));
+  assert.match(never, /⚠️ \*\*No criterion was checked\*\*; 1 material problem the red team found is not fixed \(see Check first\) \(used its full time: 4h30m, 2 of 3 tasks done\)/);
+  assert.ok(!/0 of 2/.test(never));
   const some = renderReport({ meta: { ...base, dod: [{ id: 'd1', text: 'x', status: 'pass' as const }, { id: 'd2', text: 'y', status: 'fail' as const }, { id: 'd3', text: 'z', status: 'unknown' as const }] }, tasks, commits: [] });
-  assert.match(some, /1\/3 done-criteria verified, 1 failed, 1 unchecked\)/);
+  assert.match(some, /1 of 3 criteria passed the final check\*\*, 1 failed, 1 not checked; /);
   const open = renderReport({ meta: base, tasks: [...tasks, { ...tasks[0], id: 't9', status: 'pending' as const }], commits: [] });
-  assert.match(open, /1 unfinished/);
+  assert.match(open, /2 of 4 tasks done/);
 });
 
 test('renderReport marks declared deliverable files that were never written', () => {
@@ -313,4 +370,47 @@ test('validateConfig: wrap-up timings that would break a run are refused (a stri
     (cfg.wrapUp as any)[k] = v;
     assert.ok(validateConfig(cfg).some((e) => e.includes(`wrapUp.${k}`)), `${k} = ${JSON.stringify(v)}`);
   }
+});
+
+test('the front page: open criteria before the answer, what to check after it, and the same counts on top', () => {
+  const { meta, tasks } = sampleRun();
+  const m: typeof meta = {
+    ...meta,
+    finalVerify: { notChecked: ['run the CLI on Windows'] },
+    citations: { cited: 30, unopenedCount: 14, unopened: [], primary: { path: 'REPORT.md', cited: 20, unopenedCount: 12, unopened: Array.from({ length: 12 }, (_, i) => `https://x.example/${i}`) } },
+    redTeam: { ran: true, findings: ['[high] Burst bypasses the limit: at the boundary', '[high] Env is ignored: never read', '[low] Typo: in help'], taskIds: ['t1', 't3'], fixes: ['t1', 't3', null], notChecked: ['a load test'] },
+  };
+  const t = [{ ...tasks[0], title: 'Fix: Burst bypasses the limit' }, tasks[1], { ...tasks[2], title: 'Fix: Env is ignored' }]; // t1 done, t3 failed
+  const conflict = { id: 't2', kept: ['REPORT.md'], dropped: ['notes/a.md'], patch: '/r/.ira/attempts/t2-a1.patch' };
+  const left = "t2's edits to notes/a.md conflicted with another task's and were left out; they are in .ira/attempts/t2-a1.patch.";
+  t[1] = { ...t[1], result: { ...t[1].result!, followups: [left, 'polish it'] } };
+  const md = renderReport({ meta: m, tasks: t, commits: ['aaaaaaa one'], answer: { path: 'REPORT.md', heading: 'Summary', words: 2, text: 'Do it.' }, conflicts: [conflict] });
+  assert.match(md, /\*\*Check first\*\* \(below the answer\): 2 merge conflicts settled late, 12 cited pages never opened, 1 check the final verifier did not get to, 2 open red-team findings, 1 thing the red team did not get to, 2 notes from workers\./);
+  const order = ['**Check first** (below the answer)', '## Open criteria (1)\n\n- ❌ Limit is configurable via env\n  - evidence: no env parsing found', '## The answer', '> Do it.', '## Check first', left, "another task had merged (still in the branch's history)", '**Citations:**', '- https://x.example/9', '- (+2 more)', '- run the CLI on Windows', '- [high] Env is ignored', '- [low] Typo', '- a load test', '**Notes from workers:** 2', '## Files', '## Details', '✅ Requests over the limit', '❌ Limit is configurable via env (see Open criteria)', '### Notes from workers (2)', '### Red-team findings that were fixed (1)', '- [high] Burst bypasses', '### Follow-ups', 'polish it', '### Commits (1)'];
+  let at = -1;
+  for (const s of order) {
+    const i = md.indexOf(s, at + 1);
+    assert.ok(i > at, `"${s}" after the previous one`);
+    at = i;
+  }
+  assert.equal(md.split(left).length - 1, 1, 'a left-out edit is not listed again as a follow-up');
+  assert.equal(md.split('npm test: ratelimit.test.ts 6 passing').length - 1, 1);
+  assert.equal(md.split('**Citations:**').length - 1, 1, 'once');
+  const old = (findings: string[]) => renderReport({ meta: { ...m, redTeam: { ...m.redTeam, fixes: undefined, findings } }, tasks: t, commits: [] });
+  assert.match(old(m.redTeam.findings), /### Red-team findings that were fixed \(1\)\n\n- \[high\] Burst/, 'runs from before `fixes`: by title');
+  const shared = renderReport({ meta: { ...m, redTeam: { ...m.redTeam, findings: [m.redTeam.findings[0], m.redTeam.findings[1], '[low] Burst bypasses the limit in the CLI: too'] } }, tasks: t, commits: [] });
+  assert.match(shared, /without a finished fix:\*\*\n- \[high\] Env is ignored[^\n]*\n- \[low\] Burst bypasses the limit in the CLI/, 'a title that starts like a fixed one');
+  assert.match(md, /- \[low\] Typo: in help\n\nFix tasks: t3\n/, 'not the fix task that finished');
+  assert.match(md, /- \[high\] Burst bypasses[^\n]*\n\nFix tasks: t1\n/);
+  const evidence = `What works. ${'x'.repeat(900)} What does not.`;
+  const told = (status: 'pass' | 'fail') => renderReport({ meta: { ...m, objective: 'o'.repeat(200), dod: [{ id: 'd1', text: 'c', status, evidence }] }, tasks: [], commits: [] });
+  assert.ok(told('fail').includes(evidence), 'a failure is told whole');
+  assert.match(told('pass'), /- evidence: What works\. x{287}…\n/);
+  assert.match(told('pass'), /^# Run report: o{119}…\n/);
+  assert.ok(!md.includes('https://x.example/10'), 'ten, and how many more');
+  const unchecked = renderReport({ meta: { ...m, dod: [{ ...m.dod[0] }, { ...m.dod[1], status: 'unknown' as const, evidence: 'not looked at' }] }, tasks: [], commits: [] });
+  assert.match(unchecked, /## Open criteria \(1\)\n\n- ❔ Limit is configurable via env\n  - note: not looked at/);
+  const clean = renderReport({ meta: { ...m, dod: m.dod.slice(0, 1), finalVerify: undefined, redTeam: { ran: true, reported: true, findings: [], taskIds: [] }, citations: { cited: 2, unopenedCount: 0, unopened: [] } }, tasks: [], commits: [] });
+  assert.ok(!/Check first|Open criteria/.test(clean));
+  assert.match(clean, /### Definition of done[^]*\*\*Citations:\*\* 2 of 2 cited URLs were opened during the run\.\n/, 'nothing to check, still said');
 });

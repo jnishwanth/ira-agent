@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Command } from 'commander';
+import { mainAnswer } from './answer.js';
 import { Board } from './board.js';
 import { iraHome, loadConfig, resolveModel, settingOverrides } from './config.js';
 import { formatDuration, nextClockTime, parseDuration, readJson } from './fsutil.js';
@@ -235,7 +236,7 @@ export async function runCli(argv: string[]): Promise<void> {
     if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
     // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, ...reportNumbers(meta.runDir) }));
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, answer: mainAnswer(p.ws, meta.deliverables), ...reportNumbers(meta.runDir) }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
   program

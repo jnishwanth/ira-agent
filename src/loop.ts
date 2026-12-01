@@ -5,10 +5,11 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { mainAnswer } from './answer.js';
 import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { Journal, journalEntryForTask, missingDeliverables, renderReport } from './journal.js';
+import { conflictLines, Journal, journalEntryForTask, missingDeliverables, renderReport, workerNotes } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck, underTouches } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -89,7 +90,12 @@ export interface LoopDeps {
   tickMs?: number;
   /** Web evidence tracker (counts searches/pages actually opened). Optional: created in memory if absent. */
   evidence?: Evidence;
+  /** A score per note, by how much the result depends on a choice it made (rank.ts). Absent: notes stay in worker order. */
+  rankNotes?: (notes: string[], signal: AbortSignal) => Promise<number[]>;
 }
+
+/** The longest the report's notes may take to rank: ~0.5 s a note on Splash, and the largest run so far left 42. */
+const RANK_NOTES_MS = 30_000;
 
 export type RunEnd = 'completed' | 'stopped' | 'failed';
 
@@ -181,8 +187,6 @@ export class Orchestrator {
   private lastVerify?: { head: string; ok: boolean; problems: string[] };
   /** The red team lost the server: on the way back, reuse lastVerify if nothing merged instead of checking again. */
   private reuseVerdict = false;
-  /** The branch head the done-criteria verdicts in run.json were written for (the last report). */
-  private verdictHead?: string;
   private readonly hardStop = new AbortController();
   /** Fires on `ira stop --now`, wherever the run is: also ends wrap-up's final verification, which has its own timeout. */
   private readonly userStop = new AbortController();
@@ -493,8 +497,9 @@ export class Orchestrator {
    */
   private async staleVerdicts(): Promise<void> {
     const head = await this.d.ws.head().catch(() => undefined);
-    if (!this.verdictHead || !head || head === this.verdictHead) return;
-    this.event('verdicts_stale', { verifiedAt: this.verdictHead.slice(0, 8), head: head.slice(0, 8) });
+    const at = this.d.store.meta.verdictHead;
+    if (!at || !head || head === at) return;
+    this.event('verdicts_stale', { verifiedAt: at.slice(0, 8), head: head.slice(0, 8) });
     this.d.store.update((m) => {
       for (const d of m.dod) {
         if (d.status === 'unknown') continue;
@@ -606,6 +611,7 @@ export class Orchestrator {
       if (store.meta.check) {
         const r = await (this.d.check ?? runCheck)(store.meta.check, cwd);
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
+        this.event('final_check', { ok: r.ok }); // its own event: the session after it may be skipped or fail
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
       }
       // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened. Before the
@@ -679,7 +685,7 @@ export class Orchestrator {
       }
       if (report) {
         verified = true;
-        this.verdictHead = this.verifiedHead;
+        const verdictHead = this.verifiedHead; // before the reset below
         // A report that checked nothing (every criterion "unchecked": the verifier was stopped first) verified nothing on
         // this head, like a check the server cut short: wrap-up checks again instead of trusting it (it read as a pass,
         // review Nov 26). A round that checked some keeps the rest as unknown with the earlier verdict as a note.
@@ -700,6 +706,7 @@ export class Orchestrator {
             }
           }
           m.finalVerify = { notChecked: report.notChecked ?? [] };
+          m.verdictHead = verdictHead;
         });
         for (const it of report.items) if (it.status === 'fail') problems.push(`${it.id}: ${it.evidence}`);
       }
@@ -715,7 +722,7 @@ export class Orchestrator {
   /** One adversarial pass. Material findings (up to maxFixTasks) become fix tasks. Returns how many were queued. */
   private async redTeam(): Promise<number | 'server'> {
     const { ws, store, board, cfg, factory } = this.d;
-    store.update((m) => void (m.redTeam.ran = true)); // set first: a crash must not trigger a second pass
+    store.update((m) => void Object.assign(m.redTeam, { ran: true, reported: false })); // set first: a crash must not trigger a second pass
     let handle: RedTeamHandle | undefined;
     let created = false;
     try {
@@ -748,17 +755,26 @@ export class Orchestrator {
         return 'server';
       }
       const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
-      const added = board.add(
-        material.map((f) => ({
-          title: `Fix: ${f.title}`.slice(0, 90),
-          instructions: `A red-team review of the finished work found this problem:\n\n${f.title}\n\nEvidence:\n${f.evidence}\n\nSuggested fix: ${f.fix}\n\nReproduce it first, fix the root cause, and make sure existing behaviour and checks still pass.`,
-          doneWhen: `The problem no longer reproduces: ${f.title}`,
-        })),
-      ).added;
+      // One at a time: the report has to know which finding each task fixes, and a title can be shared or edited.
+      const fixes = new Map(
+        material.map((f) => [
+          f,
+          board.add([
+            {
+              title: `Fix: ${f.title}`.slice(0, 90),
+              instructions: `A red-team review of the finished work found this problem:\n\n${f.title}\n\nEvidence:\n${f.evidence}\n\nSuggested fix: ${f.fix}\n\nReproduce it first, fix the root cause, and make sure existing behaviour and checks still pass.`,
+              doneWhen: `The problem no longer reproduces: ${f.title}`,
+            },
+          ]).added[0],
+        ]),
+      );
+      const added = [...fixes.values()].filter((t) => t !== undefined);
       store.update((m) => {
         m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
+        m.redTeam.reported = !!handle!.findings();
         m.redTeam.notChecked = handle!.notChecked?.() ?? [];
         m.redTeam.taskIds = added.map((t) => t.id);
+        m.redTeam.fixes = findings.map((f) => fixes.get(f)?.id ?? null);
       });
       this.persist();
       return added.length;
@@ -1055,11 +1071,7 @@ export class Orchestrator {
           journal.entry(`${task.id} conflicted with work already on the branch and there was no time for a retry: ${[kept.length ? `took its version of ${kept.join(', ')}` : '', dropped.length ? `left out its edits to ${dropped.join(', ')}` : ''].filter(Boolean).join('; ')}. All of it is in attempts/${at}.`);
           res = {
             ...res,
-            followups: [
-              ...res.followups,
-              ...(dropped.length ? [`${task.id}'s edits to ${dropped.join(', ')} conflicted with another task's and were left out; they are in .ira/attempts/${at}.`] : []),
-              ...(kept.length ? [`${task.id} replaced the version of ${kept.join(', ')} another task had merged (still in the branch's history).`] : []),
-            ],
+            followups: [...res.followups, ...conflictLines({ id: task.id, kept, dropped, patch })],
           };
         }
       }
@@ -1139,6 +1151,28 @@ export class Orchestrator {
   }
 
   // ---------------------------------------------------------------------------------- wrap up
+  /** Scores the workers' notes for the report's order. Fails open: false leaves the report as it is. */
+  private async rankNotes(): Promise<boolean> {
+    const { store, board, rankNotes } = this.d;
+    const notes = workerNotes(board.all()).map((n) => n.text);
+    if (!rankNotes || notes.length < 2 || this.userStop.signal.aborted) return false;
+    const left = store.msUntilDeadline();
+    if (left < 2 * RANK_NOTES_MS) {
+      this.event('notes_rank_skipped', { leftMs: left });
+      return false;
+    }
+    const t0 = Date.now();
+    try {
+      const scores = await rankNotes(notes, AbortSignal.any([this.userStop.signal, AbortSignal.timeout(RANK_NOTES_MS)]));
+      store.update((m) => void (m.noteScores = notes.map((text, i) => ({ text, score: Math.round(scores[i] * 1000) / 1000 }))));
+      this.event('notes_ranked', { notes: notes.length, ms: Date.now() - t0 });
+      return true;
+    } catch (err: any) {
+      this.event('notes_rank_error', { error: String(err?.message ?? err), ms: Date.now() - t0 });
+      return false;
+    }
+  }
+
   private async wrapUp(status: RunEnd, reason?: string): Promise<RunEnd> {
     const { store, board, ws, journal } = this.d;
     store.update({ phase: 'wrap-up' });
@@ -1167,13 +1201,24 @@ export class Orchestrator {
     } catch (e: any) {
       this.event('warning', { warning: `wrap-up commit failed: ${e.message}` });
     }
+    if (!store.meta.redTeam.ran) {
+      const why = !this.d.cfg.redTeam.enabled ? 'turned off' : status === 'completed' || reason === 'deadline reached' ? 'no time left' : 'the run ended before it';
+      store.update((m) => void (m.redTeam.skipped = why));
+    }
     const meta = store.update({ status: status === 'completed' ? 'completed' : status === 'stopped' ? 'stopped' : 'failed', phase: 'done', endedAt: new Date().toISOString(), stopReason: reason });
     let commits: string[] = [];
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), ...reportNumbers(store.paths.runDir) }));
+    const write = () => atomicWriteString(store.paths.report, renderReport({ meta: store.meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), answer: mainAnswer(ws.wsDir, meta.deliverables), ...reportNumbers(store.paths.runDir) }));
+    write();
     this.persist();
+    // A nicety after the report exists, so it can cost neither the report nor the deadline.
+    try {
+      if (await this.rankNotes()) write();
+    } catch (err: any) {
+      this.event('notes_rank_error', { error: String(err?.message ?? err) });
+    }
     journal.event('run_end', { status, reason });
     return status;
   }

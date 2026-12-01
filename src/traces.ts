@@ -23,8 +23,25 @@ export interface ProcessTraces {
 // planning or AWS. IRA's leftovers look like "(added this task)", "added in this pass", "(t6 quantification)", "[t8]".
 const PHRASES = /\((added|updated|revised|new)( in| by| during)? (this|t\d+)( task| pass)?\)|\b(added|updated|revised) (in|by|during) (this|a later|an earlier|the previous) (task|pass)\b|\btask t\d+\b/i;
 const TASK_ID = /[([]t\d+(?![\w-]|\.\w)/g; // "(t6 ...", "[t8]"; not "(t2.micro" or "(t3-large"
-const SUMMARY = /\b(executive summary|summary|overview|tl;?dr|bottom line|short answer|answer|key (findings|takeaways)|recommendations?|recommended|conclusions?|verdict)\b/i;
+export const SUMMARY = /\b(executive summary|summary|overview|tl;?dr|bottom line|short answer|answer|key (findings|takeaways)|recommendations?|recommended|conclusions?|verdict)\b/i;
 const clip = (s: string) => (s.length > 160 ? `${s.slice(0, 157)}...` : s);
+
+export interface Heading {
+  level: number;
+  title: string;
+  /** Where its line starts and ends. */
+  at: number;
+  end: number;
+}
+
+/** A document's headings, and `top`: the level of its main sections, the smallest one used at least twice (the title is used once). */
+export function headings(text: string): { heads: Heading[]; top?: number } {
+  // Not inside fenced code: a "# install" comment in a bash block is not a heading. Blanked, not cut, so offsets hold.
+  // Indented too (code in a list item), and a longer fence closes only on one at least as long.
+  const prose = text.replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[`~]*[ \t]*$/gm, (b) => b.replace(/[^\n]/g, ' '));
+  const heads = [...prose.matchAll(/^(#{1,6})\s+(.+)$/gm)].map((h) => ({ level: h[1].length, title: h[2].trim(), at: h.index!, end: h.index! + h[0].length }));
+  return { heads, top: [1, 2, 3, 4, 5, 6].find((l) => heads.filter((h) => h.level === l).length >= 2) };
+}
 
 /** The traces in `text`. `taskIds`: the board's ids (t1, t2, ...); `workFiles`: the workspace's other files, relative. */
 export function findTraces(file: string, text: string, taskIds: string[], workFiles: string[], allFiles: string[] = workFiles): ProcessTraces {
@@ -43,16 +60,11 @@ export function findTraces(file: string, text: string, taskIds: string[], workFi
   const named = (s: string) => new RegExp(`(^|[^\\w./-])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w/-])`).test(text);
   // A bare name counts only with an extension: "scripts/run" is not pointed to by "the run finished".
   const files = workFiles.filter((f) => f !== file && (named(f) || (f.includes('/') && /\.\w+$/.test(f) && byName.get(path.basename(f)) === 1 && named(path.basename(f)))));
-  // Top-level sections: the smallest heading level used at least twice (the title is used once). Answer first means a
-  // summary-like one starts in the first 20% (Nov 25: of the two reports judged "answer last", one had none and one had
-  // its executive summary at 88%; the one judged fine had it at 1%). Per-technique "### Recommendation" subsections do
-  // not count.
-  // Not inside fenced code: a "# install" comment in a bash block is not a heading. Blanked, not cut, so offsets hold.
-  // Indented too (code in a list item), and a longer fence closes only on one at least as long.
-  const prose = text.replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[`~]*[ \t]*$/gm, (b) => b.replace(/[^\n]/g, ' '));
-  const heads = [...prose.matchAll(/^(#{1,6})\s+(.+)$/gm)].map((h) => ({ level: h[1].length, title: h[2].trim(), at: h.index! }));
-  const levels = [1, 2, 3, 4, 5, 6].filter((l) => heads.filter((h) => h.level === l).length >= 2);
-  const top = heads.filter((h) => h.level === levels[0]);
+  // Answer first means that a summary-like main section starts in the first 20% (Nov 25: of the two reports judged "answer
+  // last", one had none and one had its executive summary at 88%; the one judged fine had it at 1%). Per-technique
+  // "### Recommendation" subsections do not count.
+  const doc = headings(text);
+  const top = doc.heads.filter((h) => h.level === doc.top);
   let noAnswerFirst: ProcessTraces['noAnswerFirst'];
   if (text.length >= 3000 && top.length >= 3) {
     const pct = (at: number) => Math.round((100 * at) / text.length);

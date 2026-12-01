@@ -26,7 +26,7 @@ const planOnceThenDeclare = (n: number, { board, store }: any) => {
 };
 const events = (h: Harness, type: string) => h.events().filter((e) => e.type === type);
 
-test('final verify: every criterion checked against a disposable checkout; statuses + evidence recorded; report says "Objective met"', async () => {
+test('final verify: every criterion checked against a disposable checkout; statuses + evidence recorded; the report says they all passed', async () => {
   const h = await makeHarness({ workers: 1, planner: planOnceThenDeclare, worker: writer, finalVerifier: passAll });
   try {
     assert.equal(await h.orch.run(), 'completed');
@@ -35,7 +35,9 @@ test('final verify: every criterion checked against a disposable checkout; statu
     assert.match(h.finalPrompts[0], /- t1 \[done\]/, 'the verifier sees what was completed');
     assert.ok(!fs.existsSync(h.ws.taskDir('final')), 'disposable checkout removed');
     assert.equal((await h.ws.log()).includes('final'), false);
-    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met\*\* \(2\/2 done-criteria verified\)/);
+    const report = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(report, /✅ \*\*All 2 criteria passed the final check\*\* \(declared complete by the planner after/);
+    assert.match(report, /\*\*How it was checked:\*\* by the same model that did the work\./);
     assert.equal(events(h, 'final_verify').length, 1);
   } finally {
     h.cleanup();
@@ -107,7 +109,7 @@ test('final verify that never passes stops reopening after maxFixRounds and repo
     assert.equal(h.finalPrompts.length, 3, 'initial + 2 fix rounds, then give up');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['pass', 'fail']);
     const md = fs.readFileSync(h.store.paths.report, 'utf8');
-    assert.match(md, /Partially met\*\*: 1\/2 done-criteria verified, 1 failed/);
+    assert.match(md, /⚠️ \*\*1 of 2 criteria passed the final check\*\*, 1 failed/);
     assert.match(md, /❌ out\.txt says ready[\s\S]*still wrong/);
   } finally {
     h.cleanup();
@@ -142,6 +144,8 @@ test('final verify also runs the run-level check deterministically; a red check 
     assert.match(h.finalPrompts[0], /`test -f ok\.txt` FAILED/);
     assert.match(h.finalPrompts[1], /`test -f ok\.txt` PASSED/);
     assert.equal(h.board.get('t2')!.title, 'make ok');
+    assert.deepEqual(h.events().filter((e) => e.type === 'final_check').map((e) => e.ok), [false, true], 'recorded when it runs, whatever the session after it does');
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ [^]*`test -f ok\.txt` passes\./);
   } finally {
     h.cleanup();
   }
@@ -153,7 +157,7 @@ test('final verify infrastructure trouble fails open: no report => statuses stay
     assert.equal(await h.orch.run(), 'completed');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
     assert.equal(h.finalPrompts.length, 1, 'attempted once only');
-    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Declared complete\*\* by the planner\. 0\/2/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /❔ \*\*No criterion was checked\*\* \(declared complete by the planner/);
   } finally {
     h.cleanup();
   }
@@ -181,9 +185,10 @@ test('red team: material findings become fix tasks (low ignored), run reopens, f
     assert.equal(h.finalPrompts.length, 2, 'verified again after the fixes');
     assert.equal(h.store.meta.redTeam.ran, true);
     assert.deepEqual(h.store.meta.redTeam.taskIds, ['t2', 't3']);
+    assert.deepEqual(h.store.meta.redTeam.fixes, ['t2', 't3', null], 'which finding each task fixes');
     assert.match(h.workerPrompts.get('t2')![0], /repro for Unvalidated input crashes it[\s\S]*Suggested fix: fix Unvalidated/);
     const md = fs.readFileSync(h.store.paths.report, 'utf8');
-    assert.match(md, /## Red-team findings[\s\S]*\[high\] Unvalidated input crashes it[\s\S]*\[low\] Typo in help text[\s\S]*Fix tasks: t2, t3/);
+    assert.match(md, /## Check first[\s\S]*Red-team findings without a finished fix:\*\*\n- \[low\] Typo in help text[\s\S]*### Red-team findings that were fixed \(2\)\n\n- \[high\] Unvalidated input crashes it[\s\S]*Fix tasks: t2, t3/);
   } finally {
     h.cleanup();
   }
@@ -212,6 +217,7 @@ test('red team: respects maxFixTasks; no findings or only low findings => no reo
       assert.equal(h.board.all().length, 1, 'no fix tasks');
       assert.equal(h.finalPrompts.length, 1, 'no re-verification needed');
       assert.equal(h.redPrompts.length, 1);
+      assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), out.length ? /Red team: ran, 1 finding\./ : /Red team: ran, found no problems\./);
     } finally {
       h.cleanup();
     }
@@ -223,6 +229,7 @@ test('red team that returns nothing (flaky) fails open', async () => {
   try {
     assert.equal(await h.orch.run(), 'completed');
     assert.equal(h.store.meta.redTeam.ran, true);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Red team: ran, but did not report\./, 'not a clean bill');
     assert.equal(h.board.all().length, 1);
   } finally {
     h.cleanup();
@@ -289,6 +296,7 @@ test('not enough time left to act on a failure: no reopen, no red team, honest r
     assert.equal(await h.orch.run(), 'completed');
     assert.equal(h.finalPrompts.length, 1);
     assert.equal(h.redPrompts.length, 0);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Red team: not run \(no time left\)\./);
     assert.equal(h.store.meta.dod[1].status, 'fail');
     assert.equal(h.plannerCalls, 2, 'no extra planner call to fix anything');
   } finally {
@@ -527,6 +535,7 @@ test('final verification is told which cited URLs no web_fetch in the run opened
 test('`ira stop --now` during final verification stops it at once (the work loop is not ticking there)', async () => {
   const h = await makeHarness({
     workers: 1,
+    redTeam: () => [],
     planner: (n, { board, store }) => {
       if (n === 1) {
         store.update({ dod: dod2() });
@@ -551,7 +560,7 @@ test('`ira stop --now` during final verification stops it at once (the work loop
     assert.ok(Date.now() - t0 < 3000, `ended after ${Date.now() - t0} ms`);
     assert.equal(h.store.meta.stopReason, 'stopped by user');
     assert.ok(!h.store.meta.redTeam.ran, 'no red team after a stop');
-    assert.ok(fs.existsSync(h.store.paths.report));
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Red team: not run \(the run ended before it\)\./);
   } finally {
     h.cleanup();
   }
@@ -659,7 +668,7 @@ test('`ira stop` during the red team: its findings do not reopen the run; --now 
       const report = fs.readFileSync(h.store.paths.report, 'utf8');
       if (now) {
         assert.equal(h.store.meta.redTeam.stopped, true);
-        assert.match(report, /\*\*Red team:\*\* stopped by the user before it reported/);
+        assert.match(report, /Red team: stopped before it reported\./);
       } else {
         assert.doesNotMatch(report, /\*\*Red team:\*\* stopped/);
         assert.equal(h.finalPrompts.length, 1, 'wrap-up does not verify a stopped run again');
@@ -737,7 +746,8 @@ test('a red team that finishes too late to fix anything does not reopen a verifi
     assert.ok(h.board.all().some((t) => t.title.startsWith('Fix:') && t.status === 'pending'), 'the fix task is left for review');
     assert.ok(!h.events().some((e) => e.type === 'task_start' && e.id !== 't1'));
     const report = fs.readFileSync(h.store.paths.report, 'utf8');
-    assert.match(report, /✅ \*\*Objective met\*\* \(2\/2 done-criteria verified\), but the red team found 1 material problem too late to fix/);
+    assert.match(report, /⚠️ \*\*All 2 criteria passed the final check\*\*, but the red team found 1 material problem too late to fix/, 'no tick over an open problem');
+    assert.match(report, /Red team: ran, 1 finding, 0 of 1 fix task done\./);
     assert.match(report, /Fix tasks: t2 \(queued too late to run: not done\)/);
   } finally {
     h.cleanup();
@@ -883,7 +893,7 @@ test('wrap-up final verification cut short by the server: the report says the cr
   }
 });
 
-test('the "too late to fix" note is on every outcome headline, not only "Objective met"', async () => {
+test('the "too late to fix" note is on every outcome headline, not only when all criteria passed', async () => {
   const { renderReport } = await import('../src/journal.js');
   const { createRun } = await import('../src/run.js');
   const os = await import('node:os');
@@ -893,9 +903,9 @@ test('the "too late to fix" note is on every outcome headline, not only "Objecti
     meta.status = 'completed';
     meta.dod = [{ id: 'd1', text: 'a', status: 'pass' }, { id: 'd2', text: 'b', status: 'fail' }];
     meta.redTeam = { ran: true, late: true, findings: ['[high] X'], taskIds: ['t5', 't6'] };
-    assert.match(renderReport({ meta, tasks: [], commits: [] }), /⚠️ \*\*Partially met\*\*: 1\/2 done-criteria verified, 1 failed, but the red team found 2 material problems too late to fix/);
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /⚠️ \*\*1 of 2 criteria passed the final check\*\*, 1 failed; the red team found 2 material problems too late to fix/);
     meta.dod[1].status = 'unknown';
-    assert.match(renderReport({ meta, tasks: [], commits: [] }), /✅ \*\*Declared complete\*\*[^\n]*Note: the red team found 2 material problems too late to fix/);
+    assert.match(renderReport({ meta, tasks: [], commits: [] }), /⚠️ \*\*1 of 2 criteria passed the final check\*\*, 1 not checked; the red team found 2 material problems too late to fix/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -972,7 +982,7 @@ test('wrap-up check lost to the server: verdicts from an earlier branch state be
     assert.equal(await h.orch.run(), 'stopped');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
     assert.match(h.store.meta.dod[0].evidence!, /^Earlier round: pass: .*Not re-checked since work merged after it\./);
-    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ \*\*/);
   } finally {
     h.cleanup();
   }
@@ -1002,7 +1012,7 @@ test('a wrap-up that cannot check the new head (no time left) does not keep the 
     assert.equal(h.finalPrompts.length, 1, 'no time to check the fixed branch');
     assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
     assert.ok(h.events().some((e) => e.type === 'verdicts_stale'));
-    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /Objective met/);
+    assert.doesNotMatch(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ \*\*/);
   } finally {
     h.cleanup();
   }
@@ -1117,4 +1127,51 @@ test('wrap-up final verifier: the window’s end waits for a report_dod being wr
   });
   assert.deepEqual(now.statuses, ['unknown', 'unknown']);
   assert.ok(stopped > 0 && stopped < 4000, `stop --now does not wait (${stopped} ms)`);
+});
+
+test('a red team that is turned off says so, not that there was no time', async () => {
+  const h = await makeHarness({ workers: 1, cfg: { redTeam: { enabled: false } }, planner: planOnceThenDeclare, worker: writer, finalVerifier: passAll });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ \*\*All 2 criteria passed[^]*Red team: not run \(turned off\)\./);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a red team whose session could not start did not report; it did not find nothing', async () => {
+  const h = await makeHarness({ workers: 1, planner: planOnceThenDeclare, worker: writer, finalVerifier: passAll, redTeam: () => [] });
+  const start = h.ws.createTaskWorktree.bind(h.ws);
+  h.ws.createTaskWorktree = (id: string, ...rest: any[]) => (id === 'redteam' ? Promise.reject(new Error('disk full')) : (start as any)(id, ...rest));
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.ok(h.events().some((e) => e.type === 'red_team_error'));
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Red team: ran, but did not report\./);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a resumed run still knows which branch state its verdicts were about', async () => {
+  // The head was only kept in memory: after a restart, work merged and no time to check it, the old passes read as "all passed".
+  const h = await makeHarness({
+    workers: 1,
+    cfg: { finalVerify: { enabled: false } },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2().map((d) => ({ ...d, status: 'pass' as const, evidence: 'seen' })), deliverables: ['out.txt'], verdictHead: 'feedface' });
+        board.add([task('make out', { touches: ['out.txt'] })]);
+        return;
+      }
+      return { declare: 'done' };
+    },
+    worker: writer,
+  });
+  try {
+    await h.orch.run();
+    assert.deepEqual(h.store.meta.dod.map((d) => d.status), ['unknown', 'unknown']);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /❔ \*\*No criterion was checked\*\*[^]*work merged after the last final check/);
+  } finally {
+    h.cleanup();
+  }
 });

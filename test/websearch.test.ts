@@ -189,6 +189,51 @@ test('ira stats: the web extension a run used, a change of it on resume, and pag
   }
 });
 
+test('checked: the pages a final check opened of those the main deliverable cites, the last check result, stale verdicts', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ws-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    const store = RunStore.open(meta.runDir);
+    store.update({ deliverables: ['notes/a.md', 'REPORT.md'] });
+    const p = store.paths;
+    fs.mkdirSync(path.join(p.ws, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(p.ws, 'REPORT.md'), 'https://a.example/1 https://a.example/2 https://a.example/3');
+    fs.writeFileSync(path.join(p.ws, 'notes/a.md'), 'https://a.example/4 https://a.example/5');
+    const read = (folder: string, ...urls: string[]) => {
+      fs.mkdirSync(path.join(p.sessions, folder), { recursive: true });
+      const pages = urls.map((url) => ({ url, status: 'ok', code: 200, notFound: false }));
+      fs.writeFileSync(path.join(p.sessions, folder, 's.jsonl'), JSON.stringify({ type: 'message', timestamp: '2026-12-01T10:00:00.000Z', message: { role: 'toolResult', toolName: 'web_fetch', toolCallId: 'c', content: [], details: { pages } } }) + '\n');
+    };
+    read('t1-a1', 'https://a.example/1', 'https://a.example/2', 'https://a.example/3');
+    read('final-verify-1', 'https://a.example/2', 'https://a.example/4', 'https://elsewhere.example/');
+    const event = (type: string, o: object = {}) => fs.appendFileSync(p.events, JSON.stringify({ ts: '2026-12-01T10:00:00.000Z', type, ...o }) + '\n');
+    const checked = () => reportNumbers(meta.runDir).checked;
+    assert.deepEqual(checked(), { pages: { path: 'REPORT.md', cited: 3, reopened: 1 }, stale: false }, 'not the notes, not what a worker opened');
+    event('final_verify', { items: ['d1:pass'], checkOk: false }); // a run from before final_check
+    assert.deepEqual([checked()?.checkOk, checked()?.checkStale, checked()?.stale], [false, false, false]);
+    event('final_check', { ok: true });
+    event('final_verify', { items: ['d1:pass'] });
+    assert.deepEqual([checked()?.checkOk, checked()?.checkStale, checked()?.stale], [true, false, false]);
+    event('task_end', { outcome: 'done' });
+    event('task_end', { outcome: 'retry', commit: 'x' });
+    assert.equal(checked()?.checkStale, false, 'nothing merged');
+    event('task_end', { outcome: 'done', commit: 'abc' });
+    assert.deepEqual([checked()?.checkOk, checked()?.checkStale], [true, true], 'work merged since');
+    event('final_check', { ok: false });
+    event('final_verify_skipped');
+    event('verdicts_stale');
+    assert.deepEqual([checked()?.checkOk, checked()?.checkStale, checked()?.stale], [false, false, true], 'the check ran on the final branch, the verifier did not');
+    event('final_verify', { items: ['d1:pass'] });
+    assert.equal(checked()?.stale, false, 'a later verdict is about the branch as it is');
+    store.update({ deliverables: ['src/a.ts'] });
+    assert.equal(checked()?.pages, undefined);
+    store.update({ deliverables: ['REPORT.md'] });
+    assert.equal(checked()?.pages?.cited, 3, 'the only deliverable is the main one');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('reportNumbers fails open: logs it cannot read must not cost the report', () => {
   assert.deepEqual(reportNumbers(path.join(os.tmpdir(), 'no-such-run')), {});
 });

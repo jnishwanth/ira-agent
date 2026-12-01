@@ -273,6 +273,8 @@ test('a late merge conflict does not cost the report: the writer keeps its decla
     assert.deepEqual(t2, ['t2:done']);
     assert.equal(read('REPORT.md'), 'the report');
     assert.equal(read('notes/a.md'), 'the researcher');
+    assert.match(report(), /\*\*Check first\*\* \(below\): 1 merge conflict settled late/);
+    assert.equal(report().split("t2's edits to notes/a.md conflicted").length - 1, 1, 'on the front page, not again under follow-ups');
     assert.equal(read('notes/new.md'), 'extra', 'outside its touches, but nothing to conflict with');
     assert.deepEqual([late.id, late.kept, late.dropped], ['t2', [], ['notes/a.md']]);
     assert.match(fs.readFileSync(h.ws.patchPath('t2', 1), 'utf8'), /the report[\s\S]*the writer/);
@@ -446,7 +448,7 @@ test('graceful stop flag: finishes nothing new, writes RUN_REPORT.md, status sto
     assert.equal(h.store.meta.stopReason, 'stopped by user');
     assert.equal(h.board.get('t1')!.status, 'done', 'the running task was allowed to finish');
     assert.equal(h.board.get('t2')!.status, 'pending', 'no new task started');
-    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /Stopped early/);
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\(ended after \w+, stopped by user/);
   } finally {
     h.cleanup();
   }
