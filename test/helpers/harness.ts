@@ -37,6 +37,8 @@ export interface HarnessOptions {
   finalVerifier?: FinalVerifierScript;
   /** Call the final-verifier script for every message, not only the first prompt (e.g. one that answers only when finalized). */
   finalVerifierHearsAll?: boolean;
+  /** How long creating the final verifier's session takes (a real one resolves the model, loads extensions, ...). */
+  finalVerifierStartMs?: number;
   /** Enables the red-team pass; omit to leave it disabled. */
   redTeam?: RedTeamScript;
   /** Enables the verifier; called once per verification. Omit to leave the verifier disabled. */
@@ -72,6 +74,12 @@ export interface Harness {
   redPrompts: string[];
   maxConcurrent: number;
   events(): any[];
+  /**
+   * Move the deadline to `ms` from now, in a run that counts as an hour old (so no share-of-the-run cap binds). A script
+   * calls it once what the test needs is running: the order of events then never depends on how long git took. Five
+   * tests with a fixed 2.4 s deadline failed whenever the CPU was starved (Dec 1), on every version.
+   */
+  endsIn(ms: number): void;
   cleanup(): void;
 }
 
@@ -84,7 +92,8 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
   const meta0 = createRun({ home: tmp, objective: 'Test objective', deadline, workers: o.workers ?? 1, check: o.check, repoPath: o.repoPath });
   const { ws } = await Workspace.init({ runDir: meta0.runDir, slug: meta0.slug, objective: meta0.objective, repoPath: o.repoPath });
   const store = RunStore.open(meta0.runDir);
-  store.update({ branch: ws.branch, baseSha: ws.baseSha });
+  // The deadline counts from here: creating the workspace must not come out of a short one.
+  store.update({ branch: ws.branch, baseSha: ws.baseSha, ...(o.deadlineMs !== undefined ? { deadline: new Date(Date.now() + o.deadlineMs).toISOString() } : {}) });
   const board = new Board(cfg.maxAttempts);
   o.seed?.(board, store);
   const journal = new Journal(store.paths);
@@ -121,6 +130,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
     async finalVerifier({ cwd, prompt }): Promise<FinalVerifierHandle> {
       h.finalPrompts.push(prompt);
       const call = h.finalPrompts.length;
+      if (o.finalVerifierStartMs) await new Promise((r) => setTimeout(r, o.finalVerifierStartMs));
       let report: DodReport | undefined;
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt && !o.finalVerifierHearsAll) return;
@@ -220,6 +230,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
         return [];
       }
     },
+    endsIn: (ms) => void store.update({ startedAt: new Date(Date.now() - 3_600_000).toISOString(), deadline: new Date(Date.now() + ms).toISOString() }),
     cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }),
   };
 }

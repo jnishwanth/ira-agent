@@ -571,7 +571,7 @@ export interface CitationGaps {
   cited: number;
   unopened: string[];
   /**
-   * The same for the main deliverable (the first one declared) alone: what its claims rest on. Notes cite many more URLs
+   * The same for the main deliverable (mainDeliverable) alone: what its claims rest on. Notes cite many more URLs
    * (search results kept for later), and nearly every unopened URL is one of those: runs D, the Nov 25 confirm run and
    * splash-qwen had 13, 28 and 15 across the deliverables, but 1, 5 and 6 in REPORT.md.
    */

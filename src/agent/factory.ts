@@ -1,7 +1,8 @@
 import type { Board } from '../board.js';
 import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
-import { makeGuard } from './guard.js';
+import type { Role } from '../config.js';
+import { makeGuard, type GuardOptions } from './guard.js';
 import { PLANNER_BOARD_TOOLS, PLANNER_FINALIZE_HINT } from './run-agent.js';
 import type { PreflightFactory } from '../preflight.js';
 import { FINAL_VERIFIER_SYSTEM, PLANNER_SYSTEM, PREFLIGHT_SYSTEM, REDTEAM_SYSTEM, VERIFIER_SYSTEM, workerSystem } from './prompts.js';
@@ -15,12 +16,26 @@ export const VERIFIER_TOOLS = ['read', 'grep', 'find', 'ls'];
 export const INSPECTOR_TOOLS = ['read', 'grep', 'find', 'ls', 'bash', 'web_search', 'web_fetch'];
 
 /** The real SessionFactory: pi SDK sessions with the guard extension and IRA's result tools. */
+/**
+ * Each role's guard. The finalize tools are the ones its budget wrap-up asks for: a role left on the default (finish_task)
+ * that has no such tool can deliver nothing once it is finalizing (the planner until Nov 24, preflight until Nov 26).
+ */
+const GUARDS: Record<Role, Pick<GuardOptions, 'finalizeTools' | 'finalizeHint'>> = {
+  worker: {},
+  verifier: { finalizeTools: ['verdict'] },
+  finalverify: { finalizeTools: ['report_dod'] },
+  redteam: { finalizeTools: ['report_findings'] },
+  planner: { finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT },
+  preflight: { finalizeTools: ['propose_plan'] },
+};
+export const roleGuard = (role: Role, root: string, denyBash: string[]) => makeGuard({ root, denyBash, ...GUARDS[role] });
+
 export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunStore; persist: () => void }): SessionFactory {
   const denyBash = env.cfg.guard.denyBash;
   return {
     async worker({ task, cwd }) {
       const sink: FinishSink = { calls: 0 };
-      const guard = makeGuard({ root: cwd, denyBash });
+      const guard = roleGuard('worker', cwd, denyBash);
       const session = await createRoleSession(env, {
         role: 'worker',
         cwd,
@@ -42,7 +57,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 
     async verifier({ task, cwd }) {
       const sink: VerdictSink = { calls: 0 };
-      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['verdict'] });
+      const guard = roleGuard('verifier', cwd, denyBash);
       const session = await createRoleSession(env, {
         role: 'verifier',
         cwd,
@@ -58,7 +73,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 
     async finalVerifier({ cwd }) {
       const sink: DodSink = { calls: 0 };
-      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['report_dod'] });
+      const guard = roleGuard('finalverify', cwd, denyBash);
       const session = await createRoleSession(env, {
         role: 'finalverify',
         cwd,
@@ -74,7 +89,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 
     async redTeam({ cwd }) {
       const sink: FindingsSink = { calls: 0 };
-      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: ['report_findings'] });
+      const guard = roleGuard('redteam', cwd, denyBash);
       const session = await createRoleSession(env, {
         role: 'redteam',
         cwd,
@@ -91,7 +106,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
     async planner({ cwd, topup }) {
       const ctx: PlannerCtx = { board: run.board, store: run.store, persist: run.persist, declared: {}, actions: { count: 0 } };
       // While finalizing, the planner may still make its board edits: with the default (finish_task) it could add nothing.
-      const guard = makeGuard({ root: cwd, denyBash, finalizeTools: PLANNER_BOARD_TOOLS, finalizeHint: PLANNER_FINALIZE_HINT });
+      const guard = roleGuard('planner', cwd, denyBash);
       const session = await createRoleSession(env, {
         role: 'planner',
         cwd,
@@ -111,7 +126,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
 /** Pre-flight session (runs in the user's terminal process, before the daemon exists). Read-only tools + ask_user/propose_plan. */
 export function piPreflightFactory(env: AgentEnv): PreflightFactory {
   return async ({ cwd, tools }) => {
-    const guard = makeGuard({ root: cwd, denyBash: env.cfg.guard.denyBash, finalizeTools: ['propose_plan'] });
+    const guard = roleGuard('preflight', cwd, env.cfg.guard.denyBash);
     const session = await createRoleSession(env, {
       role: 'preflight',
       cwd,

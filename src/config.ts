@@ -70,7 +70,9 @@ export interface IraConfig {
    * the hard timeout fell at the same instant as the budget: 2 of 8 runs lost their verdict, one while writing it.
    * `finalVerifyMaxMs` caps the whole window (checking + stop); a min above it is clamped down to it. The run-level check
    * runs inside the window, so it uses up checking time, never the stop.
-   * `finalVerifyMarginMs`: always left free before the deadline (verification is skipped if less than twice it remains).
+   * `finalVerifyMarginMs`: left free between the window and the deadline (verification is skipped if less than twice it
+   * remains). A verdict being written when the window ends may use up to all of it, but never the last half before the
+   * deadline (verdictHoldMs).
    * `verifierGraceMs`: once wrap-up starts, a running task verifier is told to deliver its verdict; after this long it is finalized.
    * The reserve grows when needed to hold the drain (workerGraceMs + finalizeGraceMs for the last workers, then
    * verifierGraceMs + finalizeGraceMs for their verifiers) + the window + the margin, still capped at 25% of the run.

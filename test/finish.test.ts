@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { done, makeHarness, passAll, write, type Harness } from './helpers/harness.js';
-import { sleep } from './helpers/fake-agent.js';
+import { sleep, type FakeAgent } from './helpers/fake-agent.js';
 
 /** Fresh objects every time: final verification mutates criterion statuses in place. */
 const dod2 = () => [
@@ -310,12 +310,13 @@ test('the removed disposable worktrees leave no stray branches behind', async ()
 });
 
 test('wrap-up final verifier that ignores the steer still delivers when finalized; unchecked criteria and leftovers reach run.json and RUN_REPORT.md', async () => {
-  const h = await makeHarness({
+  const h: Harness = await makeHarness({
     workers: 1,
-    deadlineMs: 2400,
     cfg: {
-      wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 400, finalVerifyMaxMs: 400 },
-      budgets: { finalizeGraceMs: 150 },
+      // The window (3 s: 2 s of checking, a 1 s graceful stop) also pays for its checkout, which takes a while on a starved
+      // machine; the reserve is only an upper bound (the worker brings the deadline close, h.endsIn).
+      wrapUp: { reserveMinMs: 15_000, reserveFraction: 0, workerGraceMs: 4000, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 3000, finalVerifyMaxMs: 3000 },
+      budgets: { finalizeGraceMs: 1000 },
     },
     planner: (n, { board, store }) => {
       if (n === 1) {
@@ -325,13 +326,14 @@ test('wrap-up final verifier that ignores the steer still delivers when finalize
     },
     worker: async (_t, cwd, { agent }) => {
       write(cwd, 'out.txt', 'ready');
-      for (let i = 0; i < 1000 && !agent.steers.length; i++) await new Promise((r) => setTimeout(r, 5));
+      h.endsIn(15_050);
+      while (!agent.steers.length && !agent.aborted) await new Promise((r) => setTimeout(r, 5));
       return done('wrapped up when told', { status: 'partial' });
     },
     finalVerifierHearsAll: true,
     finalVerifier: async ({ text, prompt, agent }) => {
       if (text === prompt) {
-        await agent.idle(5_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
+        await agent.idle(10_000); // keeps exploring and ignores the steer (Nov 15), until the budget aborts it
         return 'no-report';
       }
       if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
@@ -1004,4 +1006,115 @@ test('a wrap-up that cannot check the new head (no time left) does not keep the 
   } finally {
     h.cleanup();
   }
+});
+
+test('wrap-up final verifier: the time its session takes to start comes out of checking, not out of the graceful stop', async () => {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    cfg: {
+      wrapUp: { reserveMinMs: 15_000, reserveFraction: 0, workerGraceMs: 4000, hardStopMs: 0, finalVerifyMarginMs: 100, finalVerifyFraction: 0, finalVerifyMinMs: 4000, finalVerifyMaxMs: 4000 },
+      budgets: { finalizeGraceMs: 1200 },
+    },
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['out.txt'] });
+        board.add([task('long job')]);
+      }
+    },
+    worker: async (_t, cwd, { agent }) => {
+      write(cwd, 'out.txt', 'ready');
+      h.endsIn(15_050);
+      while (!agent.steers.length && !agent.aborted) await new Promise((r) => setTimeout(r, 5));
+      return done('wrapped up when told', { status: 'partial' });
+    },
+    finalVerifierStartMs: 1500,
+    finalVerifierHearsAll: true,
+    finalVerifier: async ({ text, prompt, agent }) => {
+      if (text === prompt) await agent.idle(10_000); // checks until its budget ends
+      if (!/Do not call any tool except report_dod/.test(text)) return 'no-report';
+      return { items: [{ id: 'd1', status: 'pass', evidence: 'out.txt exists' }, { id: 'd2', status: 'pass', evidence: 'says ready' }] };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'stopped');
+    const fv = events(h, 'final_verify');
+    assert.equal(fv.length, 1);
+    assert.equal(fv[0].reason, 'finished', 'finalized and delivered: the budget ended before the window did');
+    assert.deepEqual(fv[0].items, ['d1:pass', 'd2:pass']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('verdictHoldMs: up to the margin, never into its last half before the deadline', async () => {
+  const { verdictHoldMs } = await import('../src/loop.js');
+  assert.equal(verdictHoldMs(20_000, 10_000, 2000), 2000, 'time to spare: the whole margin');
+  assert.equal(verdictHoldMs(12_000, 10_000, 2000), 1000, 'the window ends at the margin: half of it stays free');
+  assert.equal(verdictHoldMs(10_500, 10_000, 2000), 0, 'already inside it: no hold');
+});
+
+test('wrap-up final verifier: the window’s end waits for a report_dod being written, for a limited time; stop --now does not wait', async () => {
+  const run = async (marginMs: number, script: (o: { agent: FakeAgent; h: Harness; since: () => number }) => Promise<boolean>) => {
+    const h: Harness = await makeHarness({
+      workers: 1,
+      cfg: {
+        wrapUp: { reserveMinMs: 25_000, reserveFraction: 0, workerGraceMs: 4000, hardStopMs: 0, finalVerifyMarginMs: marginMs, finalVerifyFraction: 0, finalVerifyMinMs: 2500, finalVerifyMaxMs: 2500 },
+        budgets: { finalizeGraceMs: 300 },
+      },
+      planner: (n, { board, store }) => {
+        if (n === 1) {
+          store.update({ dod: dod2(), deliverables: ['out.txt'] });
+          board.add([task('long job')]);
+        }
+      },
+      worker: async (_t, cwd, { agent }) => {
+        write(cwd, 'out.txt', 'ready');
+        h.endsIn(25_050);
+        while (!agent.steers.length && !agent.aborted) await new Promise((r) => setTimeout(r, 5));
+        return done('wrapped up when told', { status: 'partial' });
+      },
+      finalVerifier: async ({ agent }) => {
+        const t0 = Date.now(); // the window ends at most 2.5 s from here
+        agent.startToolCall('report_dod');
+        if (!(await script({ agent, h, since: () => Date.now() - t0 }))) return 'no-report';
+        return { items: [{ id: 'd1', status: 'pass', evidence: 'exists' }, { id: 'd2', status: 'pass', evidence: 'ready' }] };
+      },
+    });
+    try {
+      assert.equal(await h.orch.run(), 'stopped');
+      assert.ok(h.store.msUntilDeadline() > 0, 'the run ended before its deadline');
+      return { statuses: h.store.meta.dod.map((d) => d.status) };
+    } finally {
+      h.cleanup();
+    }
+  };
+  // Written past the window's end, within the margin: it lands.
+  const held = await run(5000, async ({ agent, since }) => {
+    await agent.idle(3500);
+    assert.ok(since() > 2500 || agent.aborted);
+    return !agent.aborted;
+  });
+  assert.deepEqual(held.statuses, ['pass', 'pass'], 'held until the verdict landed');
+  // Never finishes: cut off once the hold runs out (else it would run the script's 15 s out).
+  let cut = 0;
+  const capped = await run(600, async ({ agent, since }) => {
+    await agent.idle(15_000);
+    cut = since();
+    return !agent.aborted;
+  });
+  assert.deepEqual(capped.statuses, ['unknown', 'unknown']);
+  assert.ok(cut < 10_000, `the hold is capped (cut off after ${cut} ms)`);
+  // `ira stop --now` during the hold cuts it at once.
+  let stopped = 0;
+  const now = await run(10_000, async ({ agent, h, since }) => {
+    await agent.idle(3000);
+    if (agent.aborted) return false;
+    const at = since();
+    fs.writeFileSync(h.store.paths.stopFlag, 'now');
+    await agent.idle(15_000);
+    stopped = since() - at;
+    return !agent.aborted;
+  });
+  assert.deepEqual(now.statuses, ['unknown', 'unknown']);
+  assert.ok(stopped > 0 && stopped < 4000, `stop --now does not wait (${stopped} ms)`);
 });

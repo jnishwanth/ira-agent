@@ -611,11 +611,15 @@ test('verifier: server outage during verification requeues the task without burn
 // ------------------------------------------------------------------ wrap-up of in-flight work
 const WRAP_CFG = { wrapUp: { reserveMinMs: 600, reserveFraction: 0, workerGraceMs: 150, hardStopMs: 0, finalVerifyMarginMs: 100 } };
 
+// For tests whose worker brings the deadline close (h.endsIn): a reserve wide enough for git on a starved machine. Nothing
+// waits it out; the run ends when its work does.
+const WIDE_RESERVE_MS = 15_000;
+const WIDE_WRAP_CFG = { wrapUp: { ...WRAP_CFG.wrapUp, reserveMinMs: WIDE_RESERVE_MS, finalVerifyFraction: 0, finalVerifyMinMs: 10_000, finalVerifyMaxMs: 10_000 } };
+
 test('deadline reserve: a worker still running is steered to finish, its work is kept, and final verification still gets its time', async () => {
-  const h = await makeHarness({
+  const h: Harness = await makeHarness({
     workers: 1,
-    deadlineMs: 2400,
-    cfg: WRAP_CFG,
+    cfg: { wrapUp: { ...WIDE_WRAP_CFG.wrapUp, workerGraceMs: 4000 } },
     planner: (n, { board, store }) => {
       if (n === 1) {
         store.update({ dod: structuredClone(TEST_PLAN.dod) }); // a copy: final verification mutates it
@@ -624,17 +628,19 @@ test('deadline reserve: a worker still running is steered to finish, its work is
     },
     worker: async (_t, cwd, { agent }) => {
       write(cwd, 'out.txt', 'half done');
-      for (let i = 0; i < 1000 && !agent.steers.length; i++) await sleep(5); // keeps working until told the run is ending
+      h.endsIn(WIDE_RESERVE_MS + 50);
+      while (!agent.steers.length && !agent.aborted) await sleep(5); // keeps working until told the run is ending
+      if (!agent.steers.length) return 'no-result' as const; // cut off without ever being told
       return done('wrapped up when told', { status: 'partial', followups: ['finish the rest'] });
     },
     finalVerifier: passAll,
   });
   try {
-    const t0 = Date.now();
     assert.equal(await h.orch.run(), 'stopped');
     assert.equal(h.store.meta.stopReason, 'deadline reached');
-    assert.ok(Date.now() - t0 < 2600, 'the run ended by its deadline instead of waiting for the worker');
+    assert.ok(h.store.msUntilDeadline() > 0, 'the run ended by its deadline instead of waiting for the worker');
     assert.equal(h.board.get('t1')!.status, 'done', 'the partial work was committed, not lost');
+    assert.equal(h.board.get('t1')!.result!.summary, 'wrapped up when told', 'steered, not cut off');
     assert.equal(h.board.get('t1')!.result!.status, 'partial');
     assert.ok(h.events().some((e) => e.type === 'wrap_up_started' && e.running?.includes('t1')));
     assert.equal(h.finalPrompts.length, 1, 'final verification ran inside the reserve');
@@ -645,10 +651,9 @@ test('deadline reserve: a worker still running is steered to finish, its work is
 });
 
 test('deadline reserve: a worker that ignores the steer is cut off after the grace period and what it wrote is kept', async () => {
-  const h = await makeHarness({
+  const h: Harness = await makeHarness({
     workers: 1,
-    deadlineMs: 2400,
-    cfg: WRAP_CFG,
+    cfg: WIDE_WRAP_CFG,
     planner: (n, { board, store }) => {
       if (n === 1) {
         store.update({ dod: structuredClone(TEST_PLAN.dod) }); // a copy: final verification mutates it
@@ -657,6 +662,7 @@ test('deadline reserve: a worker that ignores the steer is cut off after the gra
     },
     worker: async (_t, cwd, { agent }) => {
       write(cwd, 'out.txt', 'work in progress');
+      h.endsIn(WIDE_RESERVE_MS + 50);
       while (!agent.aborted) await sleep(5); // never reacts to the steer
       return 'no-result' as const;
     },
@@ -729,8 +735,7 @@ test('endgame: a missing deliverable gets the last stretch: its writer stops wai
 test('endgame with no task that writes the missing deliverable: the planner is asked for exactly that', async () => {
   const h: Harness = await makeHarness({
     workers: 1,
-    deadlineMs: 2500,
-    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } }, // capped at 30% of the run: 750 ms
+    cfg: { wrapUp: { reserveMinMs: 300, reserveFraction: 0, workerGraceMs: 100, hardStopMs: 0, finalVerifyMarginMs: 100, endgameMinMs: 60_000, endgameFraction: 0, endgameMaxMs: 60_000 } },
     planner: (n, { board, store, prompt }) => {
       if (n === 1) {
         store.update({ dod: structuredClone(TEST_PLAN.dod), deliverables: ['REPORT.md'] });
@@ -740,9 +745,12 @@ test('endgame with no task that writes the missing deliverable: the planner is a
       if (/ENDGAME/.test(prompt) && !board.all().some((t) => t.title === 'write report')) board.add([task('write report', { touches: ['REPORT.md'] })]);
       else if (fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md'))) return { declare: 'done' };
     },
-    worker: async (t, cwd) => {
+    worker: async (t, cwd, { agent }) => {
       write(cwd, t.title === 'notes' ? 'notes/a.md' : 'REPORT.md', 'x');
-      if (t.title === 'notes') await sleep(1600); // still researching when the endgame (last 750 ms of work time) begins
+      if (t.title === 'notes') {
+        h.endsIn(20_000); // the endgame (the last 60 s of work time) begins while this task is still researching
+        while (!h.board.all().some((x) => x.title === 'write report') && !agent.aborted) await sleep(5);
+      }
       return done();
     },
   });
@@ -1787,7 +1795,7 @@ test('endgame ends once the main deliverable exists: notes still missing do not 
 test('planAhead: a finished task with nothing pending and a task still running asks the planner then, once per finished task; off by default', async () => {
   for (const planAhead of [false, true]) {
     const seen: string[] = []; // the board at each plan-ahead call
-    const h = await makeHarness({
+    const h: Harness = await makeHarness({
       workers: 2,
       cfg: { planAhead },
       planner: (n, { board, store, prompt }) => {
@@ -1800,8 +1808,10 @@ test('planAhead: a finished task with nothing pending and a task still running a
         if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
         if (n === 2 && planAhead) board.add([task('next', { touches: ['n'] })]); // planned while "slow" runs
       },
-      worker: async (t, cwd) => {
-        await sleep(t.title === 'slow' ? 400 : 20);
+      worker: async (t, cwd, { agent }) => {
+        // "slow" outlasts what the test watches for, however long git takes (a fixed 400 ms did not on a starved machine).
+        const over = () => (planAhead ? seen.length >= 2 : h.events().some((e) => e.type === 'task_end' && e.id === 't1'));
+        for (const end = Date.now() + 15_000; t.title === 'slow' && !over() && !agent.aborted && Date.now() < end; ) await sleep(10);
         write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
         return done(t.title);
       },
@@ -1827,12 +1837,13 @@ test('planAhead: a finished task with nothing pending and a task still running a
 
 test('planAhead: a task waiting on a running one is not startable work; a ready one is', async () => {
   for (const blocked of [true, false]) {
-    const seen: Array<{ ready: string[]; running: string[] }> = []; // the board at each plan-ahead call
-    const h = await makeHarness({
+    const seen: Array<{ ready: string[]; running: string[]; why: string }> = []; // the board at each plan-ahead call
+    const h: Harness = await makeHarness({
       workers: 2,
       cfg: { planAhead: true },
       planner: (n, { board, store, prompt }) => {
-        if (/Nothing is queued behind/.test(prompt)) seen.push({ ready: board.ready().map((t) => t.id), running: board.byStatus('running').map((t) => t.id) });
+        const why = /Nothing is queued behind|No queued task can start yet \(waiting on other tasks: [^)]*\)/.exec(prompt)?.[0];
+        if (why) seen.push({ ready: board.ready().map((t) => t.id), running: board.byStatus('running').map((t) => t.id), why });
         if (n === 1) {
           store.update({ dod: TEST_PLAN.dod, deliverables: ['a.txt'], approach: 'x' });
           // t3 waits for t2 (blocked) or for nothing, but shares t1's files, so it starts only once t1 is done.
@@ -1841,8 +1852,10 @@ test('planAhead: a task waiting on a running one is not startable work; a ready 
         }
         if (board.byStatus('pending').length + board.byStatus('running').length === 0) return { declare: 'done' };
       },
-      worker: async (t, cwd) => {
-        await sleep(t.title === 'slow' ? 400 : t.title === 'after' ? 150 : 20);
+      worker: async (t, cwd, { agent }) => {
+        // Tasks run until the call the test watches for was made (or 15 s: a trigger that never fires fails below).
+        const until = t.title === 'quick' ? 0 : t.title === 'after' && blocked ? 2 : 1;
+        for (const end = Date.now() + 15_000; seen.length < until && !agent.aborted && Date.now() < end; ) await sleep(10);
         write(cwd, `${t.touches![0]}/${t.id}.txt`, 'x\n');
         return done(t.title);
       },
@@ -1852,7 +1865,10 @@ test('planAhead: a task waiting on a running one is not startable work; a ready 
       // Blocked: t1 ends while t3 waits for t2, so nothing can start: the planner is asked then (and again once t3 runs).
       // Not blocked: t3 starts the moment t1 ends, then runs alone with t2: asked only when nothing is ready.
       assert.ok(seen.every((r) => r.ready.length === 0), 'never while a task was ready to start');
-      if (blocked) assert.ok(seen.some((r) => r.running.includes('t2')), 'asked while t2 ran and t3 waited for it (the first version waited for t2 to end)');
+      // The first version waited for t2 to end; asking on every tick would add calls while t2 runs.
+      if (blocked) assert.deepEqual(seen.map((r) => r.running), [['t2'], ['t3']], 'once while t3 waited for t2, once while t3 ran');
+      if (blocked) assert.deepEqual(seen.map((r) => r.why), ['No queued task can start yet (waiting on other tasks: t3)', 'Nothing is queued behind'], 'the planner is told which it is');
+      else assert.deepEqual(seen[0]?.running, ['t2', 't3'], 'asked once t3, which was ready, had started');
     } finally {
       h.cleanup();
     }

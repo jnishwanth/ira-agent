@@ -119,3 +119,18 @@ test('guard: the policy block names a result tool to report in only for roles th
   assert.match(reason({ finalizeTools: ['propose_plan'] }), /or report it in propose_plan\.$/);
   assert.doesNotMatch(reason({ finalizeTools: ['add_tasks', 'update_task'], finalizeHint: 'make your board edits now' }), /report it in/);
 });
+
+test('roleGuard: a finalizing role may call its own result tool (the planner: its board tools) and nothing else', async () => {
+  const { roleGuard } = await import('../src/agent/factory.js');
+  const { PLANNER_BOARD_TOOLS } = await import('../src/agent/run-agent.js');
+  const own = { worker: ['finish_task'], verifier: ['verdict'], finalverify: ['report_dod'], redteam: ['report_findings'], planner: PLANNER_BOARD_TOOLS, preflight: ['propose_plan'] };
+  const every = [...new Set([...Object.values(own).flat(), 'read', 'bash', 'ask_user'])];
+  for (const role of Object.keys(own) as (keyof typeof own)[]) {
+    let handler: any;
+    const g = roleGuard(role, '/ira-guard-test', []);
+    g.extension({ on: (n: string, h: any) => void (n === 'tool_call' && (handler = h)) } as any);
+    g.state.finalizing = true;
+    const allowed = every.filter((toolName) => !handler({ toolName, input: { command: 'ls' } })?.block);
+    assert.deepEqual(allowed.sort(), [...own[role]].sort(), role);
+  }
+});

@@ -339,14 +339,21 @@ test('mainDeliverable: the first declared deliverable that names a file', async 
   const { mainDeliverable } = await import('../src/board.js');
   assert.equal(mainDeliverable(['A written verdict, cited', '`REPORT.md` — the answer', 'notes/']), 'REPORT.md');
   assert.equal(mainDeliverable(['only prose']), undefined);
-  // Notes listed first (A/B run 2026-11-26-1608): a document in a directory of declared documents is not the main one.
-  assert.equal(mainDeliverable(['notes/constrained-decoding.md', 'notes/reasoning-effort.md', 'notes/serving.md', 'REPORT.md']), 'REPORT.md');
-  assert.equal(mainDeliverable(['notes/a.md', 'notes/b.md', 'docs/REPORT.md']), 'docs/REPORT.md', 'alone in its directory');
-  assert.equal(mainDeliverable(['src/a.js', 'src/b.js', 'README.md']), 'src/a.js', 'code in a shared directory is not notes');
-  assert.equal(mainDeliverable(['REPORT.md', 'README.md', 'notes/a.md']), 'REPORT.md', 'the workspace root is not a notes directory');
-  assert.equal(mainDeliverable(['notes/a.md', 'notes/b.md']), 'notes/a.md', 'all notes: the first');
-  assert.equal(mainDeliverable(['src/semver.js', 'bin/semver.js', 'test/a.test.js', 'test/b.test.js', 'README.md']), 'src/semver.js');
-  assert.equal(mainDeliverable(undefined), undefined);
+  // Notes listed first (A/B run 2026-11-26-1608).
+  for (const [list, main, why] of [
+    [['notes/constrained-decoding.md', 'notes/reasoning-effort.md', 'notes/serving.md', 'REPORT.md'], 'REPORT.md', 'the run'],
+    [['notes/a.md', 'REPORT.md'], 'REPORT.md', 'one notes file'],
+    [['notes/', 'REPORT.md'], 'REPORT.md', 'the folder itself'],
+    [['notes/x/a.md', 'research/y/b.csv', 'work/scratch/c.json', 'sources/d.txt', 'REPORT.md'], 'REPORT.md', 'every notes-like folder, at any depth'],
+    [['docs/REPORT.md', 'docs/appendix.md', 'data/results.csv'], 'docs/REPORT.md', 'listed first, sharing its folder'],
+    [['report/REPORT.md', 'report/sources.md', 'notes/'], 'report/REPORT.md', 'a file named like a notes folder is not in one'],
+    [['docs/guide.md', 'docs/api.md', 'README.md'], 'docs/guide.md', 'documents that are the deliverable'],
+    [['research/train.py', 'README.md'], 'research/train.py', 'code is not notes'],
+    [['Sources/', 'README.md'], 'Sources', 'a Swift package'],
+    [['src/semver.js', 'bin/semver.js', 'test/a.test.js', 'README.md'], 'src/semver.js', 'the planner’s order'],
+    [['notes/a.md', 'notes/b.md'], 'notes/a.md', 'all notes: the first'],
+  ] as const)
+    assert.equal(mainDeliverable([...list]), main, why);
 });
 
 test('touchesError names the problem for touches that are not a list of strings', async () => {
