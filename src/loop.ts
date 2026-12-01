@@ -17,7 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
-import { citationGaps, collectRunStats, healthLines, type CitationGaps } from './stats.js';
+import { citationGaps, collectRunStats, healthLines, searchAlert, webLine, type CitationGaps, type RunStats } from './stats.js';
 import { processTraces, traceCount, type ProcessTraces } from './traces.js';
 import { formatDuration } from './fsutil.js';
 
@@ -368,6 +368,8 @@ export class Orchestrator {
     ];
     const web = this.evidence.line();
     if (web) lines.push(web);
+    const trouble = this.evidence.searchTrouble();
+    if (trouble) lines.push(`${trouble} Plan for it: name the sites and pages to start from in task instructions instead of open-ended searches.`);
     const missing = this.missingDeliverables();
     if (missing.length) lines.push(`Deliverables not written yet: ${missing.join(', ')}.`);
     return lines.join('\n');
@@ -484,13 +486,22 @@ export class Orchestrator {
     });
   }
 
-  /** Health lines for the report, from the run's own logs. Never blocks the report: on any error, none. */
-  private health(): string[] | undefined {
+  /** The run's numbers for the report, from its own logs. Never blocks the report: on any error, none. */
+  private stats(): RunStats | undefined {
     try {
-      return healthLines(collectRunStats(this.d.store.paths.runDir));
+      return collectRunStats(this.d.store.paths.runDir);
     } catch {
       return undefined;
     }
+  }
+
+  /** Every event of a worker session: what it read on the web, and whether search still answers. */
+  private observeWeb(taskId: string, e: any): void {
+    const change = this.evidence.observe(taskId, e);
+    if (!change) return;
+    const error = this.evidence.snapshot.search?.error;
+    this.event(change === 'down' ? 'search_down' : 'search_up', change === 'down' ? { id: taskId, error } : { id: taskId });
+    this.d.journal.entry(change === 'down' ? `Web search stopped answering: ${error ?? 'no answer'}. The run goes on; planner and workers are told.` : 'Web search answers again.');
   }
 
   private reserveMs(): number {
@@ -871,7 +882,7 @@ export class Orchestrator {
     // A retry continues from the previous attempt's work instead of redoing it (a rejected research note is usually
     // one gap away from done). If the patch no longer applies to the moved branch, the worker is pointed at it.
     const previous = await this.carryForward(task);
-    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls }, previous);
+    const prompt = buildWorkerPrompt(this.d.promptCtx(), task, { outputTokens: this.workerBudgets.outputTokens, toolCalls: this.workerBudgets.toolCalls }, previous, this.evidence.searchTrouble());
     const soft = new AbortController();
     this.taskSoft.set(task.id, soft);
     let handle: WorkerHandle | undefined;
@@ -879,7 +890,7 @@ export class Orchestrator {
     try {
       handle = await factory.worker({ task, cwd, prompt });
       this.recordSession('worker', handle, task);
-      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.evidence.observe(task.id, e) });
+      run = await runAgent(handle.agent, { prompt, budgets: this.workerBudgets, isDone: () => !!handle!.result(), guard: handle.guard, signal: this.hardStop.signal, softStop: AbortSignal.any([this.softStop.signal, soft.signal]), softGraceMs: this.d.cfg.wrapUp.workerGraceMs, holdBash: true, serverUp: this.d.serverUp, tickMs: this.d.tickMs, onEvent: (e) => this.observeWeb(task.id, e) });
     } catch (err: any) {
       run = { reason: 'error', error: String(err?.message ?? err), usage: { input: 0, output: 0, toolCalls: 0, turns: 0 }, steered: false, finalized: false };
     }
@@ -1127,7 +1138,8 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: this.health() }));
+    const stats = this.stats();
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: stats && healthLines(stats), web: stats && webLine(stats), alert: stats && searchAlert(stats) }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

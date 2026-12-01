@@ -123,7 +123,8 @@ export function renderRunContext(ctx: PromptContext): string {
   return parts.filter(Boolean).join('\n\n');
 }
 
-export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean; displaced?: string[] }): string {
+/** `searchTrouble`: web search is down (Evidence.searchTrouble). In the task section, not the run context: it changes during a run. */
+export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outputTokens: number; toolCalls: number }, previous?: { applied: boolean; patch: string; files?: boolean; displaced?: string[] }, searchTrouble?: string): string {
   const lines = [
     renderRunContext(ctx),
     `\n# Your task: ${task.id} — ${task.title}`,
@@ -144,6 +145,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
     const more = previous.displaced.length > 3 ? ` (and ${previous.displaced.length - 3} older ones in ${path.dirname(previous.displaced[0])})` : '';
     lines.push(`Earlier saves of this task's work are also kept (they may already be in this checkout): ${previous.displaced.slice(-3).join(', ')}${more}. If something useful in them is missing here, reuse it.`);
   }
+  if (searchTrouble) lines.push(`\n# Web search is down\n${searchTrouble} Try it once if this task needs it, but do not keep retrying: open pages you know (official docs, GitHub, arXiv) and follow their links (web_fetch with links: true), and say in finish_task what you could not search for.`);
   lines.push(`\nBudget: about ${budget.toolCalls} tool calls and ${Math.round(budget.outputTokens / 1000)}k output tokens. Start now.`);
   return lines.join('\n');
 }

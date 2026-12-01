@@ -7,6 +7,8 @@ import { Orchestrator, persistBoard } from './loop.js';
 import { RunStore } from './run.js';
 import { describeServer, isServerUp } from './server.js';
 import { sleepManager } from './sleep.js';
+import { Evidence } from './evidence.js';
+import { checkSearch } from './websearch.js';
 import { Workspace } from './workspace.js';
 import { piSessionFactory } from './agent/factory.js';
 import { loadProjectInstructions } from './agent/prompts.js';
@@ -52,6 +54,14 @@ export async function runDaemon(runDir: string): Promise<number> {
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
 
+  // Checked here too, not only by the CLI: this is the process that will search. A run whose search is down goes on (the user
+  // is gone, and not all work needs it), but the planner, the workers and the report say so.
+  const evidence = new Evidence(`${store.paths.state}/evidence.json`);
+  const search = await checkSearch(cfg.webExtension);
+  journal.event('search_check', { ...search });
+  evidence.noteCheck(search);
+  if (search.state === 'failed') journal.entry(`Web search is down: ${search.detail ?? 'no answer'}. The run starts without it; planner and workers are told.`);
+
   try {
     const env = await createAgentEnv(cfg, store.paths);
     const ws = Workspace.open(runDir, store.meta.slug, store.meta.branch, store.meta.repoPath, store.meta.baseSha);
@@ -65,6 +75,7 @@ export async function runDaemon(runDir: string): Promise<number> {
       factory: piSessionFactory(env, { board, store, persist }),
       promptCtx: () => ({ meta: store.meta, projectInstructions }),
       serverUp: () => isServerUp(env.model.serverUrl),
+      evidence,
     });
     const end = await orch.run();
     return end === 'failed' ? 1 : 0;

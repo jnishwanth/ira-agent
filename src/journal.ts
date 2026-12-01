@@ -47,6 +47,10 @@ export interface ReportInput {
   missingDeliverables?: string[];
   /** Run-health lines from the logs (stats.healthLines), rendered under Stats. */
   health?: string[];
+  /** What the run searched and read, in one line of the header (stats.webLine). */
+  web?: string;
+  /** A condition the whole run should be read under, right below the outcome (stats.searchAlert). */
+  alert?: string;
   now?: Date;
 }
 
@@ -112,10 +116,12 @@ export function renderReport(input: ReportInput): string {
   out.push(`# Run report: ${meta.objective.split('\n')[0].slice(0, 120)}`);
   out.push('');
   out.push(outcomeLine(meta, tasks));
+  if (input.alert) out.push('', `⚠️ ${input.alert}`);
   out.push('');
   out.push(`- Run: \`${meta.id}\` · ${formatDuration(elapsedMs)} · phase \`${meta.phase}\``);
   out.push(`- Branch: \`${meta.branch}\`${meta.repoPath ? ` in \`${meta.repoPath}\`` : ''}`);
   out.push(`- Workspace: \`${meta.runDir}/ws\``);
+  if (input.web) out.push(`- ${input.web}`);
 
   // 1. Flagged assumptions come first: these are decisions the agent made for you.
   const assumed = tasks.flatMap((t) => (t.result?.assumptions ?? []).map((a) => ({ id: t.id, title: t.title, text: a })));

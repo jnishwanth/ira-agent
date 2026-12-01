@@ -13,8 +13,9 @@ import { createAgentEnv } from './agent/session.js';
 import { piPreflightFactory } from './agent/factory.js';
 import { RunStore, createRun, listRuns, resolveRun, runPaths, type RunMeta } from './run.js';
 import { gitCommonDir, sandboxed, writeSeatbeltProfile } from './sandbox.js';
-import { collectRunStats, collectTaskStats, healthLines, renderStats, renderTasks } from './stats.js';
+import { collectRunStats, collectTaskStats, healthLines, renderStats, renderTasks, searchAlert, webLine } from './stats.js';
 import { isServerUp } from './server.js';
+import { checkSearch, searchGate } from './websearch.js';
 import { Workspace } from './workspace.js';
 
 const fmtTok = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`);
@@ -72,6 +73,7 @@ interface StartOptions {
   foreground?: boolean;
   /** commander sets this to false for --no-preflight */
   preflight?: boolean;
+  allowNoSearch?: boolean;
 }
 
 async function startRun(objective: string, o: StartOptions): Promise<number> {
@@ -92,6 +94,9 @@ async function startRun(objective: string, o: StartOptions): Promise<number> {
   const workers = o.workers ? Number(o.workers) : cfg.workers;
   if (!Number.isInteger(workers) || workers < 1 || workers > 8) throw new Error('--workers must be an integer 1-8');
   const repoPath = o.repo ? path.resolve(o.repo) : undefined;
+  const search = searchGate(await checkSearch(cfg.webExtension), !!o.allowNoSearch);
+  if (search.message) console.error(search.message);
+  if (!search.start) return 1;
 
   const meta = createRun({ home, objective, deadline, workers, repoPath, check: o.check, now });
   const store = RunStore.open(meta.runDir);
@@ -168,6 +173,7 @@ export async function runCli(argv: string[]): Promise<void> {
     .option('--workers <n>', 'parallel workers (default 2; Splash shares one machine, so more rarely helps: `ira stats` shows tok/s per requests in flight)')
     .option('--check <cmd>', 'shell command that must pass before work is accepted (e.g. "npm test")')
     .option('--no-preflight', 'skip the interactive questions and plan approval; the planner plans on its own')
+    .option('--allow-no-search', 'start even if web search is down (otherwise IRA refuses to start)')
     .option('--foreground', 'run attached to this terminal instead of in the background')
     .action(async (objective: string | undefined, o: StartOptions) => {
       if (!objective) return program.help({ error: true });
@@ -229,14 +235,14 @@ export async function runCli(argv: string[]): Promise<void> {
     if (fs.existsSync(p.report)) return void console.log(fs.readFileSync(p.report, 'utf8'));
     // Still running, or a run from before the rename (it wrote MORNING.md): render from the saved state.
     const ws = Workspace.open(meta.runDir, meta.slug, meta.branch, meta.repoPath, meta.baseSha);
-    const health = (() => {
+    const stats = (() => {
       try {
-        return healthLines(collectRunStats(meta.runDir));
+        return collectRunStats(meta.runDir);
       } catch {
         return undefined;
       }
     })();
-    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, health }));
+    console.log(renderReport({ meta, tasks: loadBoard(meta).all(), commits: await ws.commitsSinceBase().catch(() => []), evidence: new Evidence(`${p.state}/evidence.json`).line() || undefined, missingDeliverables: fs.existsSync(p.ws) ? missingDeliverables(meta.deliverables, p.ws) : undefined, health: stats && healthLines(stats), web: stats && webLine(stats), alert: stats && searchAlert(stats) }));
   };
   program.command('report [run]').description('print the run report').action(printReport);
   program
