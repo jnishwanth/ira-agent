@@ -3,7 +3,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js';
 import { atomicWriteString } from '../fsutil.js';
-import { memoryNote, namedSources, seenIn } from '../leads.js';
+import { markMemory } from '../leads.js';
 import type { RunStore } from '../run.js';
 
 const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ type: 'text' as const, text: t }], details: {}, ...extra });
@@ -72,25 +72,6 @@ export interface PlannerCtx {
   declared: { evidence?: string };
   /** Successful planning actions (set_plan/add/update/cancel/declare): the loop's stall detector counts these. */
   actions: { count: number };
-}
-
-/**
- * Marks the sources these tasks name from memory (leads.ts) and says so. The mark is what reaches the worker: 57 tasks of 34
- * runs had started before the planner call that added them was over, too late for the planner to rewrite them. Fails open.
- */
-function markMemory(store: RunStore, board: Board, ids: string[]): string[] {
-  try {
-    const tasks = ids.map((id) => board.get(id)).filter((t) => t !== undefined);
-    const named = tasks.map((t) => ({ id: t.id, sources: namedSources(`${t.instructions}\n${t.doneWhen}`) }));
-    const p = store.paths;
-    const seen = named.some((t) => t.sources.length) ? seenIn({ texts: [store.meta.objective], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions }) : () => true;
-    const marked = named.map((t) => ({ id: t.id, sources: t.sources.filter((s) => !seen(s)) }));
-    for (const t of marked) board.update(t.id, { fromMemory: t.sources.length ? t.sources : undefined });
-    const note = memoryNote(marked);
-    return note ? [note] : [];
-  } catch {
-    return [];
-  }
 }
 
 export function renderPlanFile(store: RunStore): string {

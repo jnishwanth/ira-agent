@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import os from 'node:os';
 import { collectFacts, output, renderFacts } from '../src/facts.js';
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, renderRunContext } from '../src/agent/prompts.js';
 import { Board } from '../src/board.js';
@@ -25,11 +24,12 @@ test('output: a command that fails or is not installed has none', async () => {
   assert.equal(await output('/no/such/tool', []), undefined);
 });
 
-test('collectFacts on this machine: no user, host or path in them', async () => {
-  const text = (await collectFacts({ id: 'm' }, {})).join('\n');
-  for (const secret of [os.userInfo().username, os.hostname(), os.homedir()]) assert.ok(!text.includes(secret), secret);
-  assert.match(text, /^Today: \d{4}-\d\d-\d\d\nMachine: [^\n]*\d+ GB\n/);
-  assert.match(text, /Installed: [^\n]*node/);
+test('collectFacts asks for nothing that names the user or the machine', async () => {
+  const asked: string[] = [];
+  const text = (await collectFacts({ id: 'm' }, {}, { platform: 'darwin', cpu: 'cpu', memBytes: 2 ** 30, now, run: async (cmd, args) => (asked.push([cmd, ...args].join(' ')), '/Users/secret-user on secret-host') })).join('\n');
+  assert.ok(asked.length > 5 && asked.every((c) => /^sw_vers -productVersion$|^\w+ (--version|-version|version)$/.test(c)), asked.join('; '));
+  assert.match(text, /\nInstalled: git node npm [^\n]*$/);
+  assert.doesNotMatch(text.replace(/^Machine:.*$/m, ''), /secret/, 'what a tool prints is not shown, only that it answers');
 });
 
 test('the facts are in every role’s run context, the same bytes, and a run without them keeps its old prompt', () => {

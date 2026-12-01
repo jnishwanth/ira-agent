@@ -201,6 +201,7 @@ export function buildVerifierPrompt(
     `\n# Task under review: ${task.id} — ${task.title}`,
     task.instructions,
     `\nDone when: ${task.doneWhen}`,
+    task.fromMemory?.length ? `The planner named these sources from memory, unverified: ${task.fromMemory.join(', ')}. The worker may have replaced one that was wrong or out of date: judge the source it used, not whether it is the one named.` : '',
     task.check ? `Task check command: \`${task.check}\` (it passed).` : ctx.meta.check ? `Run-level check: \`${ctx.meta.check}\`.` : '',
     `\n# The worker's report\nstatus: ${result.status}\n${result.summary}${result.assumptions.length ? `\nAssumptions: ${result.assumptions.join('; ')}` : ''}`,
     warnings.length ? `\n# Notes from the automatic checks\n${warnings.map((w) => `- ${w}`).join('\n')}` : '',

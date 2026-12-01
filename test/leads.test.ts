@@ -3,19 +3,26 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { memoryNote, namedSources, seenIn } from '../src/leads.js';
+import { markMemory, memoryNote, namedSources, seenIn } from '../src/leads.js';
+import { applyPlan } from '../src/preflight.js';
 import { makePlannerTools } from '../src/agent/tools.js';
-import { buildWorkerPrompt, PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
+import { buildVerifierPrompt, buildWorkerPrompt, PLANNER_SYSTEM, PREFLIGHT_SYSTEM } from '../src/agent/prompts.js';
 import { collectRunStats, readSession, renderStats } from '../src/stats.js';
 import { createRun, RunStore } from '../src/run.js';
 import { Board } from '../src/board.js';
 
 test('namedSources: pages with or without a scheme, arXiv ids and DOIs, each once; not bare sites, files or placeholders', () => {
   const text = `Open XGrammar (arXiv:2411.15100, https://arxiv.org/abs/2411.15100v2), github.com/mlc-ai/xgrammar, https://www.Ollama.com/blog/structured-outputs/. DOI 10.1145/3539618.3591969,
-    then docs.vllm.ai/en/latest/features and https://github.com/ggml-org/llama.cpp/issues/32853#issuecomment-1 (see doi.org/10.1145/3539618.3591969).`;
-  assert.deepEqual(namedSources(text).sort(), ['10.1145/3539618.3591969', '2411.15100', 'docs.vllm.ai/en/latest/features', 'github.com/ggml-org/llama.cpp/issues/32853', 'github.com/mlc-ai/xgrammar', 'ollama.com/blog/structured-outputs']);
-  const none = 'Search restic.net and the docs at support.apple.com. Write notes/a.md and src/node.js/x.ts; run `npm test`. Use arxiv.org/abs/<id> or api.github.com/repos/{owner}. Version 10.5, 2026.12, 30 tok/s, 1234.5678, 3.14.';
+    then docs.vllm.ai/en/latest/features and https://github.com/ggml-org/llama.cpp/issues/32853#issuecomment-1 (see doi.org/10.1145/3539618.3591969), arXiv id 1409.0473, 2307.03172.`;
+  assert.deepEqual(namedSources(text).sort(), ['10.1145/3539618.3591969', '1409.0473', '2307.03172', '2411.15100', 'docs.vllm.ai/en/latest/features', 'github.com/ggml-org/llama.cpp/issues/32853', 'github.com/mlc-ai/xgrammar', 'ollama.com/blog/structured-outputs']);
+  const none = 'Search restic.net and the docs at support.apple.com. Write notes/a.md and src/node.js/x.ts; run `npm test`, install.sh/uninstall.sh, lib.rs/main.rs. Use arxiv.org/abs/<id> or api.github.com/repos/{owner}. xmlns="http://www.w3.org/2000/svg". Version 10.5, 2026.12, 30 tok/s, 1234.5678, 1512.5000, 2401.1234 units, 3.14.';
   assert.deepEqual(namedSources(none), []);
+});
+
+test('namedSources: the query that names a page stays; publishers, markup and quotes do not add to it', () => {
+  assert.deepEqual(namedSources('https://news.ycombinator.com/item?id=123&utm_source=x and openreview.net/forum?id=ABC#c1'), ['news.ycombinator.com/item?id=123', 'openreview.net/forum?id=abc']);
+  assert.deepEqual(namedSources('https://dl.acm.org/doi/10.1145/3539618.3591969'), ['10.1145/3539618.3591969']);
+  assert.deepEqual(namedSources('**https://github.com/x/y** and “github.com/q/r”, docs.rs/tantivy, https://my.shop/item'), ['github.com/x/y', 'github.com/q/r', 'docs.rs/tantivy', 'my.shop/item']);
 });
 
 const world = () => {
@@ -30,19 +37,42 @@ const world = () => {
   return { dir, meta, store, p: store.paths, put, line };
 };
 
-test('seenIn: the objective, the workspace, saved pages and what search answered; not what a model or the planner wrote', () => {
+test('seenIn: the objective, results, the workspace, pages that opened and what search answered; not what a model or the planner wrote', () => {
   const { dir, meta, p, put, line } = world();
   try {
-    put(path.join(p.ws, 'notes/a.md'), 'see https://Example.org/Notes');
+    put(path.join(p.ws, 'a/b/c/d/e/f/g/h/a.md'), 'see https://Example.org/Notes');
     put(path.join(p.ws, '.git/x.md'), 'https://example.org/git');
     put(path.join(p.ws, 'data.bin'), 'https://example.org/binary');
-    put(path.join(p.pages, '1.md'), 'links to https://example.org/linked');
-    put(path.join(p.sessions, 't1-a1/s.jsonl'), line('web_search', '[1] https://example.org/found') + line('bash', 'https://example.org/bash') + line('web_search', 'https://example.org/said', 'assistant'));
-    put(path.join(p.sessions, 'planner-1/s.jsonl'), line('web_search', 'https://example.org/planner'));
+    put(path.join(p.pages, '1.md'), '---\nurl: https://example.org/page\nstatus: ok\n---\nlinks to https://example.org/linked');
+    put(path.join(p.pages, '2.md'), '---\nurl: https://example.org/dead\nstatus: not-found\n---\n404');
+    const fetched = (details: object, text: string) => JSON.stringify({ type: 'message', message: { role: 'toolResult', toolName: 'web_fetch', content: [{ type: 'text', text }], details } }) + '\n';
+    put(path.join(p.sessions, 't1-a1/s.jsonl'), line('web_search', '## "example.org/query" (0)\n[1] https://example.org/found\nNote: "example.org/noted": 0 results') + line('bash', 'https://example.org/bash') + line('web_search', 'https://example.org/said', 'assistant')
+      + fetched({ pages: [{ url: 'https://example.org/open', status: 'ok' }, { url: 'https://example.org/missing', status: 'ok', notFound: true }, { url: 'https://example.org/failed', status: 'error' }] }, 'https://example.org/missing\nFAILED: page not found (HTTP 404) https://example.org/failed')
+      + fetched({ pages: [{ url: 'https://example.org/whole', status: 'ok' }] }, 'it says https://example.org/inside') + line('read_pdf', 'https://example.org/pdf') + 'not json "toolName":"web_search"\n');
+    put(path.join(p.sessions, 'preflight/s.jsonl'), line('ask_user', 'compare with https://example.org/answer'));
     const seen = seenIn({ texts: [meta.objective], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions });
-    assert.deepEqual(['asked', 'notes', 'linked', 'found'].map((x) => seen(`example.org/${x}`)), [true, true, true, true]);
-    assert.deepEqual(['git', 'binary', 'bash', 'said', 'planner'].map((x) => seen(`example.org/${x}`)), [false, false, false, false, false]);
+    for (const x of ['asked', 'notes', 'page', 'linked', 'found', 'open', 'whole', 'inside', 'pdf', 'answer']) assert.ok(seen(`example.org/${x}`), x);
+    for (const x of ['git', 'binary', 'dead', 'query', 'noted', 'bash', 'said', 'missing', 'failed']) assert.ok(!seen(`example.org/${x}`), x);
     assert.equal(seenIn({ texts: [], wsDir: path.join(dir, 'none'), pagesDir: path.join(dir, 'none'), sessionsDir: path.join(dir, 'none') })('x'), false, 'nothing there is nothing seen');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('seenIn: a source counts where it stands as itself, not inside a longer host, path or number', () => {
+  const none = { wsDir: '/none', pagesDir: '/none', sessionsDir: '/none' };
+  const seen = seenIn({ texts: ['https://github.com/foo/bar-fork phoenix.org/a docs.y.org/b example.org/about x.org/c.html 12411.15100 2307.031725 https://news.ycombinator.com/item?id=1234'], ...none });
+  for (const s of ['github.com/foo/bar', 'x.org/a', 'y.org/b', 'example.org/a', 'x.org/c', '2411.15100', '2307.03172', 'news.ycombinator.com/item?id=123']) assert.ok(!seen(s), s);
+  const ok = seenIn({ texts: ['https://www.github.com/foo/bar. (example.org/a), x.org/c/d arXiv:2411.15100v2 arxiv.org/abs/2307.03172'], ...none });
+  for (const s of ['github.com/foo/bar', 'example.org/a', 'x.org/c', '2411.15100', '2307.03172']) assert.ok(ok(s), s);
+});
+
+test('a big checkout does not crowd out what the run has read', () => {
+  const { dir, p, put, line } = world();
+  try {
+    for (let i = 0; i < 4; i++) put(path.join(p.ws, `data${i}.json`), 'x'.repeat(9_000_000));
+    put(path.join(p.sessions, 't1-a1/s.jsonl'), line('web_search', 'https://example.org/found'));
+    assert.ok(seenIn({ texts: [], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions })('example.org/found'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -72,7 +102,12 @@ test('add_tasks and update_task tell the planner, mark the task for its worker, 
     assert.match(await call('update_task', { id: 't2', doneWhen: 'github.com/q/r is cited' }), /^Updated t2\.\nFROM MEMORY \(1, .*t2: github\.com\/q\/r\./);
     assert.equal(await call('update_task', { id: 't1', instructions: 'Find recent work' }), 'Updated t1.');
     assert.deepEqual([board.get('t1')!.fromMemory, board.get('t2')!.fromMemory], [undefined, ['github.com/q/r']], 'rewritten: no longer marked');
-    assert.match(await call('update_task', { id: 't2', title: 'other' }), /FROM MEMORY \(1, /, 'still there');
+    assert.equal(await call('update_task', { id: 't2', title: 'other' }), 'Updated t2.', 'said once');
+    assert.deepEqual(board.get('t2')!.fromMemory, ['github.com/q/r'], 'still marked');
+    assert.match(await call('update_task', { id: 't2', instructions: 'github.com/q/r and github.com/new/one' }), /^Updated t2\.\nFROM MEMORY \(1, .*t2: github\.com\/new\/one\./);
+    const verify = buildVerifierPrompt({ meta: store.meta }, board.get('t2')!, { status: 'done', summary: 's', assumptions: [] }, { text: '', truncated: false }, []);
+    assert.match(verify, /named these sources from memory, unverified: github\.com\/q\/r, github\.com\/new\/one\. The worker may have replaced/);
+    assert.doesNotMatch(buildVerifierPrompt({ meta: store.meta }, board.get('t1')!, { status: 'done', summary: 's', assumptions: [] }, { text: '', truncated: false }, []), /from memory/);
     put(path.join(p.ws, 'notes/a.md'), 'arXiv:2308.01247');
     assert.equal(await call('add_tasks', { tasks: [t('d', 'Read arXiv 2308.01247')] }), 'Added: t3.', 'seen by now');
     const many = await call('add_tasks', { tasks: Array.from({ length: 9 }, (_, i) => t(`m${i}`, i ? 'x' : 'github.com/a/b')) });
@@ -89,4 +124,21 @@ test('add_tasks and update_task tell the planner, mark the task for its worker, 
 
 test('the planner and pre-flight are told not to name sources from memory', () => {
   for (const s of [PLANNER_SYSTEM, PREFLIGHT_SYSTEM]) assert.match(s, /never write paper ids, issue numbers or URLs from memory/);
+});
+
+test('an approved pre-flight plan is marked too, except what the user said; a worker’s result counts as seen', () => {
+  const { dir, store, p, put, line } = world();
+  try {
+    put(path.join(p.sessions, 'preflight/s.jsonl'), line('ask_user', 'compare with github.com/acme/tool'));
+    const board = new Board();
+    const task = (title: string, instructions: string) => ({ title, instructions, doneWhen: 'd', touches: [`${title}.md`] });
+    applyPlan(store, board, { approach: 'a', definitionOfDone: ['x'], deliverables: ['R.md'], tasks: [task('a', 'Read arXiv 2308.01247'), task('b', 'Read github.com/acme/tool')] } as any);
+    assert.deepEqual(board.all().map((t) => t.fromMemory), [['2308.01247'], undefined]);
+    board.start('t2');
+    board.complete('t2', { status: 'done', summary: 'see github.com/w/found', assumptions: [], followups: ['open github.com/w/next'] }, 'aaaaaaaa');
+    board.add([{ ...task('c', 'github.com/w/found and github.com/w/next') }]);
+    assert.deepEqual(markMemory(store, board, ['t3']), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
