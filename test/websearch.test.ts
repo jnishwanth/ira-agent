@@ -149,12 +149,12 @@ test('webExtensionHash: the extension\'s own code decides it, not its tests, not
     assert.match(h, /^[0-9a-f]{10}$/);
     put('test/offline.ts', 'x');
     put('README.md', 'x');
-    put('arxiv/node_modules/p/index.mjs', 'x');
+    put('convert/node_modules/p/index.mjs', 'x');
     assert.equal(hash(), h);
-    put('arxiv/clean.mjs', 'c');
+    put('convert/clean.mjs', 'c');
     const h2 = hash();
     assert.notEqual(h2, h);
-    put('arxiv/package-lock.json', '{}');
+    put('convert/package-lock.json', '{}');
     assert.notEqual(hash(), h2, 'other package versions are other code');
     const h3 = hash();
     put('search.ts', 'b2');
@@ -164,7 +164,7 @@ test('webExtensionHash: the extension\'s own code decides it, not its tests, not
   }
 });
 
-test('ira stats: the web extension a run used, a change of it on resume, and arXiv pages that kept their damaged text', () => {
+test('ira stats: the web extension a run used, a change of it on resume, and pages that kept their damaged text', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ws-'));
   try {
     const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
@@ -172,7 +172,7 @@ test('ira stats: the web extension a run used, a change of it on resume, and arX
     const start = (ts: string, webExtension?: string) => JSON.stringify({ ts, type: 'daemon_start', thinking: {}, ...(webExtension ? { webExtension } : {}) }) + '\n';
     fs.writeFileSync(p.events, start('2026-12-01T10:00:00.000Z', 'aaaaaaaaaa') + start('2026-12-01T10:10:00.000Z'));
     fs.mkdirSync(path.join(p.sessions, 't1-a1'), { recursive: true });
-    const pages = [{ url: 'https://arxiv.org/html/1', status: 'ok', code: 200, notFound: false, converter: 'latexml' }, { url: 'https://arxiv.org/html/2', status: 'ok', code: 200, notFound: false, converter: 'crw' }, { url: 'https://a.example', status: 'ok', code: 200, notFound: false }];
+    const pages = [{ url: 'https://arxiv.org/html/1', status: 'ok', code: 200, notFound: false, converter: 'raw' }, { url: 'https://arxiv.org/html/2', status: 'ok', code: 200, notFound: false, converter: 'crw' }, { url: 'https://a.example', status: 'ok', code: 200, notFound: false }];
     fs.writeFileSync(path.join(p.sessions, 't1-a1', 's.jsonl'), JSON.stringify({ type: 'message', timestamp: '2026-12-01T10:00:00.000Z', message: { role: 'toolResult', toolName: 'web_fetch', toolCallId: 'c', content: [], details: { ok: 3, total: 3, pages } } }) + '\n');
     const s = collectRunStats(meta.runDir);
     assert.equal(s.setup?.webExtension, 'aaaaaaaaaa');
@@ -180,8 +180,8 @@ test('ira stats: the web extension a run used, a change of it on resume, and arX
     assert.equal(s.total.damagedPages, 1);
     const table = renderStats([s]);
     assert.match(table, /^web extension\s+aaaaaaaaaa$/m);
-    assert.match(table, /^arXiv pages not converted\s+1$/m);
-    assert.match(healthLines(s).join('\n'), /Trouble: 1 arXiv page read with damaged tables \(the converter failed\)/);
+    assert.match(table, /^pages with damaged tables\s+1$/m);
+    assert.match(healthLines(s).join('\n'), /Trouble: 1 page read with possibly damaged tables \(not converted\)/);
     fs.appendFileSync(p.events, start('2026-12-01T10:20:00.000Z', 'bbbbbbbbbb'));
     assert.equal(collectRunStats(meta.runDir).setupChanged, true);
   } finally {

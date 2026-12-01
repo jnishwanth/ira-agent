@@ -87,7 +87,7 @@ export interface SessionStats {
   searches: SearchCounts;
   /** Why queries failed (error text → how many). */
   searchErrors: Record<string, number>;
-  /** arXiv pages read with damaged tables and formulas: the web extension's converter failed and it kept the scraper's text. */
+  /** Pages read whose tables and formulas may be damaged: the web extension could not convert them and kept the scraper's text. */
   damagedPages: number;
   /** Time spent generating (sum of turn durations): output / genMs is the role's speed per turn. */
   genMs: number;
@@ -970,7 +970,7 @@ export function renderStats(runs: RunStats[]): string {
   }
   // ok / not ok is the one split every run can make: older runs recorded only how many pages were ok.
   row('web pages ok / not ok', (r) => `${r.total.pages.ok} / ${notOk(r.total.pages)}`);
-  if (runs.some((r) => r.total.damagedPages)) row('arXiv pages not converted', (r) => String(r.total.damagedPages));
+  if (runs.some((r) => r.total.damagedPages)) row('pages with damaged tables', (r) => String(r.total.damagedPages));
   if (runs.some((r) => r.total.curlPages)) row('pages read with curl/wget', (r) => String(r.total.curlPages));
   for (const k of PAGE_OUTCOMES.filter((k) => k !== 'ok' && runs.some((r) => r.total.pages[k] > 0))) {
     row(`  not ok: ${k === 'unknown' ? 'reason n/a' : k}`, (r) => String(r.total.pages[k]));
@@ -1173,7 +1173,7 @@ export function healthLines(s: RunStats): string[] {
   const q = s.total.searches ?? noSearches(); // absent in a RunStats from before searches were counted (a saved --json)
   if (q.failed) lost.push(`web search down for ${q.failed} of ${searchTotal(q)} queries${searchReason(s)}`);
   if (q.limited + q['not-sent']) lost.push(`${q.limited + q['not-sent']} of ${searchTotal(q)} search queries rate-limited`);
-  if (s.total.damagedPages) lost.push(`${s.total.damagedPages} arXiv page${s.total.damagedPages === 1 ? '' : 's'} read with damaged tables (the converter failed)`);
+  if (s.total.damagedPages) lost.push(`${s.total.damagedPages} page${s.total.damagedPages === 1 ? '' : 's'} read with possibly damaged tables (not converted)`);
   const failed = FAIL_KINDS.filter((k) => s.failures[k] > 0).map((k) => `${s.failures[k]} ${k}`);
   if (failed.length) lost.push(`failed attempts: ${failed.join(', ')}`);
   const i = s.incidents ?? incidents([], NaN); // a RunStats from before incidents were counted (a saved --json)
