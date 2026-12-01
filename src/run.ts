@@ -30,6 +30,8 @@ export interface RunMeta {
   workers: number;
   /** Run-level check command (e.g. `npm test`). */
   check?: string;
+  /** Date, machine, model and tools (facts.ts), collected when the run was made and never changed. Absent in older runs. */
+  facts?: string[];
   approach?: string;
   deliverables: string[];
   dod: DodItem[];

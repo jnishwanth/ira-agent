@@ -10,6 +10,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { Board } from './board.js';
 import { atomicWriteString } from './fsutil.js';
+import { markMemory } from './leads.js';
 import type { RunStore } from './run.js';
 import { runAgent, type AgentLike } from './agent/run-agent.js';
 import { addTaskBatch, makePreflightTools, renderPlanFile, type PlanReview, type PreflightIO, type PreflightState, type ProposedPlan, type Question } from './agent/tools.js';
@@ -73,7 +74,9 @@ export function applyPlan(store: RunStore, board: Board, plan: ProposedPlan): { 
   });
   atomicWriteString(store.paths.plan, renderPlanFile(store));
   const { created, errors } = addTaskBatch(board, plan.tasks);
-  return { added: created.filter((c): c is { id: string } => !!c).map((c) => c.id), errors };
+  const added = created.filter((c): c is { id: string } => !!c).map((c) => c.id);
+  markMemory(store, board, added); // approved is not verified: the workers are told
+  return { added, errors };
 }
 
 // ------------------------------------------------------------------------------------------- display

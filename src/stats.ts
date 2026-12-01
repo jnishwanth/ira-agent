@@ -110,6 +110,8 @@ export interface SessionStats {
   curlPages: number;
   /** Tasks this session's add_tasks calls created (from their "Added: …" replies). */
   tasksAdded: number;
+  /** Sources this session's add_tasks and update_task calls named from memory (leads.ts), from their replies. */
+  memorySources: number;
   /** Reasoning tokens of each assistant turn that reported them (the thinking budget applies per request). */
   turnThinking: number[];
 }
@@ -280,6 +282,7 @@ const emptySession = (): SessionStats => ({
   openedUrls: [],
   curlPages: 0,
   tasksAdded: 0,
+  memorySources: 0,
   turnThinking: [],
 });
 const emptyRole = (): RoleStats => ({
@@ -304,6 +307,7 @@ const emptyRole = (): RoleStats => ({
   curlPages: 0,
   contextOverflows: 0,
   tasksAdded: 0,
+  memorySources: 0,
   thinkingLevels: [],
   maxTurnThinking: 0,
 });
@@ -485,6 +489,7 @@ export function readSession(lines: string[]): SessionStats {
         const added = /^Added: (.*)$/m.exec(text)?.[1] ?? '';
         s.tasksAdded += (added.match(/\bt\d+\b/g) ?? []).length;
       }
+      if (m.toolName === 'add_tasks' || m.toolName === 'update_task') s.memorySources += Number(/^FROM MEMORY \((\d+)/m.exec(text)?.[1] ?? 0);
       const kind = m.isError ? classifyError(m.toolName, text) : undefined;
       if (kind) s.errors[kind]++;
       if (kind === 'aborted' && (SAVE_LIKE.has(m.toolName) || writesByCall.has(m.toolCallId))) {
@@ -662,6 +667,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.curlPages += s.curlPages;
   r.contextOverflows += s.contextOverflows;
   r.tasksAdded += s.tasksAdded;
+  r.memorySources += s.memorySources;
   for (const t of s.turnThinking) r.maxTurnThinking = Math.max(r.maxTurnThinking, t);
   r.turns += s.turns;
   r.input += s.input;
@@ -966,6 +972,7 @@ export function renderStats(runs: RunStats[]): string {
   row('first task after', (r) => (r.firstTaskMs === undefined ? 'n/a' : formatDuration(r.firstTaskMs)));
   row('worker slots idle', (r) => (r.slots.workMs > 0 ? `${pct(r.slots.idleMs, r.slots.workers * r.slots.workMs)} (${formatDuration(r.slots.idleWhilePlanningMs)} while planning)` : 'n/a'));
   row('planner share of output', (r) => pct(r.roles.planner?.output, r.total.output));
+  if (runs.some((r) => r.roles.planner?.memorySources)) row('planner sources from memory', (r) => String(r.roles.planner?.memorySources ?? 0));
   row('planner output per task', (r) => (r.planner.tasks && r.roles.planner ? `${tok(Math.round(r.roles.planner.output / r.planner.tasks))} (${r.planner.tasks} tasks)` : 'n/a'));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);

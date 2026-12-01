@@ -20,6 +20,8 @@ export interface Task {
   instructions: string;
   /** Observable acceptance criterion the verifier checks. */
   doneWhen: string;
+  /** Sources the planner named from memory (leads.ts): the worker is told they are unverified. */
+  fromMemory?: string[];
   /** Optional shell command that must exit 0 (run sandboxed in the task worktree). */
   check?: string;
   /** Path prefixes this task will modify. Tasks with overlapping prefixes never run concurrently. */
@@ -348,7 +350,7 @@ export class Board {
   }
 
   /** Planner edits: only pending tasks, only these fields. */
-  update(id: string, patch: Partial<Pick<Task, 'title' | 'instructions' | 'doneWhen' | 'check' | 'touches' | 'deps'>>): Task {
+  update(id: string, patch: Partial<Pick<Task, 'title' | 'instructions' | 'doneWhen' | 'check' | 'touches' | 'deps' | 'fromMemory'>>): Task {
     const t = this.must(id);
     if (t.status !== 'pending') throw new Error(`cannot update ${id}: status is ${t.status}`);
     if (patch.deps) {

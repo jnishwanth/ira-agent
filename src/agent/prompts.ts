@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isExclusive, type Board, type Task } from '../board.js';
+import { renderFacts } from '../facts.js';
 import type { DodItem, RunMeta } from '../run.js';
 import type { CitationGaps } from '../stats.js';
 import { traceCount, type ProcessTraces } from '../traces.js';
@@ -40,6 +41,7 @@ const PLANNING_RULES = `How to plan
 - Research objectives: parallel workers must never edit the same file. Give each research task its own notes file (e.g. notes/<topic>.md) containing findings with source URLs, then add a synthesis task that depends on them and writes the deliverable (e.g. REPORT.md) from those notes, resolving contradictions and keeping every citation.
 - The deliverable comes first. It must exist well before the deadline, so the synthesis must be able to start while at least a third of the time is left. Corroboration or verification you think of later goes into new tasks that run after the synthesis and update the notes and the deliverable; never add them as new dependencies of the synthesis.
 - Research and decisions are judged by EVIDENCE DEPTH, not by files existing. The definition of done for such objectives must say how well-supported the conclusion is: key claims rest on pages that were actually opened (not search snippets), conflicting sources are reconciled, and the leading recommendation has been challenged. Split research by QUESTION, and give opposing mandates to different tasks: one builds the strongest case for the leading option, another hunts for failure reports, costs, risks and counter-evidence; the synthesis must reconcile them. Prefer primary sources (official docs, source code, issue trackers, first-hand reports).
+- You have no web, and what you remember is older than today's date (in the run context). In a task, say what to find and how recent it must be, not where: never write paper ids, issue numbers or URLs from memory. Name a source only if it is in the objective, the workspace or a worker's result.
 - Use the budget. The prompt shows how much time is left and, once tasks have finished, about how many more fit. If much remains and the evidence is thin (few pages opened, key claims resting on one source or on search snippets) add corroboration tasks BEFORE declaring completion. Do not stop early just because the files exist. But if the deliverable is not written yet and less than about 40% of the time is left, writing it comes before any further research.
 - Use kind "review" for pure verification or inspection tasks that change no files; a "work" task must leave changes in files.
 - Never invent filler work. When every definition-of-done criterion is satisfied by completed tasks, call declare_objective_complete with evidence (files, commit ids, test output). It is refused while tasks are still pending or running.
@@ -90,7 +92,7 @@ What to look for
 - Call report_findings exactly once (an empty list if you find nothing material).`;
 
 export interface PromptContext {
-  meta: Pick<RunMeta, 'objective' | 'approach' | 'dod' | 'deliverables' | 'check'>;
+  meta: Pick<RunMeta, 'objective' | 'approach' | 'dod' | 'deliverables' | 'check' | 'facts'>;
   /** AGENTS.md / CLAUDE.md of the target repo, already size-capped. */
   projectInstructions?: string;
 }
@@ -118,6 +120,7 @@ export function renderRunContext(ctx: PromptContext): string {
     `Definition of done:\n${dodList(meta.dod)}`,
     meta.deliverables.length ? `Deliverables:\n${meta.deliverables.map((d) => `- ${d}`).join('\n')}` : undefined,
     meta.check ? `Run-level check command (must pass before work is accepted): \`${meta.check}\`` : undefined,
+    meta.facts?.length ? renderFacts(meta.facts) : undefined,
     ctx.projectInstructions ? `# Project instructions (from the repository)\n${ctx.projectInstructions}` : undefined,
   ];
   return parts.filter(Boolean).join('\n\n');
@@ -131,6 +134,7 @@ export function buildWorkerPrompt(ctx: PromptContext, task: Task, budget: { outp
     task.instructions,
     `\nDone when: ${task.doneWhen}`,
   ];
+  if (task.fromMemory?.length) lines.push(`\nNamed from memory by the planner, not verified: ${task.fromMemory.join(', ')}. Check that each is what the task says it is, and look for newer or better sources before you rely on it.`);
   if (task.check) lines.push(`Check command for this task (must exit 0): \`${task.check}\``);
   if (task.touches.length) lines.push(`Expected to touch: ${isExclusive(task) ? 'anything (this task runs alone)' : task.touches.join(', ')}`);
   if (task.feedback.length) {
@@ -197,6 +201,7 @@ export function buildVerifierPrompt(
     `\n# Task under review: ${task.id} — ${task.title}`,
     task.instructions,
     `\nDone when: ${task.doneWhen}`,
+    task.fromMemory?.length ? `The planner named these sources from memory, unverified: ${task.fromMemory.join(', ')}. The worker may have replaced one that was wrong or out of date: judge the source it used, not whether it is the one named.` : '',
     task.check ? `Task check command: \`${task.check}\` (it passed).` : ctx.meta.check ? `Run-level check: \`${ctx.meta.check}\`.` : '',
     `\n# The worker's report\nstatus: ${result.status}\n${result.summary}${result.assumptions.length ? `\nAssumptions: ${result.assumptions.join('; ')}` : ''}`,
     warnings.length ? `\n# Notes from the automatic checks\n${warnings.map((w) => `- ${w}`).join('\n')}` : '',

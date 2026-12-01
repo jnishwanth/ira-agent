@@ -3,6 +3,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js';
 import { atomicWriteString } from '../fsutil.js';
+import { markMemory } from '../leads.js';
 import type { RunStore } from '../run.js';
 
 const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ type: 'text' as const, text: t }], details: {}, ...extra });
@@ -208,10 +209,11 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       const take = Math.min(TASKS_PER_CALL, room);
       const rest = p.tasks.slice(take);
       const { created, errors } = addTaskBatch(board, p.tasks.slice(0, take) as BatchTask[]);
-      ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
+      const memory = markMemory(store, board, ok.map((c) => c.id)); // before anything can start one
+      ctx.persist();
       if (ok.length) ctx.actions.count++;
-      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`), ...memory].join('\n'));
       // The skipped tasks are re-sent in a new call, where `after` can no longer point at these: give each position its id.
       const left = LIVE_CAP - live();
       const why = left <= 0 ? `the board is full (${LIVE_CAP} pending/running); add them once some finish` : `at most ${TASKS_PER_CALL} per call; add them in another call now (room for ${left} more)`;
@@ -220,6 +222,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
         ok.length ? `Added: ${ids}.` : 'Nothing was added.',
         ...errors.map((e) => `ERROR ${e}`),
         `NOT ADDED (${rest.length}; ${why}): ${rest.map((t, i) => `tasks[${take + i}] "${t.title}"`).join('; ')}. When you re-send them, point at the tasks above with deps (their ids), and number "after" within the new call.`,
+        ...memory,
       ].join('\n'));
     },
   });
@@ -244,9 +247,10 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       if (missing) return text(`ERROR ${id}: ${missing}`);
       try {
         board.update(id, patch);
+        const memory = markMemory(store, board, [id]);
         ctx.persist();
         ctx.actions.count++;
-        return text(`Updated ${id}.`);
+        return text([`Updated ${id}.`, ...memory].join('\n'));
       } catch (e: any) {
         return text(`ERROR ${e.message}`);
       }
