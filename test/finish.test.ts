@@ -144,6 +144,8 @@ test('final verify also runs the run-level check deterministically; a red check 
     assert.match(h.finalPrompts[0], /`test -f ok\.txt` FAILED/);
     assert.match(h.finalPrompts[1], /`test -f ok\.txt` PASSED/);
     assert.equal(h.board.get('t2')!.title, 'make ok');
+    assert.deepEqual(h.events().filter((e) => e.type === 'final_check').map((e) => e.ok), [false, true], 'recorded when it runs, whatever the session after it does');
+    assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /✅ [^]*`test -f ok\.txt` passes\./);
   } finally {
     h.cleanup();
   }
@@ -183,6 +185,7 @@ test('red team: material findings become fix tasks (low ignored), run reopens, f
     assert.equal(h.finalPrompts.length, 2, 'verified again after the fixes');
     assert.equal(h.store.meta.redTeam.ran, true);
     assert.deepEqual(h.store.meta.redTeam.taskIds, ['t2', 't3']);
+    assert.deepEqual(h.store.meta.redTeam.fixes, ['t2', 't3', null], 'which finding each task fixes');
     assert.match(h.workerPrompts.get('t2')![0], /repro for Unvalidated input crashes it[\s\S]*Suggested fix: fix Unvalidated/);
     const md = fs.readFileSync(h.store.paths.report, 'utf8');
     assert.match(md, /## Check first[\s\S]*Red-team findings without a finished fix:\*\*\n- \[low\] Typo in help text[\s\S]*### Red-team findings that were fixed \(2\)\n\n- \[high\] Unvalidated input crashes it[\s\S]*Fix tasks: t2, t3/);

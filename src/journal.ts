@@ -108,10 +108,12 @@ function outcomeLine({ meta, tasks, missingDeliverables: missing, checked }: Rep
   const end = ` (${ending(meta, tasks)})`;
   if (total === 0) return `⚠️ **Finished, but no definition of done was recorded**${end}`;
   const open: string[] = [];
-  const late = meta.redTeam?.late ? meta.redTeam.taskIds.length : 0;
-  if (late) open.push(`the red team found ${plural(late, 'material problem')} too late to fix (see Red team)`);
+  // Low findings are suggestions: the loop never queues a fix for them.
+  const material = openFindings(meta, tasks).filter((f) => !f.startsWith('[low]')).length;
+  if (meta.redTeam.late && meta.redTeam.taskIds.length) open.push(`the red team found ${plural(meta.redTeam.taskIds.length, 'material problem')} too late to fix (see Check first)`);
+  else if (material) open.push(`${plural(material, 'material problem')} the red team found ${material === 1 ? 'is' : 'are'} not fixed (see Check first)`);
   if (missing?.length) open.push(`${missing.slice(0, 2).map((f) => `\`${f}\``).join(', ')}${missing.length > 2 ? ` and ${missing.length - 2} more` : ''} ${missing.length === 1 ? 'was' : 'were'} not written`);
-  if (meta.check && checked?.checkOk === false && !checked.stale) open.push(`${checkName(meta.check)} fails`);
+  if (meta.check && checked?.checkOk === false && !checked.checkStale) open.push(`${checkName(meta.check)} fails`);
   const but = open.length ? `${pass === total ? ', but ' : '; '}${open.join(' and ')}` : '';
   const icon = fail || open.length ? '⚠️' : unknown ? '❔' : '✅';
   const rest = [fail ? `${fail} failed` : '', unknown ? `${unknown} not checked` : ''].filter(Boolean).join(', ');
@@ -122,12 +124,15 @@ function outcomeLine({ meta, tasks, missingDeliverables: missing, checked }: Rep
   return `${icon} ${claim}${but}${end}`;
 }
 
+/** Work kept as partial (out of budget, or rejected late) completes its task too, but did not finish the fix. */
+const isFixed = (t: Task) => t.status === 'done' && t.result?.status === 'done';
+
 function redTeamState(meta: RunMeta, tasks: Task[]): string {
   const r = meta.redTeam;
   if (!r.ran) return `not run${r.skipped ? ` (${r.skipped})` : ''}`;
   if (r.stopped) return 'stopped before it reported';
   if (!r.findings.length) return r.reported ? 'ran, found no problems' : r.reported === false ? 'ran, but did not report' : 'ran, no findings recorded';
-  const fixed = tasks.filter((t) => r.taskIds.includes(t.id) && t.status === 'done').length;
+  const fixed = tasks.filter((t) => r.taskIds.includes(t.id) && isFixed(t)).length;
   return `ran, ${plural(r.findings.length, 'finding')}${r.taskIds.length ? `, ${fixed} of ${plural(r.taskIds.length, 'fix task')} done` : ''}`;
 }
 
@@ -138,8 +143,9 @@ function checkedLine({ meta, tasks, checked: c }: ReportInput): string | undefin
   if (c?.stale) parts.push('work merged after the last final check, so what it found is shown as not checked.');
   else if (meta.dod.some((d) => d.status !== 'unknown')) parts.push('by the same model that did the work.');
   else parts.push('no final check gave a verdict.');
-  if (c && !c.stale && c.verdicts > 0 && c.pages) parts.push(`It re-opened ${c.pages.reopened || 'none'} of the ${plural(c.pages.cited, 'page')} \`${c.pages.path}\` cites.`);
-  if (meta.check && !c?.stale) parts.push(`${checkName(meta.check)} ${c?.checkOk === undefined ? 'was not run by a final check' : c.checkOk ? 'passes' : 'fails'}.`.replace(/^t/, 'T'));
+  if (c && !c.stale && c.pages && meta.dod.some((d) => d.status !== 'unknown')) parts.push(`It re-opened ${c.pages.reopened || 'none'} of the ${plural(c.pages.cited, 'page')} \`${c.pages.path}\` cites.`);
+  const ran = c?.checkOk === undefined ? 'was not run by a final check' : c.checkStale ? `${c.checkOk ? 'passed' : 'failed'} before the last work merged` : c.checkOk ? 'passes' : 'fails';
+  if (meta.check) parts.push(`${checkName(meta.check)} ${ran}.`.replace(/^t/, 'T'));
   parts.push(`Red team: ${redTeamState(meta, tasks)}.`);
   return `**How it was checked:** ${parts.join(' ')}`;
 }
@@ -192,10 +198,13 @@ function byScore(meta: RunMeta, notes: Note[]): { notes: Note[]; front: number }
 
 const noteLine = (n: Note) => `${n.text}  _(${n.id}: ${n.title})_`;
 
-/** Findings without a done fix task. A fix task's title is the finding's, cut at 90 characters (Orchestrator.redTeam). */
+/** Findings without a finished fix. Runs from before `fixes`: a fix task's title is the finding's, cut at 90 characters. */
 function openFindings(meta: RunMeta, tasks: Task[]): string[] {
-  const fixed = tasks.filter((t) => meta.redTeam.taskIds.includes(t.id) && t.status === 'done').map((t) => t.title.replace(/^Fix: /, ''));
-  return meta.redTeam.findings.filter((f) => !fixed.some((title) => f.replace(/^\[\w+\] /, '').startsWith(title)));
+  const r = meta.redTeam;
+  const done = tasks.filter((t) => r.taskIds.includes(t.id) && isFixed(t));
+  if (r.fixes) return r.findings.filter((_, i) => !done.some((t) => t.id === r.fixes![i]));
+  const titles = done.map((t) => t.title.replace(/^Fix: /, ''));
+  return r.findings.filter((f) => !titles.some((title) => f.replace(/^\[\w+\] /, '').startsWith(title)));
 }
 
 /** One thing for the reader to check: how the line under the headline counts it, and what "Check first" says. */
@@ -218,7 +227,7 @@ function checkFirst(input: ReportInput, ranked: ReturnType<typeof byScore>): Gro
   const unverified = meta.finalVerify?.notChecked ?? [];
   add(unverified.length, `${plural(unverified.length, 'check')} the final verifier did not get to`, list('Not checked before verification had to stop:', unverified));
   const findings = openFindings(meta, tasks);
-  const unfinished = meta.redTeam.taskIds.filter((id) => !tasks.some((t) => t.id === id && t.status === 'done'));
+  const unfinished = meta.redTeam.taskIds.filter((id) => !tasks.some((t) => t.id === id && isFixed(t)));
   add(findings.length, plural(findings.length, 'open red-team finding'), [
     ...list('Red-team findings without a finished fix:', findings),
     ...(unfinished.length ? ['', `Fix tasks: ${unfinished.join(', ')}${meta.redTeam.late ? ' (queued too late to run: not done)' : ''}`] : []),
@@ -355,7 +364,7 @@ export function renderReport(input: ReportInput): string {
   if (settled.length) {
     h(`Red-team findings that were fixed (${settled.length})`, 3);
     for (const f of settled) out.push(`- ${f.trim()}`);
-    out.push('', `Fix tasks: ${meta.redTeam.taskIds.filter((id) => tasks.some((t) => t.id === id && t.status === 'done')).join(', ')}`);
+    out.push('', `Fix tasks: ${meta.redTeam.taskIds.filter((id) => tasks.some((t) => t.id === id && isFixed(t))).join(', ')}`);
   }
 
   // Follow-ups workers reported. The planner may already have turned some into later tasks and the report cannot tell

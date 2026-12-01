@@ -22,6 +22,19 @@ test('findAnswer: "Overview" only when nothing better is there; a section withou
   assert.equal(findAnswer('R.md', '# T\n\n## Overview\n\nWhat this covers.\n\n## A\n\nx').text, 'What this covers.');
   assert.equal(findAnswer('R.md', '# T\n\n## Overview and recommendations\n\nDo it.\n\n## Conclusions\n\nLater.').text, 'Do it.');
   assert.equal(findAnswer('R.md', '# T\n\n## Summary\n\n## Recommendation\n\nDo it.').text, 'Do it.');
+  assert.equal(findAnswer('R.md', '# T\n\n## Summary\n\n---\n\n## Recommendation\n\nDo it.').text, 'Do it.', 'a rule is not text');
+});
+
+test('findAnswer: the summary itself before recommendations, never a reading list; one hidden by an "# Appendix"', () => {
+  const doc = (...h: string[]) => `# T\n\n${h.map((x) => `## ${x}\n\nUnder ${x}.`).join('\n\n')}`;
+  assert.equal(findAnswer('R.md', doc('Recommendations', 'Executive summary')).heading, 'Executive summary');
+  assert.equal(findAnswer('R.md', doc('1. Recommended harness', '2. TL;DR — four points')).heading, '2. TL;DR — four points');
+  assert.equal(findAnswer('R.md', doc('Recommended reading', 'Setup', 'Conclusions')).heading, 'Conclusions');
+  assert.equal(findAnswer('R.md', doc('Summary of sources', 'Conclusions')).heading, 'Conclusions');
+  assert.equal(findAnswer('R.md', doc('Conclusions', 'Summary of changes')).heading, 'Conclusions', 'a section that only mentions a summary');
+  assert.deepEqual(findAnswer('R.md', doc('Recommended reading', 'Setup')).sections, ['Recommended reading', 'Setup']);
+  assert.equal(findAnswer('R.md', '# T\n\n## Executive Summary\n\nX is best.\n\n## A\n\na\n\n## B\n\nb\n\n# Appendix\n\nc').text, 'X is best.');
+  assert.equal(findAnswer('R.md', '# One\n\n## Summary\n\na\n\n# Two\n\n## Summary\n\nb').text, undefined, 'one per part is not the document’s');
 });
 
 test('findAnswer: no summary lists the sections', () => {
@@ -35,9 +48,21 @@ test('findAnswer: a long summary is cut for the front page, at a line end, never
   const items = Array.from({ length: 10 }, (_, i) => `${i + 1}. ${words(99)}`);
   const long = doc(`Ranked:\n\n${items.join('\n')}`);
   assert.deepEqual([long.words, long.cut, long.text], [1001, true, `Ranked:\n\n${items.slice(0, 3).join('\n')}`]);
-  assert.equal(doc(`Ranked:\n\n1. ${words(450)}\n2. ${words(50)}`).text, `Ranked:\n\n1. ${words(450)}`, 'one long line is better than a lead-in alone');
+  assert.equal(doc(`Ranked:\n\n1. ${words(450)}\n2. ${words(50)}`).text, `Ranked:\n\n1. ${words(450)}`, 'one long item is better than a lead-in alone');
   assert.equal(doc(`${words(300)}\n\n### Next\n\n**In this order:**\n\n1. ${words(200)}`).text, words(300), 'not a heading or a lead-in with nothing after it');
   assert.equal(doc(words(500)).cut, undefined, 'nothing left to cut');
+  const wrapped = Array.from({ length: 10 }, () => `- ${words(50)}\n  ${words(49)}`);
+  assert.equal(doc(wrapped.join('\n')).text, wrapped.slice(0, 4).join('\n'), 'a hard-wrapped item stays whole');
+  const paragraphs = Array.from({ length: 6 }, () => words(90));
+  assert.equal(doc(paragraphs.join('\n\n')).text, paragraphs.slice(0, 4).join('\n\n'));
+  const rows = ['| a | b |', '|---|---|', ...Array.from({ length: 12 }, () => `| ${words(48)} | x |`)]; // 52 words a row
+  assert.equal(doc(rows.join('\n')).text, rows.slice(0, 9).join('\n'));
+  const code = '```sh\n' + Array.from({ length: 60 }, () => '- one two three').join('\n') + '\n```';
+  assert.equal(doc(`${words(200)}\n\n${code}\n\nAfter.`).text, words(200), 'code is not cut inside');
+  const sentence = `${words(99)}. `.repeat(16).trim();
+  const huge = doc(`${words(100)}\n\n${sentence}`);
+  assert.equal(huge.text, `${words(100)}\n\n${`${words(99)}. `.repeat(3).trim()}`, 'a paragraph far over the limit ends at a sentence');
+  assert.equal(doc(words(2000)).text, `${words(400)} …`);
 });
 
 test('mainAnswer: the main deliverable if it is a document in the workspace; anything else is no answer, never an error', () => {

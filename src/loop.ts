@@ -611,6 +611,7 @@ export class Orchestrator {
       if (store.meta.check) {
         const r = await (this.d.check ?? runCheck)(store.meta.check, cwd);
         check = { cmd: store.meta.check, ok: r.ok, output: r.output };
+        this.event('final_check', { ok: r.ok }); // its own event: the session after it may be skipped or fail
         if (!r.ok) problems.push(`The run-level check \`${store.meta.check}\` fails on the final branch: ${r.output.split('\n').slice(-3).join(' | ')}`);
       }
       // Deterministic, and the same for every model: which cited URLs no web_fetch in this run ever opened. Before the
@@ -646,7 +647,7 @@ export class Orchestrator {
         // would eat the whole stop, and the session's creation would come out of it too (review, Nov 26).
         const times = splitFinalVerify(o.endsAt - Date.now(), cfg.budgets.finalizeGraceMs);
         if (!times) {
-          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now(), checkOk: check?.ok });
+          this.event('final_verify_skipped', { reason: 'the run-level check used up the window', leftMs: o.endsAt - Date.now() });
           return { ok: problems.length === 0, problems };
         }
         // The window's end may wait for a report_dod in flight (verdictHoldMs); the user's `ira stop --now` does not wait.
@@ -754,18 +755,26 @@ export class Orchestrator {
         return 'server';
       }
       const material = findings.filter((f) => f.severity !== 'low').slice(0, cfg.redTeam.maxFixTasks);
-      const added = board.add(
-        material.map((f) => ({
-          title: `Fix: ${f.title}`.slice(0, 90),
-          instructions: `A red-team review of the finished work found this problem:\n\n${f.title}\n\nEvidence:\n${f.evidence}\n\nSuggested fix: ${f.fix}\n\nReproduce it first, fix the root cause, and make sure existing behaviour and checks still pass.`,
-          doneWhen: `The problem no longer reproduces: ${f.title}`,
-        })),
-      ).added;
+      // One at a time: the report has to know which finding each task fixes, and a title can be shared or edited.
+      const fixes = new Map(
+        material.map((f) => [
+          f,
+          board.add([
+            {
+              title: `Fix: ${f.title}`.slice(0, 90),
+              instructions: `A red-team review of the finished work found this problem:\n\n${f.title}\n\nEvidence:\n${f.evidence}\n\nSuggested fix: ${f.fix}\n\nReproduce it first, fix the root cause, and make sure existing behaviour and checks still pass.`,
+              doneWhen: `The problem no longer reproduces: ${f.title}`,
+            },
+          ]).added[0],
+        ]),
+      );
+      const added = [...fixes.values()].filter((t) => t !== undefined);
       store.update((m) => {
         m.redTeam.findings = findings.map((f) => `[${f.severity}] ${f.title}: ${f.evidence.replace(/\s+/g, ' ').slice(0, 300)}`);
         m.redTeam.reported = !!handle!.findings();
         m.redTeam.notChecked = handle!.notChecked?.() ?? [];
         m.redTeam.taskIds = added.map((t) => t.id);
+        m.redTeam.fixes = findings.map((f) => fixes.get(f)?.id ?? null);
       });
       this.persist();
       return added.length;
@@ -1205,7 +1214,11 @@ export class Orchestrator {
     write();
     this.persist();
     // A nicety after the report exists, so it can cost neither the report nor the deadline.
-    if (await this.rankNotes()) write();
+    try {
+      if (await this.rankNotes()) write();
+    } catch (err: any) {
+      this.event('notes_rank_error', { error: String(err?.message ?? err) });
+    }
     journal.event('run_end', { status, reason });
     return status;
   }

@@ -36,9 +36,9 @@ export interface RunMeta {
   /**
    * `stopped`: the user stopped the run before the red team reported, so `findings` is not a clean bill. `late`: its
    * material findings came too late to fix, and their fix tasks never started. `reported`: it delivered its findings, so
-   * none means it found none. `skipped`: why it did not run.
+   * none means it found none. `skipped`: why it did not run. `fixes`: the fix task of each finding, if it got one.
    */
-  redTeam: { ran?: boolean; reported?: boolean; skipped?: string; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; notChecked?: string[] };
+  redTeam: { ran?: boolean; reported?: boolean; skipped?: string; stopped?: boolean; late?: boolean; findings: string[]; taskIds: string[]; fixes?: Array<string | null>; notChecked?: string[] };
   /** The branch head the done-criteria verdicts are about: kept here, so a resumed run still knows when they are out of date. */
   verdictHead?: string;
   /** The last final verification's leftovers: checks it meant to do but did not get to before it had to stop. */

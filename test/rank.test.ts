@@ -101,13 +101,13 @@ test('the report: without a score for every note they stay in worker order under
   assert.ok(!noteRun(['only one'], [['only one', 2]]).includes('### Notes from workers'), 'all of them are on the front page');
 });
 
-const run = async (o: { stopNow?: boolean; rankNotes?: (notes: string[], signal: AbortSignal) => Promise<number[]>; notes?: string[]; deadlineMs?: number }) => {
+const run = async (o: { stopNow?: boolean; onRank?: (report: string) => void; after?: () => void; rankNotes?: (notes: string[], signal: AbortSignal) => Promise<number[]>; notes?: string[]; deadlineMs?: number }) => {
   let reportFirst = false;
   const h = await makeHarness({
     workers: 1,
     deadlineMs: o.deadlineMs,
     cfg: { finalVerify: { enabled: false } },
-    rankNotes: o.rankNotes && ((n, s) => ((reportFirst = fs.existsSync(h.store.paths.report)), o.rankNotes!(n, s))),
+    rankNotes: o.rankNotes && ((n, s) => ((reportFirst = fs.existsSync(h.store.paths.report)), o.onRank?.(h.store.paths.report), o.rankNotes!(n, s))),
     planner: (n, { board }) => {
       if (n === 1) return void board.add([{ title: 'make out', instructions: 'i', doneWhen: 'd', touches: ['out.txt'] }, ...(o.stopNow ? [{ title: 'more', instructions: 'i', doneWhen: 'd', deps: ['t1'] }] : [])]);
       return o.stopNow ? undefined : { declare: 'done' };
@@ -123,7 +123,7 @@ const run = async (o: { stopNow?: boolean; rankNotes?: (notes: string[], signal:
     },
   });
   try {
-    const end = await h.orch.run();
+    const end = await h.orch.run().finally(() => o.after?.());
     return { end, report: fs.readFileSync(h.store.paths.report, 'utf8'), events: h.events().map((e) => e.type), scores: h.store.meta.noteScores, reportFirst };
   } finally {
     h.cleanup();
@@ -138,6 +138,21 @@ test('a run ranks its notes after the report is written, and keeps the scores', 
   assert.match(r.report, /likely decisions first \(1 of 2, the rest under Details\)[^\n]*\n- used SQLite/);
   assert.equal(r.events.at(-1), 'run_end');
   assert.ok(r.events.includes('notes_ranked'));
+});
+
+test('a report that cannot be written a second time leaves the run and the first report as they are', async () => {
+  let dir = '';
+  const r = await run({
+    rankNotes: async (notes) => notes.map(() => 1),
+    onRank: (report) => {
+      dir = path.dirname(report);
+      fs.chmodSync(dir, 0o500);
+    },
+    after: () => fs.chmodSync(dir, 0o700),
+  });
+  assert.equal(r.end, 'completed');
+  assert.match(r.report, /\*\*Notes from workers:\*\* 2, under Details/);
+  assert.deepEqual(r.events.slice(-2), ['notes_rank_error', 'run_end']);
 });
 
 test('a ranking that fails, is not there, has no time or nothing to order leaves the report as it is', async () => {

@@ -134,12 +134,11 @@ export interface RoleStats extends Omit<
  * over 16 research runs (Nov 23-26) it re-opened a median of 8.5 of the 61.5 pages the report cites.
  */
 export interface CheckFacts {
-  /** Final checks that gave a verdict. */
-  verdicts: number;
   /** Pages the main deliverable cites, and how many of them a final check opened itself. */
   pages?: { path: string; cited: number; reopened: number };
-  /** The run-level check command, the last time a final check ran it. */
+  /** The run-level check command, the last time a final check ran it, and whether work merged since. */
   checkOk?: boolean;
+  checkStale?: boolean;
   /** Work merged after the last verdict. */
   stale: boolean;
 }
@@ -831,10 +830,12 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   // What the main deliverable cites: its claims are what the headline vouches for, not the notes' search results.
   const checkedUrls = mainCited.length ? mainCited : primaryPath && (meta.deliverables?.length ?? 0) === 1 ? cited : [];
   const lastAt = (type: string) => events.findLastIndex((e) => e.type === type);
+  // Runs from before `final_check` recorded the result only with the verdict.
+  const checkAt = Math.max(lastAt('final_check'), events.findLastIndex((e) => e.type === 'final_verify' && typeof e.checkOk === 'boolean'));
+  const check = events[checkAt];
   const checked: CheckFacts = {
-    verdicts: finalVerify.verdicts,
     ...(checkedUrls.length ? { pages: { path: primaryPath!, cited: checkedUrls.length, reopened: checkedUrls.filter((u) => reopened.has(u)).length } } : {}),
-    checkOk: events.findLast((e) => /^final_verify(_skipped)?$/.test(e.type) && typeof e.checkOk === 'boolean')?.checkOk,
+    ...(check ? { checkOk: !!(check.ok ?? check.checkOk), checkStale: events.slice(checkAt).some((e) => e.type === 'task_end' && e.outcome === 'done' && e.commit) } : {}),
     stale: lastAt('verdicts_stale') > lastAt('final_verify'),
   };
   const dod = { pass: 0, fail: 0, unknown: 0 };
