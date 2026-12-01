@@ -26,7 +26,8 @@ export interface FactSources {
   memBytes?: number;
 }
 
-const output = (cmd: string, args: string[]) =>
+/** A command's output; undefined when it fails or is not installed. */
+export const output = (cmd: string, args: string[]) =>
   new Promise<string | undefined>((ok) => execFile(cmd, args, { timeout: 5000 }, (err, stdout) => ok(err ? undefined : stdout.trim())));
 
 /** The facts, one a line. Fails open: what cannot be read is left out. */

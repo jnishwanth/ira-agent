@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
-import { collectFacts, renderFacts } from '../src/facts.js';
+import { collectFacts, output, renderFacts } from '../src/facts.js';
 import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, buildVerifierPrompt, buildWorkerPrompt, renderRunContext } from '../src/agent/prompts.js';
 import { Board } from '../src/board.js';
 
@@ -17,6 +17,12 @@ test('collectFacts fails open: what cannot be read is left out', async () => {
   const facts = await collectFacts({ id: 'm' }, {}, { now, platform: 'darwin', cpu: '', memBytes: 0, run: async () => undefined });
   assert.deepEqual(facts, ['Today: 2026-12-02', 'Machine: macOS', 'Model: m']);
   assert.match((await collectFacts({ id: 'm' }, { engine: 'llama-server' }, { now, platform: 'linux', run: has() })).join('\n'), /Machine: (?!macOS)\S+ [^\n]*\nModel: m on llama-server$/);
+});
+
+test('output: a command that fails or is not installed has none', async () => {
+  assert.equal(await output('/bin/echo', ['hi ']), 'hi');
+  assert.equal(await output('/usr/bin/false', []), undefined);
+  assert.equal(await output('/no/such/tool', []), undefined);
 });
 
 test('collectFacts on this machine: no user, host or path in them', async () => {

@@ -3,6 +3,7 @@ import { StringEnum } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js';
 import { atomicWriteString } from '../fsutil.js';
+import { memoryNote, seenIn } from '../leads.js';
 import type { RunStore } from '../run.js';
 
 const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ type: 'text' as const, text: t }], details: {}, ...extra });
@@ -71,6 +72,17 @@ export interface PlannerCtx {
   declared: { evidence?: string };
   /** Successful planning actions (set_plan/add/update/cancel/declare): the loop's stall detector counts these. */
   actions: { count: number };
+}
+
+/** What the planner is told about sources it named from memory (leads.ts). Fails open: it must not cost the call. */
+function fromMemory(store: RunStore, tasks: Array<{ id: string; text: string }>): string[] {
+  try {
+    const p = store.paths;
+    const note = tasks.length ? memoryNote(tasks, seenIn({ texts: [store.meta.objective], wsDir: p.ws, pagesDir: p.pages, sessionsDir: p.sessions })) : undefined;
+    return note ? [note] : [];
+  } catch {
+    return [];
+  }
 }
 
 export function renderPlanFile(store: RunStore): string {
@@ -211,7 +223,8 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
       ctx.persist();
       const ok = created.filter((c): c is { id: string } => !!c);
       if (ok.length) ctx.actions.count++;
-      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`)].join('\n'));
+      const memory = fromMemory(store, created.flatMap((c, i) => (c ? [{ id: c.id, text: `${p.tasks[i].instructions}\n${p.tasks[i].doneWhen}` }] : [])));
+      if (rest.length === 0) return text([ok.length ? `Added: ${ok.map((c) => c.id).join(', ')}.` : 'Nothing was added.', ...errors.map((e) => `ERROR ${e}`), ...memory].join('\n'));
       // The skipped tasks are re-sent in a new call, where `after` can no longer point at these: give each position its id.
       const left = LIVE_CAP - live();
       const why = left <= 0 ? `the board is full (${LIVE_CAP} pending/running); add them once some finish` : `at most ${TASKS_PER_CALL} per call; add them in another call now (room for ${left} more)`;
@@ -220,6 +233,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
         ok.length ? `Added: ${ids}.` : 'Nothing was added.',
         ...errors.map((e) => `ERROR ${e}`),
         `NOT ADDED (${rest.length}; ${why}): ${rest.map((t, i) => `tasks[${take + i}] "${t.title}"`).join('; ')}. When you re-send them, point at the tasks above with deps (their ids), and number "after" within the new call.`,
+        ...memory,
       ].join('\n'));
     },
   });
@@ -246,7 +260,7 @@ export function makePlannerTools(ctx: PlannerCtx): ToolDefinition[] {
         board.update(id, patch);
         ctx.persist();
         ctx.actions.count++;
-        return text(`Updated ${id}.`);
+        return text([`Updated ${id}.`, ...fromMemory(store, [{ id, text: `${patch.instructions ?? ''}\n${patch.doneWhen ?? ''}` }])].join('\n'));
       } catch (e: any) {
         return text(`ERROR ${e.message}`);
       }
