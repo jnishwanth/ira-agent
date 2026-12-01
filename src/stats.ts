@@ -141,6 +141,8 @@ export interface RunStats {
   roles: Partial<Record<StatsRole, RoleStats>>;
   /** Time and output per number of requests in flight (k = 1, 2, …): does more concurrency add throughput? */
   concurrency: Level[];
+  /** Distinct pages opened, by web_fetch or curl: a page read in several parts, or by several sessions, is one. */
+  pagesRead: number;
   /** The first daemon's setup. `setupChanged`: a resumed daemon ran with a different one. */
   setup?: RunSetup;
   setupChanged: boolean;
@@ -855,6 +857,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     concurrency: concurrency(inWindow),
     setup: setups[0],
     setupChanged,
+    pagesRead: opened.size,
     firstTaskMs,
     planner,
     failures,
@@ -1206,7 +1209,7 @@ function searchReason(s: RunStats): string {
 export function webLine(s: RunStats): string | undefined {
   const q = s.total.searches ?? noSearches();
   const n = searchTotal(q);
-  const pages = s.total.pages.ok;
+  const pages = s.pagesRead; // distinct: a page read in several parts is one page (Dec 1: 39 pages, shown as 61 "read")
   if (n === 0 && pages === 0) return undefined;
   return `Web: ${n ? `${searchAnswered(q)} of ${n} search queries answered` : 'no searches'}, ${pages} page${pages === 1 ? '' : 's'} read`;
 }

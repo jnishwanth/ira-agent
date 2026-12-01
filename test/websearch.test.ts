@@ -192,3 +192,24 @@ test('ira stats: the web extension a run used, a change of it on resume, and arX
 test('reportNumbers fails open: logs it cannot read must not cost the report', () => {
   assert.deepEqual(reportNumbers(path.join(os.tmpdir(), 'no-such-run')), {});
 });
+
+test('webLine counts distinct pages: one read in several parts, or by two sessions, is one page', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-ws-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(Date.now() + 3_600_000), workers: 1 });
+    const p = RunStore.open(meta.runDir).paths;
+    const opens = (...urls: string[]) => JSON.stringify({ type: 'message', timestamp: '2026-12-01T10:00:00.000Z', message: { role: 'toolResult', toolName: 'web_fetch', toolCallId: 'c', content: [], details: { ok: urls.length, total: urls.length, links: false, pages: urls.map((url) => ({ url, status: 'ok', code: 200, notFound: false })) } } }) + '\n';
+    const session = (name: string, body: string) => {
+      fs.mkdirSync(path.join(p.sessions, name), { recursive: true });
+      fs.writeFileSync(path.join(p.sessions, name, 's.jsonl'), body);
+    };
+    session('t1-a1', opens('https://x.example/a', 'https://x.example/a') + opens('https://x.example/a#part-2'));
+    session('t2-a1', opens('https://www.x.example/a/', 'https://y.example/b'));
+    const s = collectRunStats(meta.runDir);
+    assert.equal(s.total.pages.ok, 5, 'opens');
+    assert.equal(s.pagesRead, 2);
+    assert.equal(webLine(s), 'Web: no searches, 2 pages read');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
