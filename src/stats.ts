@@ -1183,6 +1183,19 @@ export function healthLines(s: RunStats): string[] {
   return out;
 }
 
+/**
+ * What RUN_REPORT.md takes from the logs: its health lines, the header's web line and the warning on top. Fails open: whatever is
+ * wrong with the logs, the report itself is written.
+ */
+export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string } {
+  try {
+    const s = collectRunStats(runDir);
+    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s) };
+  } catch {
+    return {};
+  }
+}
+
 /** The most common error of the queries that failed, in brackets; empty when none was recorded. */
 function searchReason(s: RunStats): string {
   const top = Object.entries(s.total.searchErrors ?? {}).sort((a, b) => b[1] - a[1])[0];

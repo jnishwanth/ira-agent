@@ -17,7 +17,7 @@ import { buildFinalVerifierPrompt, buildPlannerPrompt, buildRedTeamPrompt, build
 import type { DodReport, Finding, Verdict } from './agent/tools.js';
 import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
-import { citationGaps, collectRunStats, healthLines, searchAlert, webLine, type CitationGaps, type RunStats } from './stats.js';
+import { citationGaps, reportNumbers, type CitationGaps } from './stats.js';
 import { processTraces, traceCount, type ProcessTraces } from './traces.js';
 import { formatDuration } from './fsutil.js';
 
@@ -502,15 +502,6 @@ export class Orchestrator {
         d.status = 'unknown';
       }
     });
-  }
-
-  /** The run's numbers for the report, from its own logs. Never blocks the report: on any error, none. */
-  private stats(): RunStats | undefined {
-    try {
-      return collectRunStats(this.d.store.paths.runDir);
-    } catch {
-      return undefined;
-    }
   }
 
   /** Every event of a worker session: what it read on the web, and whether search still answers. */
@@ -1156,8 +1147,7 @@ export class Orchestrator {
     try {
       commits = await ws.commitsSinceBase();
     } catch { /* workspace unreadable: report without it */ }
-    const stats = this.stats();
-    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), health: stats && healthLines(stats), web: stats && webLine(stats), alert: stats && searchAlert(stats) }));
+    atomicWriteString(store.paths.report, renderReport({ meta, tasks: board.all(), commits, evidence: this.evidence.line() || undefined, missingDeliverables: this.missingDeliverables(), ...reportNumbers(store.paths.runDir) }));
     this.persist();
     journal.event('run_end', { status, reason });
     return status;

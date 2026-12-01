@@ -83,7 +83,7 @@ export async function describeServer(
   const known = (n?: string) => (n && ENGINE_CLIS.has(n) ? n : undefined);
   const engine = known(header) ?? known(owner) ?? (header && !GENERIC_SERVERS.has(header) ? header : undefined) ?? engineName(o.engineHint) ?? owner ?? header;
   // Kapitsa reports its version over HTTP (no exec needed). Splash does not, and its CLI may be newer than the server:
-  // Homebrew replaced 1.7.3 under a running server, and three days of runs would have been recorded as 1.7.4 (Dec 1).
+  // on Dec 1 Homebrew had replaced 1.7.3 under the running server, and a run would have been recorded as 1.7.4.
   const own = engine === 'kapitsa' && !o.version ? await kapitsaVersion(serverUrl, timeoutMs) : engine === 'splash' ? await (o.running ?? ((u) => runningSplash(u, timeoutMs)))(serverUrl).catch(() => undefined) : undefined;
   const version = own ?? (engine ? await (o.version ?? ((e) => engineVersion(e, timeoutMs)))(engine).catch(() => undefined) : undefined);
   const reasoning = model?.reasoning;

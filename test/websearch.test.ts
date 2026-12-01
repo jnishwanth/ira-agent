@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { checkSearch, queryOutcomes, searchAnswered, searchGate, searchTotal, webExtensionHash } from '../src/websearch.js';
 import { healthLines, readSession, renderStats, searchAlert, webLine } from '../src/stats.js';
-import { collectRunStats } from '../src/stats.js';
+import { collectRunStats, reportNumbers } from '../src/stats.js';
 import { createRun, RunStore } from '../src/run.js';
 
 const states = (o: ReturnType<typeof queryOutcomes>) => o.map((q) => q.state);
@@ -183,4 +183,8 @@ test('ira stats: the web extension a run used, a change of it on resume, and arX
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('reportNumbers fails open: logs it cannot read must not cost the report', () => {
+  assert.deepEqual(reportNumbers(path.join(os.tmpdir(), 'no-such-run')), {});
 });
