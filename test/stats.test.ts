@@ -146,6 +146,7 @@ test('classifyError: every kind, with blocked reasons taken from the real guard'
 
 test('pageOutcome: why a fetched page failed, from saved details', () => {
   assert.equal(pageOutcome({ status: 'ok', code: 200, notFound: false }), 'ok');
+  assert.equal(pageOutcome({ status: 'error', code: 200, notFound: false, wall: true }), 'blocked', 'a login wall answers 200');
   assert.equal(pageOutcome({ status: 'thin', code: 200, notFound: false }), 'thin');
   assert.equal(pageOutcome({ status: 'error' }), 'unknown', 'saved before codes were recorded');
   assert.equal(pageOutcome({ status: 'error', code: 404, notFound: true }), 'not-found');

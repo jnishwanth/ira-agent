@@ -9,7 +9,7 @@ import { mainAnswer } from './answer.js';
 import { Board, mainDeliverable, mayTouch, type Task, type TaskResult } from './board.js';
 import type { IraConfig, Role } from './config.js';
 import { atomicWriteJson, atomicWriteString } from './fsutil.js';
-import { conflictLines, Journal, journalEntryForTask, missingDeliverables, renderReport, workerNotes } from './journal.js';
+import { conflictLines, Journal, journalEntryForTask, keptLine, missingDeliverables, renderReport, workerNotes } from './journal.js';
 import type { RunStore } from './run.js';
 import { gateTask, runCheck, underTouches } from './verify.js';
 import { Workspace } from './workspace.js';
@@ -1012,7 +1012,16 @@ export class Orchestrator {
     const changed = await ws.changedFiles(task.id);
     const gate = await gateTask(task, changed, cwd, store.meta.check, this.d.check, ws.wsDir);
     for (const w of gate.warnings) journal.event('warning', { id: task.id, warning: w });
-    if (!gate.ok) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], [...gate.feedback, ...(changed.length === 0 ? this.salvageChat(task, run) : [])], end);
+    // A failed check means another attempt, unless none can come: then work whose only problem is its own check is kept
+    // as partial and the report says so first. Run 2026-12-02-0321 lost a finished 2,422-word REPORT.md this way: the
+    // planner's check counted URLs with `[^ )>"\]]+`, which macOS grep reads otherwise (0 of 25), 3 min before the end.
+    const noRetry = this.stopping || !this.timeForFixes() || !!soft?.aborted || task.attempts >= task.maxAttempts;
+    const keep = !gate.ok && gate.ownCheck && noRetry ? gate.ownCheck : undefined;
+    if (!gate.ok && !keep) return errorFail ? errorFail() : this.failTask(task, gate.feedback[0].split('\n')[0], [...gate.feedback, ...(changed.length === 0 ? this.salvageChat(task, run) : [])], end);
+    if (keep) {
+      this.event('kept_failing_check', { id: task.id, check: keep.cmd, why: keep.why });
+      journal.entry(`${task.id} ${task.title}: its own check \`${keep.cmd}\` ${keep.why}, and no retry could run: the work is kept as partial.`);
+    }
 
     if (noResult) {
       // Ran out of budget (or stopped without finish_task) but the work passes the gate: keep it, never lose work.
@@ -1025,6 +1034,7 @@ export class Orchestrator {
     }
 
     let res = finalResult!;
+    if (keep) res = { ...res, status: 'partial', followups: [...res.followups, keptLine({ id: task.id, check: keep.cmd, why: keep.why })] };
 
     // Independent review of "done" work. Fail-open on verifier trouble; on the LAST attempt a rejection
     // keeps the (check-passing) work as partial with the issues recorded, so nothing is lost.
@@ -1062,7 +1072,10 @@ export class Orchestrator {
         ir = await ws.integrate(task.id, {
           declared: (f) => task.touches.length === 0 || underTouches(f, task.touches),
           replaceDeclared: res.status === 'done', // unfinished or rejected work does not replace what another task merged
-          accept: async (files) => (await gateTask(task, files, cwd, store.meta.check, this.d.check, ws.wsDir)).ok,
+          accept: async (files) => {
+            const g = await gateTask(task, files, cwd, store.meta.check, this.d.check, ws.wsDir);
+            return g.ok || (!!keep && !!g.ownCheck); // kept with its failing check: the same test as above
+          },
         });
         if (ir.settled) {
           const { kept, dropped } = ir.settled;

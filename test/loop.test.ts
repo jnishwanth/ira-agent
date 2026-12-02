@@ -241,7 +241,7 @@ test('merge conflict between concurrent tasks: loser retries on the new base WIT
 });
 
 /** t1 and t2 start together; t2 ends once t1 is merged. In a 5-min run there is never time for a retry (timeForFixes). */
-async function lateConflict(o: { t1: Record<string, string>; t2: Record<string, string>; touches?: string[]; end?: 'done' | 'partial' | 'no-result'; check?: string; rejected?: boolean; deadlineMs?: number }) {
+async function lateConflict(o: { t1: Record<string, string>; t2: Record<string, string>; touches?: string[]; end?: 'done' | 'partial' | 'no-result'; check?: string; taskCheck?: string; rejected?: boolean; deadlineMs?: number }) {
   const h: Harness = await makeHarness({
     workers: 2,
     deadlineMs: o.deadlineMs ?? 5 * 60_000,
@@ -250,7 +250,7 @@ async function lateConflict(o: { t1: Record<string, string>; t2: Record<string, 
     planner: (n, { board, store }) => {
       if (n > 1) return { declare: 'ok' };
       store.update({ dod: TEST_PLAN.dod });
-      board.add([task('research', { touches: ['notes/a.md'] }), task('write the report', { touches: o.touches ?? ['REPORT.md'] })]);
+      board.add([task('research', { touches: ['notes/a.md'] }), task('write the report', { touches: o.touches ?? ['REPORT.md'], check: o.taskCheck })]);
     },
     worker: async (t, cwd) => {
       for (const [f, text] of Object.entries(t.id === 't1' ? o.t1 : o.t2)) write(cwd, f, text);
@@ -2097,6 +2097,74 @@ test('final verification: a report that checked nothing (every criterion uncheck
     await h.orch.run();
     assert.equal(h.finalPrompts.length, 2, 'wrap-up checked the head the first round never looked at');
     assert.equal(h.store.meta.dod[0].status, 'pass');
+  } finally {
+    h.cleanup();
+  }
+});
+
+/** One task that writes REPORT.md under its own check, which fails. */
+async function failingCheck(o: { maxAttempts?: number; endsIn?: number; files?: boolean; result?: 'done' | 'no-result' }) {
+  const h: Harness = await makeHarness({
+    workers: 1,
+    cfg: { maxAttempts: o.maxAttempts ?? 1 },
+    planner: (n, { board, store }) => {
+      if (n > 1) return { declare: 'ok' };
+      store.update({ dod: TEST_PLAN.dod, deliverables: ['REPORT.md'] });
+      board.add([task('write the report', { touches: ['REPORT.md'], check: 'grep -q never REPORT.md' })]);
+    },
+    worker: (t, cwd) => {
+      if (o.endsIn !== undefined) h.endsIn(o.endsIn);
+      if (o.files !== false) write(cwd, 'REPORT.md', '# R\n\n## Summary\n\nDo it.\n');
+      return o.result === 'no-result' ? 'no-result' : done('wrote it');
+    },
+  });
+  await h.orch.run();
+  const read = fs.existsSync(path.join(h.ws.wsDir, 'REPORT.md')) ? fs.readFileSync(path.join(h.ws.wsDir, 'REPORT.md'), 'utf8') : undefined;
+  return { h, read, t1: h.board.get('t1')!, report: fs.readFileSync(h.store.paths.report, 'utf8') };
+}
+
+test('a report that fails only its own check, with no retry to come, is kept as partial and the report says so first', async () => {
+  // Run 2026-12-02-0321: a broken planner check rejected a finished REPORT.md three minutes before the deadline.
+  for (const o of [{ maxAttempts: 1 }, { maxAttempts: 3, endsIn: 5 * 60_000 }, { maxAttempts: 1, result: 'no-result' as const }]) {
+    const { h, read, t1, report } = await failingCheck(o);
+    try {
+      assert.equal(read, '# R\n\n## Summary\n\nDo it.\n', JSON.stringify(o));
+      assert.deepEqual([t1.status, t1.result?.status, t1.attempts], ['done', 'partial', 1]);
+      assert.ok(h.events().some((e) => e.type === 'kept_failing_check' && e.check === 'grep -q never REPORT.md' && e.why === 'exited 1'));
+      assert.match(report, /\*\*Check first\*\* \(below the answer\): 1 task kept although its own check failed/);
+      assert.match(report, /\*\*Kept although its own check failed \(read these first\):\*\*\n- t1's own check `grep -q never REPORT\.md` exited 1; its work was kept because no retry could run\./);
+      assert.equal(report.split("t1's own check").length - 1, 1, 'not again among the follow-ups');
+      assert.match(report, /## The answer[^]*> Do it\./);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('a failing check still means another attempt while one can come; no files is never kept', async () => {
+  const retry = await failingCheck({ maxAttempts: 2 });
+  try {
+    const ev = retry.h.events().filter((e) => e.type === 'task_end' || e.type === 'kept_failing_check').map((e) => e.outcome ?? e.type);
+    assert.deepEqual(ev, ['retry', 'kept_failing_check', 'done'], 'retried while it could be; kept on the last attempt');
+    assert.match(retry.h.workerPrompts.get('t1')![1], /Check command `grep -q never REPORT\.md` exited 1/);
+  } finally {
+    retry.h.cleanup();
+  }
+  const empty = await failingCheck({ maxAttempts: 1, files: false });
+  try {
+    assert.equal(empty.t1.status, 'failed');
+    assert.ok(!empty.h.events().some((e) => e.type === 'kept_failing_check'));
+  } finally {
+    empty.h.cleanup();
+  }
+});
+
+test('a late conflict settles with work kept for its failing check', async () => {
+  const { h, read, t2, late } = await lateConflict({ t1: { 'notes/a.md': 'the researcher' }, t2: { 'REPORT.md': 'the report', 'notes/a.md': 'the writer' }, taskCheck: 'grep -q never REPORT.md' });
+  try {
+    assert.deepEqual([t2, read('REPORT.md'), read('notes/a.md')], [['t2:done'], 'the report', 'the researcher']);
+    assert.deepEqual(late?.dropped, ['notes/a.md']);
+    assert.ok(h.events().some((e) => e.type === 'kept_failing_check' && e.id === 't2'));
   } finally {
     h.cleanup();
   }

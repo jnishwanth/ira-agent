@@ -13,7 +13,7 @@ import { formatDuration } from './fsutil.js';
 import { BLOCK_REASONS } from './agent/guard.js';
 import { bashWrites, fetchedUrls, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
-import type { LateConflict } from './journal.js';
+import type { KeptFailing, LateConflict } from './journal.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 import { SEARCH_STATES, queryOutcomes, searchAnswered, searchTotal, type SearchCounts } from './websearch.js';
 
@@ -176,6 +176,7 @@ export interface RunStats {
   /** How far the final checks went (absent in a RunStats from before it was counted, a saved --json). */
   checked?: CheckFacts;
   conflicts?: LateConflict[];
+  keptFailing?: KeptFailing[];
   /**
    * URLs cited in the deliverables, and how many of them web_fetch actually opened during the run (A: 43/44, B: 49/51,
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
@@ -330,11 +331,12 @@ export function classifyError(tool: string, text: string): ErrorKind {
 }
 
 /** One web_fetch page from its saved `details.pages` entry. */
-export function pageOutcome(p: { status?: string; code?: number | null; notFound?: boolean }): PageOutcome {
+export function pageOutcome(p: { status?: string; code?: number | null; notFound?: boolean; wall?: boolean }): PageOutcome {
   if (p.status === 'ok') return 'ok';
   if (p.status === 'thin') return 'thin';
   if (!('code' in p)) return 'unknown'; // saved before the extension wrote `code` (it writes null for "no response")
   if (p.notFound) return 'not-found'; // includes soft 404s, which answer 200
+  if (p.wall) return 'blocked'; // a login page that answered 200 (the web extension, from Dec 2)
   if (p.code == null) return 'no-response';
   if (p.code === 401 || p.code === 403 || p.code === 429) return 'blocked';
   if (p.code >= 500) return 'server';
@@ -902,6 +904,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     dod,
     finalVerify,
     checked,
+    keptFailing: events.filter((e) => e.type === 'kept_failing_check').map((e) => ({ id: e.id, check: e.check, why: e.why })),
     conflicts: events.filter((e) => e.type === 'late_conflict').map((e) => ({ id: e.id, kept: e.kept ?? [], dropped: e.dropped ?? [], patch: e.patch })),
     slots,
     citations,
@@ -1231,10 +1234,10 @@ export function healthLines(s: RunStats): string[] {
  * checks went. Fails open: whatever is
  * wrong with the logs, the report itself is written.
  */
-export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string; checked?: CheckFacts; conflicts?: LateConflict[] } {
+export function reportNumbers(runDir: string): { health?: string[]; web?: string; alert?: string; checked?: CheckFacts; conflicts?: LateConflict[]; keptFailing?: KeptFailing[] } {
   try {
     const s = collectRunStats(runDir);
-    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s), checked: s.checked, conflicts: s.conflicts };
+    return { health: healthLines(s), web: webLine(s), alert: searchAlert(s), checked: s.checked, conflicts: s.conflicts, keptFailing: s.keptFailing };
   } catch {
     return {};
   }
