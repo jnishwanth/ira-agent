@@ -331,11 +331,12 @@ export function classifyError(tool: string, text: string): ErrorKind {
 }
 
 /** One web_fetch page from its saved `details.pages` entry. */
-export function pageOutcome(p: { status?: string; code?: number | null; notFound?: boolean }): PageOutcome {
+export function pageOutcome(p: { status?: string; code?: number | null; notFound?: boolean; wall?: boolean }): PageOutcome {
   if (p.status === 'ok') return 'ok';
   if (p.status === 'thin') return 'thin';
   if (!('code' in p)) return 'unknown'; // saved before the extension wrote `code` (it writes null for "no response")
   if (p.notFound) return 'not-found'; // includes soft 404s, which answer 200
+  if (p.wall) return 'blocked'; // a login page that answered 200 (the web extension, from Dec 2)
   if (p.code == null) return 'no-response';
   if (p.code === 401 || p.code === 403 || p.code === 429) return 'blocked';
   if (p.code >= 500) return 'server';
