@@ -55,6 +55,8 @@ export interface ReportInput {
   answer?: Answer;
   /** Late merge conflicts that were settled (stats.reportNumbers). */
   conflicts?: LateConflict[];
+  /** Tasks kept although their own check failed (stats.reportNumbers). */
+  keptFailing?: KeptFailing[];
   /** How far the final checks went (stats.reportNumbers). */
   checked?: CheckFacts;
   /** A condition the whole run should be read under, right below the outcome (stats.searchAlert). */
@@ -167,6 +169,15 @@ export interface LateConflict {
   patch?: string;
 }
 
+/** A task kept although its own check failed, because no retry could run (loop.ts, `kept_failing_check`). */
+export interface KeptFailing {
+  id: string;
+  check: string;
+  why: string;
+}
+
+export const keptLine = (k: KeptFailing) => `${k.id}'s own check \`${clip(k.check, 200)}\` ${k.why}; its work was kept because no retry could run.`;
+
 export function conflictLines(c: LateConflict): string[] {
   const at = c.patch ? `; they are in .ira/attempts/${path.basename(c.patch)}` : '';
   return [
@@ -221,6 +232,10 @@ function checkFirst(input: ReportInput, ranked: ReturnType<typeof byScore>): Gro
   const add = (n: number, count: string, lines: string[]) => n > 0 && groups.push({ count, lines });
   const conflicts = (input.conflicts ?? []).flatMap(conflictLines);
   add(conflicts.length, plural(conflicts.length, 'merge conflict settled late', 'merge conflicts settled late'), list('Merge conflicts with no time for a retry:', conflicts));
+  // Before anything else: work the run delivered although its own check said no (run 2026-12-02-0321 lost its finished
+  // REPORT.md to a broken check three minutes before the deadline).
+  const kept = (input.keptFailing ?? []).map(keptLine);
+  add(kept.length, kept.length === 1 ? '1 task kept although its own check failed' : `${kept.length} tasks kept although their own checks failed`, list('Kept although its own check failed (read these first):', kept));
   const c = citationLines(meta);
   add(c.unopened, `${plural(c.unopened, 'cited page')} never opened`, c.lines);
   // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
@@ -369,7 +384,7 @@ export function renderReport(input: ReportInput): string {
 
   // Follow-ups workers reported. The planner may already have turned some into later tasks and the report cannot tell
   // which, so this is labelled as reported, not as open. A late conflict's is on the front page already.
-  const conflicts = new Set((input.conflicts ?? []).flatMap(conflictLines));
+  const conflicts = new Set([...(input.conflicts ?? []).flatMap(conflictLines), ...(input.keptFailing ?? []).map(keptLine)]);
   const followups = [...new Set(tasks.flatMap((t) => t.result?.followups ?? []).map((f) => f.trim()).filter((f) => f && !conflicts.has(f)))];
   if (followups.length) {
     h('Follow-ups reported by workers', 3);

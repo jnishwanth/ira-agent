@@ -28,6 +28,10 @@ test('gate: passing check -> ok; failing task-level check is always binding, eve
   const g = await gateTask(t, ['a'], '/wt', 'npm test', runner({ '/wt': res(1), '/ws': res(1) }), '/ws');
   assert.equal(g.ok, false, 'task.check overrides the run-level check and is never excused');
   assert.match(g.feedback[0], /`pytest` exited 1[\s\S]*out1/);
+  assert.deepEqual(g.ownCheck, { cmd: 'pytest', why: 'exited 1' }, 'its own check is all that failed');
+  assert.equal((await gateTask(t, [], '/wt', undefined, runner({ '/wt': res(1) }))).ownCheck, undefined, 'nothing changed either');
+  assert.equal((await gateTask(mkTask(), ['a'], '/wt', 'npm test', runner({ '/wt': res(1), '/ws': res(0) }), '/ws')).ownCheck, undefined, 'the run-level check: a regression, never kept');
+  assert.deepEqual((await gateTask(t, ['a'], '/wt', undefined, runner({ '/wt': res(null, { timedOut: true }) }))).ownCheck, { cmd: 'pytest', why: 'timed out' });
 });
 
 test('gate: run-level check is a regression gate: red on the untouched branch => not enforced per task (warning only)', async () => {

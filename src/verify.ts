@@ -47,6 +47,8 @@ export interface Gate {
   feedback: string[];
   /** Non-fatal observations for the journal. */
   warnings: string[];
+  /** Set when the task's own check is all that failed (files changed, nothing else wrong): what ran and how it ended. */
+  ownCheck?: { cmd: string; why: string };
 }
 
 /** Does `file` fall under one of the task's declared `touches` prefixes? */
@@ -95,6 +97,7 @@ export async function gateTask(
       } else {
         const why = r.timedOut ? 'timed out' : `exited ${r.exitCode}`;
         feedback.push(`Check command \`${cmd}\` ${why}. Fix the problem so it passes. Output (tail):\n${r.output || '(no output)'}`);
+        if (task.check && feedback.length === 1) return { ok: false, feedback, warnings, ownCheck: { cmd, why } };
       }
     }
   }
