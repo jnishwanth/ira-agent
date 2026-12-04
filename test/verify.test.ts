@@ -100,6 +100,45 @@ test('finish_task tool: records a normalised result once, terminates, ignores a 
   assert.match(r2.content[0].text, /already recorded/);
 });
 
+test('finish_task with a quote check: sends the result back once, keeps it pending, records the second call as it is', async () => {
+  const found = { checked: 4, notFound: [{ quote: 'words from memory here', file: 'REPORT.md' }], snippetOnly: [] };
+  const mk = (f: any, guard: { finalizing: boolean; stopping?: boolean } = { finalizing: false }) => {
+    const sink: FinishSink = { calls: 0 };
+    let checks = 0;
+    const tool: any = makeFinishTool(sink, { quotes: async () => (checks++, typeof f === 'function' ? f() : f), guard });
+    return { sink, tool, checks: () => checks, guard };
+  };
+  const a = mk(found);
+  const r1 = await a.tool.execute('1', { status: 'done', summary: 'first' });
+  assert.notEqual(r1.terminate, true, 'the session goes on');
+  assert.match(r1.content[0].text, /^QUOTE CHECK: not recorded yet[\s\S]*"words from memory here" \(REPORT\.md\)/);
+  assert.equal(a.sink.result, undefined);
+  assert.equal(a.sink.pending!.summary, 'first', 'kept: the session may end before the second call');
+  const r2 = await a.tool.execute('2', { status: 'done', summary: 'second' });
+  assert.equal(r2.terminate, true);
+  assert.equal(a.sink.result!.summary, 'second');
+  assert.equal(a.checks(), 1, 'once per session');
+
+  for (const guard of [{ finalizing: true }, { finalizing: false, stopping: true }]) {
+    const b = mk(found, guard);
+    assert.equal((await b.tool.execute('1', { status: 'done', summary: 's' })).terminate, true, 'out of budget or told to stop: recorded');
+    assert.equal(b.checks(), 0);
+  }
+  const late = mk(() => {
+    late.guard.finalizing = true; // the budget ran out while the check ran
+    return found;
+  });
+  assert.equal((await late.tool.execute('1', { status: 'done', summary: 's' })).terminate, true);
+  for (const [f, status] of [[{ checked: 2, notFound: [], snippetOnly: [] }, 'done'], [() => Promise.reject(new Error('boom')), 'done'], [found, 'failed']] as const) {
+    const c = mk(f);
+    assert.equal((await c.tool.execute('1', { status, summary: 's' })).terminate, true, `${status}: recorded`);
+    assert.equal(c.sink.result!.status, status);
+  }
+  const snippets = mk({ checked: 1, notFound: [], snippetOnly: [{ quote: 'a cut forum snippet', file: 'n.md' }] });
+  assert.match((await snippets.tool.execute('1', { status: 'partial', summary: 's' })).content[0].text, /Only in search results/);
+  assert.match((makeFinishTool({ calls: 0 }) as any).promptGuidelines.join(' '), /word for word/);
+});
+
 test('verdict tool: first verdict wins, issues are normalised, and a "fail" without an issue is not a silent rejection', async () => {
   const { makeVerdictTool } = await import('../src/agent/tools.js');
   const mk = () => {

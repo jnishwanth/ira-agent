@@ -161,6 +161,17 @@ export class Workspace {
     return out.split('\n').map((s) => s.trim()).filter(Boolean);
   }
 
+  /**
+   * The files changedFiles would list, without staging anything: for a check while the worker's session is still live
+   * (finish_task), where `git add -A` would leave its `git diff` empty and could meet its own git on index.lock.
+   */
+  async touchedFiles(taskId: string): Promise<string[]> {
+    const dir = this.taskDir(taskId);
+    const tracked = (await git(dir, ['diff', '-z', '--no-renames', '--name-only', 'HEAD'])).stdout.split('\0');
+    const added = (await git(dir, ['ls-files', '-z', '--others', '--exclude-standard'])).stdout.split('\0');
+    return [...new Set([...tracked, ...added].filter(Boolean))];
+  }
+
   /** Staged diff of the task, truncated for verifier prompts. */
   async diff(taskId: string, maxBytes = 60_000): Promise<{ text: string; truncated: boolean }> {
     const dir = this.taskDir(taskId);

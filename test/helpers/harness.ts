@@ -10,7 +10,8 @@ import { RunStore, createRun } from '../../src/run.js';
 import { Workspace } from '../../src/workspace.js';
 import { FakeAgent } from './fake-agent.js';
 
-export type WorkerOutcome = TaskResult | 'server-error' | 'context-overflow' | 'no-result' | undefined;
+/** `{ pending }`: finish_task sent the result back once (quotes to fix) and the session ended before the second call (with `error`: on that error). */
+export type WorkerOutcome = TaskResult | { pending: TaskResult; error?: string } | 'server-error' | 'context-overflow' | 'no-result' | undefined;
 
 export interface PlannerCtx {
   board: Board;
@@ -108,6 +109,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
       prompts.push(prompt);
       h.workerPrompts.set(task.id, prompts);
       let result: TaskResult | undefined;
+      let pending: TaskResult | undefined;
       const guard = { finalizing: false };
       const agent = new FakeAgent(async (text, ag) => {
         if (text !== prompt) return; // nudge / finalize prompts: the fake never reacts
@@ -118,7 +120,11 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           ag.tool();
           if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
           else if (out === 'context-overflow') ag.turn(0, { stopReason: 'error', errorMessage: '400: {"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}' });
-          else {
+          else if (out && typeof out === 'object' && 'pending' in out) {
+            pending = out.pending;
+            if (out.error) ag.turn(5, { stopReason: 'error', errorMessage: out.error });
+            else ag.turn(50);
+          } else {
             ag.turn(50);
             if (out && out !== 'no-result') result = out;
           }
@@ -126,7 +132,7 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           live--;
         }
       });
-      return { agent, guard, result: () => result, sessionFile: () => `fake-${task.id}.jsonl`, dispose() {} };
+      return { agent, guard, result: () => result, pending: () => pending, sessionFile: () => `fake-${task.id}.jsonl`, dispose() {} };
     },
     async finalVerifier({ cwd, prompt }): Promise<FinalVerifierHandle> {
       h.finalPrompts.push(prompt);

@@ -523,10 +523,55 @@ test('final verification is told which cited URLs no web_fetch in the run opened
     assert.match(h.finalPrompts[0], /- https:\/\/b\.example\/blog\n/);
     assert.doesNotMatch(h.finalPrompts[0], /- https:\/\/www\.a\.example/, 'the opened one (www and slash aside) is not listed');
     assert.deepEqual(h.store.meta.citations, { cited: 2, unopenedCount: 1, unopened: ['https://b.example/blog'] });
+    assert.deepEqual(h.events().filter((e) => e.type === 'quote_check_final').map((e) => [e.path, e.checked]), [['REPORT.md', 0]], 'every round, quotes or not: `ira stats` shows the last');
+    assert.equal(h.store.meta.quotes, undefined);
     assert.match(fs.readFileSync(h.store.paths.report, 'utf8'), /\*\*Citations:\*\* 1 of 2 cited URLs were opened during the run\. Never opened \(check these claims first\):\n- https:\/\/b\.example\/blog/);
     const stats = fs.readFileSync(h.store.paths.report, 'utf8').split('## Stats')[1];
     assert.match(stats, /- Cited URLs opened during the run: 1\/2 \(50%\)/, 'the health lines are written at wrap-up');
     assert.match(stats, /- Trouble: none/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('final verification is told which quotes in the main deliverable no page says, where the pages are saved, and RUN_REPORT.md lists them first', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['REPORT.md — the answer', 'notes/'] });
+        board.add([task('make report', { touches: ['REPORT.md', 'notes/'], instructions: 'Open with the brief: "answer in plain words please".' })]);
+        return;
+      }
+      return { declare: 'REPORT.md written' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'REPORT.md', '# Answer\n\nOwners say "it ran quietly for six summers". Experts say "the warranty covers ten years". Forums: "service was slow but fair". The brief: "answer in plain words please".\n');
+      write(cwd, 'notes/n.md', 'Also "a note quote that is nowhere at all".');
+      fs.mkdirSync(h.store.paths.pages, { recursive: true });
+      fs.writeFileSync(path.join(h.store.paths.pages, 'p1.md'), '---\nurl: https://a.example/review\ntitle: "A review"\nstatus: ok\n---\n\nIt ran quietly for six summers.\n');
+      const dir = path.join(h.store.paths.sessions, 't1-a1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 's.jsonl'), JSON.stringify({ type: 'message', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'web_search', isError: false, content: [{ type: 'text', text: '1. A forum - service was slow but fair, they said' }] } }) + '\n');
+      return done();
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const p = h.finalPrompts[0];
+    assert.match(p, /# Quotes in REPORT\.md not found word for word \(IRA's check\)\nOf 4 quotes/);
+    assert.match(p, /On nothing the run read \(1\)[^\n]*\n- "the warranty covers ten years"\n/);
+    assert.match(p, /Only in search snippets \(1\)[^\n]*\n- "service was slow but fair"\n/);
+    assert.doesNotMatch(p, /a note quote/, 'the main deliverable only: the notes were checked when their task settled');
+    assert.ok(p.includes(`# Pages this run read\nAll 1 are saved whole in ${h.store.paths.pages}, one file each; ${h.store.paths.pagesIndex} lists`));
+    assert.equal(fs.readFileSync(h.store.paths.pagesIndex, 'utf8'), 'file\tstatus\turl\ttitle\np1.md\tok\thttps://a.example/review\tA review\n');
+    assert.deepEqual(h.store.meta.quotes, { path: 'REPORT.md', checked: 4, notFoundCount: 1, notFound: ['the warranty covers ten years'], snippetCount: 1, snippetOnly: ['service was slow but fair'] });
+    const ev = h.events().find((e) => e.type === 'quote_check_final');
+    assert.deepEqual([ev.path, ev.checked, ev.notFound, ev.snippetOnly], ['REPORT.md', 4, 1, 1], "a quote of the task's own instructions is not flagged");
+    const md = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(md, /\*\*Check first\*\*[^\n]*2 quotes on no page the run read/);
+    assert.match(md, /\*\*Quotes:\*\* 2 of 4 quotes in REPORT\.md are on no page the run read\. Check these first:\nOn nothing the run read \(1\)[^\n]*\n- "the warranty covers ten years"\nOnly in search snippets \(1\)[^\n]*\n- "service was slow but fair"/);
   } finally {
     h.cleanup();
   }

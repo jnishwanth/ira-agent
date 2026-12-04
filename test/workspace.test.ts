@@ -61,6 +61,19 @@ test('init (repo mode): branch name collisions get a numeric suffix; non-repo is
   await assert.rejects(Workspace.init({ runDir: path.join(tmp, 'run-bad'), slug: 'x', objective: 'x', repoPath: notRepo }), /not a git repository/);
 });
 
+test('touchedFiles: what changedFiles lists, without staging it (the worker’s session is still live)', async () => {
+  const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-touched'), slug: 'touched', objective: 'x' });
+  const dir = await ws.createTaskWorktree('t1');
+  write(dir, 'OBJECTIVE.md', 'changed\n');
+  write(dir, 'notes/new.md', 'new\n');
+  write(dir, 'node_modules/x.js', 'ignored\n');
+  fs.rmSync(path.join(dir, '.gitignore'), { force: true });
+  write(dir, '.gitignore', 'node_modules/\n');
+  assert.deepEqual((await ws.touchedFiles('t1')).sort(), ['.gitignore', 'OBJECTIVE.md', 'notes/new.md']);
+  assert.equal(sh(dir, 'git diff --cached --name-only'), '', 'nothing staged');
+  assert.deepEqual((await ws.touchedFiles('t1')).sort(), (await ws.changedFiles('t1')).sort());
+});
+
 test('task lifecycle: worktree -> change -> commit -> integrate (ff) -> cleanup', async () => {
   const { ws } = await Workspace.init({ runDir: path.join(tmp, 'run-life'), slug: 'life', objective: 'x' });
   const dir = await ws.createTaskWorktree('t1');

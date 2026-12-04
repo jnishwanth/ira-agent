@@ -14,6 +14,7 @@ import { BLOCK_REASONS } from './agent/guard.js';
 import { bashWrites, fetchedUrls, heredocBody } from './agent/bash.js';
 import { deliverablePath, mainDeliverable, mayTouch } from './board.js';
 import type { KeptFailing, LateConflict } from './journal.js';
+import { DOC_FILE, QUOTE_REPLY } from './quotes.js';
 import { RunStore, isRunAlive, runPaths } from './run.js';
 import { SEARCH_STATES, queryOutcomes, searchAnswered, searchTotal, type SearchCounts } from './websearch.js';
 
@@ -112,6 +113,8 @@ export interface SessionStats {
   tasksAdded: number;
   /** Sources this session's add_tasks and update_task calls named from memory (leads.ts), from their replies. */
   memorySources: number;
+  /** finish_task calls sent back once to fix quotes on no page the run read (quotes.ts), from their replies. */
+  quoteReplies: number;
   /** Reasoning tokens of each assistant turn that reported them (the thinking budget applies per request). */
   turnThinking: number[];
 }
@@ -182,6 +185,11 @@ export interface RunStats {
    * C: 62/62). Undefined when the deliverables cite nothing (not a research run, or not written).
    */
   citations?: { cited: number; opened: number; primary?: { path: string; cited: number; opened: number } };
+  /**
+   * Quotes on no page the run read (quotes.ts): in the tasks' documents as each task last settled, and in the main
+   * deliverable at final verification. `unanswered`: workers sent back for quotes that never called finish_task again.
+   */
+  quotes?: { tasks: QuoteCounts; final?: QuoteCounts & { path: string }; unanswered: number };
   /**
    * The first declared deliverable (usually the report): when the first task that writes it started, and when one first
    * landed (done), from the first daemon start; `runMs` is the planned run length. E's synthesis started at 61% of it.
@@ -284,6 +292,7 @@ const emptySession = (): SessionStats => ({
   curlPages: 0,
   tasksAdded: 0,
   memorySources: 0,
+  quoteReplies: 0,
   turnThinking: [],
 });
 const emptyRole = (): RoleStats => ({
@@ -309,6 +318,7 @@ const emptyRole = (): RoleStats => ({
   contextOverflows: 0,
   tasksAdded: 0,
   memorySources: 0,
+  quoteReplies: 0,
   thinkingLevels: [],
   maxTurnThinking: 0,
 });
@@ -492,6 +502,7 @@ export function readSession(lines: string[]): SessionStats {
         s.tasksAdded += (added.match(/\bt\d+\b/g) ?? []).length;
       }
       if (m.toolName === 'add_tasks' || m.toolName === 'update_task') s.memorySources += Number(/^FROM MEMORY \((\d+)/m.exec(text)?.[1] ?? 0);
+      if (m.toolName === 'finish_task' && text.startsWith(QUOTE_REPLY)) s.quoteReplies++;
       const kind = m.isError ? classifyError(m.toolName, text) : undefined;
       if (kind) s.errors[kind]++;
       if (kind === 'aborted' && (SAVE_LIKE.has(m.toolName) || writesByCall.has(m.toolCallId))) {
@@ -559,7 +570,6 @@ export function citationKey(u: string): string {
  * URLs cited in a run's deliverables (files, or the text files in a deliverable directory), normalized. A deliverable
  * line may describe the file ("REPORT.md — the final report"): the path is taken from it the way the endgame does.
  */
-const DOC_FILE = /\.(md|markdown|txt|html?|rst|adoc|org|tex|bib)$/i;
 const CODE_FILE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|sh|zsh|bash|sql|lua|scala)$/i;
 
 export function citedUrls(wsDir: string, deliverables: string[]): string[] {
@@ -670,6 +680,7 @@ function addTo(r: RoleStats, s: SessionStats): void {
   r.contextOverflows += s.contextOverflows;
   r.tasksAdded += s.tasksAdded;
   r.memorySources += s.memorySources;
+  r.quoteReplies += s.quoteReplies;
   for (const t of s.turnThinking) r.maxTurnThinking = Math.max(r.maxTurnThinking, t);
   r.turns += s.turns;
   r.input += s.input;
@@ -905,11 +916,30 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     finalVerify,
     checked,
     keptFailing: events.filter((e) => e.type === 'kept_failing_check').map((e) => ({ id: e.id, check: e.check, why: e.why })),
+    quotes: quoteStats(events),
     conflicts: events.filter((e) => e.type === 'late_conflict').map((e) => ({ id: e.id, kept: e.kept ?? [], dropped: e.dropped ?? [], patch: e.patch })),
     slots,
     citations,
     primary,
   };
+}
+
+export interface QuoteCounts {
+  checked: number;
+  notFound: number;
+  snippetOnly: number;
+}
+
+/** From quote_check events (the last of each task: its last attempt) and quote_check_final (the last round). */
+export function quoteStats(events: any[]): RunStats['quotes'] {
+  const counts = (e: any): QuoteCounts => ({ checked: Number(e.checked) || 0, notFound: Number(e.notFound) || 0, snippetOnly: Number(e.snippetOnly) || 0 });
+  const last = new Map<string, QuoteCounts>();
+  for (const e of events) if (e.type === 'quote_check') last.set(String(e.id), counts(e));
+  const fin = events.filter((e) => e.type === 'quote_check_final').at(-1);
+  const unanswered = events.filter((e) => e.type === 'result_from_pending').length;
+  if (!last.size && !fin && !unanswered) return undefined;
+  const tasks = [...last.values()].reduce((a, c) => ({ checked: a.checked + c.checked, notFound: a.notFound + c.notFound, snippetOnly: a.snippetOnly + c.snippetOnly }), { checked: 0, notFound: 0, snippetOnly: 0 });
+  return { tasks, ...(fin ? { final: { path: String(fin.path), ...counts(fin) } } : {}), unanswered };
 }
 
 // ------------------------------------------------------------------------------------------- rendering
@@ -991,6 +1021,12 @@ export function renderStats(runs: RunStats[]): string {
       const m = r.citations?.primary;
       return m ? `${m.opened}/${m.cited} (${pct(m.opened, m.cited)})` : '—';
     });
+  }
+  if (runs.some((r) => r.quotes)) {
+    const q = (c?: QuoteCounts) => (c?.checked ? `${c.notFound}/${c.checked}${c.snippetOnly ? ` +${c.snippetOnly} snippet-only` : ''}` : '—');
+    row('quotes on no page read', (r) => q(r.quotes?.tasks));
+    row('  in the main deliverable', (r) => (r.quotes?.final ? q(r.quotes.final) : '—'));
+    row('  finish_task sent back', (r) => `${r.roles.worker?.quoteReplies ?? 0}${r.quotes?.unanswered ? ` (${r.quotes.unanswered} never answered)` : ''}`);
   }
   row('final verify verdicts', (r) => `${r.finalVerify.verdicts}/${r.finalVerify.rounds}${r.finalVerify.skipped ? ` +${r.finalVerify.skipped} skipped` : ''}`);
   // Work safety: each of these lost a deliverable or a task in a live run (E's report, D's context overflow).

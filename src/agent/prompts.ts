@@ -3,6 +3,7 @@ import path from 'node:path';
 import { isExclusive, type Board, type Task } from '../board.js';
 import { renderFacts } from '../facts.js';
 import type { DodItem, RunMeta } from '../run.js';
+import type { QuoteFindings } from '../quotes.js';
 import type { CitationGaps } from '../stats.js';
 import { traceCount, type ProcessTraces } from '../traces.js';
 
@@ -231,6 +232,24 @@ export function renderCitationGaps(c: CitationGaps): string {
   return [head, `Of ${c.cited} URLs cited in the deliverables, ${c.unopened.length} ${was(c.unopened.length)} never opened with web_fetch during this run (IRA's own fetch log):`, ...list(c.unopened), tail].join('\n');
 }
 
+/** Shown to the final verifier: the main deliverable's quotes that are on nothing the run read (src/quotes.ts). */
+export function renderQuoteGaps(file: string, f: QuoteFindings): string {
+  if (!f.notFound.length && !f.snippetOnly.length) return `\n# Quotes (IRA's check)\nAll ${f.checked} quotes in ${file} are word for word on pages this run read.`;
+  const list = (ms: QuoteFindings['notFound']) => [...ms.slice(0, 15).map((m) => `- "${m.quote.length > 200 ? `${m.quote.slice(0, 199)}…` : m.quote}"`), ...(ms.length > 15 ? [`- (+${ms.length - 15} more)`] : [])];
+  return [
+    `\n# Quotes in ${file} not found word for word (IRA's check)`,
+    `Of ${f.checked} quotes, checked against every page, fetch, PDF and curl result of this run:`,
+    ...(f.notFound.length ? [`On nothing the run read (${f.notFound.length}): from memory, misquoted, or a paraphrase in quotation marks.`, ...list(f.notFound)] : []),
+    ...(f.snippetOnly.length ? [`Only in search snippets (${f.snippetOnly.length}): no page with them was opened.`, ...list(f.snippetOnly)] : []),
+    'A claim resting on one of these rests on words no page was seen to say. Weigh this in any criterion about sources or quotes.',
+  ].join('\n');
+}
+
+/** Shown to the final verifier: where the run's pages are saved, so it reads them instead of fetching them again. */
+export function renderPages(p: { dir: string; index: string; count: number }): string {
+  return `\n# Pages this run read\nAll ${p.count} are saved whole in ${p.dir}, one file each; ${p.index} lists file, status, url and title. Search them (grep -ril) before fetching a page again.`;
+}
+
 /** Shown to the final verifier: traces of the run's own process in the main deliverable (src/traces.ts). */
 export function renderProcessTraces(t: ProcessTraces): string {
   if (traceCount(t) === 0) return '';
@@ -250,6 +269,7 @@ export function buildFinalVerifierPrompt(
   web?: string,
   citations?: CitationGaps,
   traces?: ProcessTraces,
+  more: { quotes?: { path: string; findings: QuoteFindings }; pages?: { dir: string; index: string; count: number } } = {},
 ): string {
   return [
     renderRunContext(ctx),
@@ -262,6 +282,8 @@ export function buildFinalVerifierPrompt(
       : '',
     citations ? renderCitationGaps(citations) : '',
     traces ? renderProcessTraces(traces) : '',
+    more.quotes ? renderQuoteGaps(more.quotes.path, more.quotes.findings) : '',
+    more.pages ? renderPages(more.pages) : '',
     '\nVerify every done-criterion listed in the run context, then call report_dod.',
   ]
     .filter(Boolean)

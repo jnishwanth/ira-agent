@@ -5,6 +5,7 @@ import { Board, type NewTask, type TaskKind, type TaskResult } from '../board.js
 import { atomicWriteString } from '../fsutil.js';
 import { markMemory } from '../leads.js';
 import type { RunStore } from '../run.js';
+import { quoteReply, type QuoteFindings } from '../quotes.js';
 
 const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ type: 'text' as const, text: t }], details: {}, ...extra });
 
@@ -15,6 +16,18 @@ const text = (t: string, extra: { terminate?: boolean } = {}) => ({ content: [{ 
 export interface FinishSink {
   result?: TaskResult;
   calls: number;
+  /**
+   * A result finish_task sent back once (quotes to fix) and has not recorded yet. If the session ends before the second
+   * call, this is the result: the worker did report, and its work must not be lost.
+   */
+  pending?: TaskResult;
+}
+
+/** What finish_task checks before it records: the quotes in the task's documents (src/quotes.ts). */
+export interface FinishCheck {
+  quotes: () => Promise<QuoteFindings>;
+  /** The session's guard: a worker out of budget (finalizing) or told to stop is never sent back. */
+  guard: { finalizing: boolean; stopping?: boolean };
 }
 
 /** Models sometimes put a whole JSON array inside one string element; flatten that, trim, drop empties. */
@@ -39,11 +52,12 @@ export function normalizeList(items: string[] | undefined): string[] {
   return out;
 }
 
-export function makeFinishTool(sink: FinishSink): ToolDefinition {
+export function makeFinishTool(sink: FinishSink, check?: FinishCheck): ToolDefinition {
   return defineTool({
     name: 'finish_task',
     label: 'Finish task',
     description: 'Report the outcome of your task. Call exactly once, when you are done or when told to wrap up. Ends your session.',
+    promptGuidelines: ['Quotation marks in your files mean word for word: quote only what you read in this run, copied exactly. finish_task checks the quotes against the pages the run read.'],
     parameters: Type.Object({
       status: StringEnum(['done', 'partial', 'failed'] as const, { description: 'done = the done-criterion is met; partial = useful work exists but it is not met; failed = no useful progress.' }),
       summary: Type.String({ description: '2-5 sentences: what you did and which files hold the results.' }),
@@ -53,7 +67,16 @@ export function makeFinishTool(sink: FinishSink): ToolDefinition {
     async execute(_id, p) {
       sink.calls++;
       if (sink.result) return text('A result was already recorded; ignoring this call.', { terminate: true });
-      sink.result = { status: p.status as TaskResult['status'], summary: p.summary.trim(), assumptions: normalizeList(p.assumptions), followups: normalizeList(p.followups) };
+      const result: TaskResult = { status: p.status as TaskResult['status'], summary: p.summary.trim(), assumptions: normalizeList(p.assumptions), followups: normalizeList(p.followups) };
+      // Once per session, and never for a worker out of budget or told to stop: a reply it cannot act on would lose its result.
+      if (check && sink.pending === undefined && !check.guard.finalizing && !check.guard.stopping && result.status !== 'failed') {
+        const f = await check.quotes().catch(() => undefined);
+        if (f && (f.notFound.length || f.snippetOnly.length) && !check.guard.finalizing && !check.guard.stopping) {
+          sink.pending = result;
+          return text(quoteReply(f));
+        }
+      }
+      sink.result = result;
       return text('Recorded. Your task is complete.', { terminate: true });
     },
   }) as unknown as ToolDefinition;

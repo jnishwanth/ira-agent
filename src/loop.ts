@@ -20,12 +20,15 @@ import { waitForServer } from './server.js';
 import { Evidence } from './evidence.js';
 import { citationGaps, reportNumbers, type CitationGaps } from './stats.js';
 import { processTraces, traceCount, type ProcessTraces } from './traces.js';
+import { pagesIndex, quoteFacts, QuoteChecker, quoteWarnings, taskTexts, type QuoteFindings } from './quotes.js';
 import { formatDuration } from './fsutil.js';
 
 export interface WorkerHandle {
   agent: AgentLike;
   guard: { finalizing: boolean };
   result(): TaskResult | undefined;
+  /** A result finish_task sent back once (quotes to fix) and never recorded: the result if the session ends first. */
+  pending?(): TaskResult | undefined;
   sessionFile?(): string | undefined;
   dispose(): void;
 }
@@ -92,6 +95,8 @@ export interface LoopDeps {
   evidence?: Evidence;
   /** A score per note, by how much the result depends on a choice it made (rank.ts). Absent: notes stay in worker order. */
   rankNotes?: (notes: string[], signal: AbortSignal) => Promise<number[]>;
+  /** What the run read, for checking quotes (src/quotes.ts). Shared with the workers' finish_task; created here if absent. */
+  quotes?: QuoteChecker;
 }
 
 /** The longest the report's notes may take to rank: ~0.5 s a note on Splash, and the largest run so far left 42. */
@@ -204,9 +209,11 @@ export class Orchestrator {
   /** The running planner was started by the endgame (asked for a writer), not by planReason. */
   private plannerForEndgame = false;
   private readonly evidence: Evidence;
+  private readonly quotes: QuoteChecker;
 
   constructor(private d: LoopDeps) {
     this.evidence = d.evidence ?? new Evidence(`${d.store.paths.state}/evidence.json`);
+    this.quotes = d.quotes ?? new QuoteChecker({ pagesDir: d.store.paths.pages, sessionsDir: d.store.paths.sessions, texts: () => [d.store.meta.objective] });
   }
 
   private persist() {
@@ -636,7 +643,10 @@ export class Orchestrator {
       } catch (err: any) {
         this.event('trace_scan_error', { error: String(err?.message ?? err) });
       }
-      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined);
+      // Quotes in the main deliverable on nothing the run read, and an index of the saved pages: both baseline AC runs
+      // (Dec 3) stopped with checks left, reopening pages the run had already saved whole.
+      const { quotes, pages } = await this.finalEvidence();
+      const prompt = buildFinalVerifierPrompt(this.d.promptCtx(), board, evidence, check, this.evidence.line() || undefined, citations, cfg.finalVerify.enforceTraces ? traces : undefined, { quotes, pages });
       handle = await factory.finalVerifier({ cwd, prompt });
       this.recordSession('finalverify', handle);
       let signal = o.signal;
@@ -922,12 +932,63 @@ export class Orchestrator {
     // The task's soft stop stays registered through settle: an endgame steer must also reach its verifier, which otherwise
     // ran a full review (up to its 8-min budget) of a non-writer while the writer waited for the slot.
     try {
-      const result = handle?.result();
+      // A worker sent back to fix its quotes that never called finish_task again (out of time) still reported. Not after a
+      // session error: that attempt is retried with the error's feedback, as one that never reported (its work is saved).
+      const pending = handle?.result() || run.reason === 'error' ? undefined : handle?.pending?.();
+      if (pending) this.event('result_from_pending', { id: task.id, reason: run.reason });
+      const result = handle?.result() ?? pending;
       handle?.dispose();
       store.addTokens(run.usage.input, run.usage.output);
       await this.settle(task, cwd, run, result, soft.signal, previous?.applied ? previous.attempt : undefined);
     } finally {
       this.taskSoft.delete(task.id);
+    }
+  }
+
+  /**
+   * For the final verifier: the main deliverable's quotes that are on nothing the run read (kept in run.json for the
+   * report), and the saved pages with an index to grep instead of reopening them. Each fails open on its own.
+   */
+  private async finalEvidence(): Promise<{ quotes?: { path: string; findings: QuoteFindings }; pages?: { dir: string; index: string; count: number } }> {
+    const { store, board, ws } = this.d;
+    const out: { quotes?: { path: string; findings: QuoteFindings }; pages?: { dir: string; index: string; count: number } } = {};
+    store.update((m) => void (m.quotes = undefined)); // a failed check must not leave an earlier one's quotes in the report
+    const main = mainDeliverable(store.meta.deliverables);
+    try {
+      const f = main ? await this.quotes.checkFiles(ws.wsDir, [main], board.all().flatMap(taskTexts)) : undefined;
+      if (main && f) this.event('quote_check_final', { path: main, ...quoteFacts(f) }); // every round: the last one is what `ira stats` shows
+      if (main && f?.checked) {
+        out.quotes = { path: main, findings: f };
+        const first = (ms: QuoteFindings['notFound']) => ms.slice(0, 10).map((m) => m.quote);
+        store.update((m) => void (m.quotes = { path: main, checked: f.checked, notFoundCount: f.notFound.length, notFound: first(f.notFound), snippetCount: f.snippetOnly.length, snippetOnly: first(f.snippetOnly) }));
+      }
+    } catch (err: any) {
+      this.event('quote_check_error', { error: String(err?.message ?? err) });
+    }
+    try {
+      const index = pagesIndex(store.paths.pages);
+      if (index) {
+        atomicWriteString(store.paths.pagesIndex, index);
+        out.pages = { dir: store.paths.pages, index: store.paths.pagesIndex, count: index.trimEnd().split('\n').length - 1 };
+      }
+    } catch {
+      // no index: the final verifier opens pages as before
+    }
+    return out;
+  }
+
+  /**
+   * Quotes in the task's documents that are on nothing the run read (src/quotes.ts): what finish_task's one reply left.
+   * They go to the verifier as notes and to `ira stats`. Fails open: a check that breaks costs the task nothing.
+   */
+  private async checkQuotes(task: Task, cwd: string, changed: string[]): Promise<string[]> {
+    try {
+      const f = await this.quotes.checkFiles(cwd, changed, taskTexts(task));
+      if (!f.checked) return [];
+      this.event('quote_check', { id: task.id, attempt: task.attempts, ...quoteFacts(f) });
+      return quoteWarnings(f);
+    } catch {
+      return [];
     }
   }
 
@@ -1035,11 +1096,12 @@ export class Orchestrator {
 
     let res = finalResult!;
     if (keep) res = { ...res, status: 'partial', followups: [...res.followups, keptLine({ id: task.id, check: keep.cmd, why: keep.why })] };
+    const quoteNotes = await this.checkQuotes(task, cwd, changed);
 
     // Independent review of "done" work. Fail-open on verifier trouble; on the LAST attempt a rejection
     // keeps the (check-passing) work as partial with the issues recorded, so nothing is lost.
     if (this.d.cfg.verifier.enabled && task.kind === 'work' && res.status === 'done' && !noResult) {
-      const v = await this.verify(task, cwd, res, gate.warnings, soft);
+      const v = await this.verify(task, cwd, res, [...gate.warnings, ...quoteNotes], soft);
       if (v.outcome === 'server') {
         await ws.savePatch(task.id, task.attempts);
         await ws.removeTaskWorktree(task.id);

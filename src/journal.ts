@@ -238,6 +238,8 @@ function checkFirst(input: ReportInput, ranked: ReturnType<typeof byScore>): Gro
   add(kept.length, kept.length === 1 ? '1 task kept although its own check failed' : `${kept.length} tasks kept although their own checks failed`, list('Kept although its own check failed (read these first):', kept));
   const c = citationLines(meta);
   add(c.unopened, `${plural(c.unopened, 'cited page')} never opened`, c.lines);
+  const q = quoteLines(meta);
+  add(q.n, `${plural(q.n, 'quote')} on no page the run read`, q.lines);
   // What the final verifier meant to check but did not get to before it had to stop: the reader's to-do list.
   const unverified = meta.finalVerify?.notChecked ?? [];
   add(unverified.length, `${plural(unverified.length, 'check')} the final verifier did not get to`, list('Not checked before verification had to stop:', unverified));
@@ -276,6 +278,25 @@ function citationLines(meta: RunMeta): { unopened: number; lines: string[] } {
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
+
+/**
+ * Quotes in the main deliverable that no page the run read says word for word (src/quotes.ts): on nothing at all (from
+ * memory, misquoted, or the writer's own words in quotation marks), or only in a search snippet.
+ */
+function quoteLines(meta: RunMeta): { n: number; lines: string[] } {
+  const q = meta.quotes;
+  const n = (q?.notFoundCount ?? 0) + (q?.snippetCount ?? 0);
+  if (!q || !n) return { n: 0, lines: [] };
+  const more = (count: number, shown: string[]) => (count > shown.length ? [`- (+${count - shown.length} more)`] : []);
+  return {
+    n,
+    lines: [
+      `**Quotes:** ${n} of ${q.checked} quotes in ${q.path} are on no page the run read. Check these first:`,
+      ...(q.notFoundCount ? [`On nothing the run read (${q.notFoundCount}): from memory, misquoted, or own words in quotation marks.`, ...q.notFound.map((t) => `- "${clip(t, 200)}"`), ...more(q.notFoundCount, q.notFound)] : []),
+      ...(q.snippetCount ? [`Only in search snippets (${q.snippetCount}): no page with them was opened.`, ...q.snippetOnly.map((t) => `- "${clip(t, 200)}"`), ...more(q.snippetCount, q.snippetOnly)] : []),
+    ],
+  };
+}
 
 /**
  * An unknown criterion's text says what was not checked (and any earlier verdict), not observed proof. What is open is told
