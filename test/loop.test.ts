@@ -678,6 +678,25 @@ test('a worker sent back for its quotes that never called finish_task again keep
   }
 });
 
+test('a worker sent back for its quotes whose session then errors is retried, as one that never reported', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: oneTaskPlanner(),
+    worker: (_t, cwd, { attempt }) => {
+      write(cwd, 'out.txt', 'ready');
+      return attempt === 1 ? { pending: done('half-fixed quotes'), error: 'boom' } : done('fixed');
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.deepEqual(outcomes(h), ['t1:retry', 't1:done']);
+    assert.equal(h.board.get('t1')!.result!.summary, 'fixed');
+    assert.equal(h.events().filter((e) => e.type === 'result_from_pending').length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('verifier: rejection on attempt 1 feeds the issues back; attempt 2 passes', async () => {
   let wcalls = 0;
   const h = await makeHarness({

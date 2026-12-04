@@ -135,6 +135,68 @@ test('QuoteChecker: rereads only what grew, and a session line still being writt
   }
 });
 
+test('QuoteChecker: checks at once reread a log one after another (K workers finish together); a full checker says nothing', async () => {
+  const r = tmpRun();
+  try {
+    const qc = new QuoteChecker({ pagesDir: r.pages, sessionsDir: r.sessions, texts: () => [] });
+    fs.writeFileSync(r.log, call('1', 'web_fetch', {}) + '\n' + result('1', 'web_fetch', `the first page says exactly these words ${'and more '.repeat(40)}`) + '\n');
+    const q = doc('"the first page says exactly these words" and "short later words here".');
+    const [a, b] = await Promise.all([qc.check(q), qc.check(q)]);
+    assert.deepEqual([a.notFound.length, b.notFound.length], [1, 1]);
+    fs.appendFileSync(r.log, result('2', 'web_fetch', 'short later words here') + '\n');
+    assert.deepEqual(await qc.check(q), { checked: 2, notFound: [], snippetOnly: [] }, 'no line skipped: the offset moved once per read');
+    const small = new QuoteChecker({ pagesDir: r.pages, sessionsDir: r.sessions, texts: () => [], maxChars: 10 });
+    assert.deepEqual(await small.check(doc('"words that are nowhere at all"')), { checked: 0, notFound: [], snippetOnly: [] }, 'past its size it fails open: nothing checked, nothing claimed');
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('QuoteChecker: bash that downloads is evidence (a URL in a variable, a saved page grepped, python); a grep of the report that names a URL is not', async () => {
+  const r = tmpRun();
+  try {
+    fs.writeFileSync(
+      r.log,
+      [
+        call('1', 'bash', { command: 'grep -n "https://a.example" REPORT.md' }),
+        result('1', 'bash', '3: - "a quote invented from memory" ([src](https://a.example/x))'),
+        call('2', 'bash', { command: 'curl -sL https://b.example/page | sed -n 1,40p' }),
+        result('2', 'bash', 'the page as curl printed it'),
+        call('3', 'bash', { command: 'for q in a b; do curl -sL "https://c.example/search?q=$q" | grep -o "<p>.*</p>"; done' }),
+        result('3', 'bash', '<p>a forum post read in a loop</p>'),
+        call('4', 'bash', { command: 'curl -s https://d.example/x -o /tmp/d.html -w "%{http_code}"; grep -o "rated.*" /tmp/d.html' }),
+        result('4', 'bash', '200 rated cooling of 5.1 kilowatts'),
+        call('5', 'bash', { command: "python3 -c 'import urllib.request as u; print(u.urlopen(\"https://e.example\").read())'" }),
+        result('5', 'bash', 'text that python fetched'),
+      ].join('\n') + '\n',
+    );
+    const qc = new QuoteChecker({ pagesDir: r.pages, sessionsDir: r.sessions, texts: () => [] });
+    const f = await qc.check(doc(['a quote invented from memory', 'the page as curl printed', 'a forum post read in', 'rated cooling of 5.1 kilowatts', 'text that python fetched'].map((q) => `"${q}"`).join(' and ')));
+    assert.equal(f.checked, 5);
+    assert.deepEqual(f.notFound.map((m) => m.quote), ['a quote invented from memory']);
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('QuoteChecker: a page counts by the status in its front matter, not a "status:" line in its text; front matter and .bib fields are not quotes', async () => {
+  const r = tmpRun();
+  try {
+    fs.writeFileSync(path.join(r.pages, 'a.md'), page('ok', 'https://a.example', 'status: active\nThe service runs on four regional servers.'));
+    const qc = new QuoteChecker({ pagesDir: r.pages, sessionsDir: r.sessions, texts: () => [] });
+    assert.equal((await qc.check(doc('"the service runs on four regional servers"'))).notFound.length, 0);
+    assert.deepEqual(quotesOf('---\ntitle: "Heat pump reliability in Indian homes"\n---\n\n# Report\n'), []);
+    const ws = path.join(r.dir, 'ws');
+    fs.mkdirSync(ws);
+    const bib = '@article{v,\n  title = "Attention Is All You Need",\n  year = 2017\n}\n';
+    assert.equal(extractQuotes(bib).length, 1, 'as prose it would be a quote');
+    fs.writeFileSync(path.join(ws, 'refs.bib'), bib);
+    assert.equal((await qc.checkFiles(ws, ['refs.bib'])).checked, 0);
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 test('QuoteChecker.checkFiles: documents only, missing files skipped; no quotes means nothing checked', async () => {
   const r = tmpRun();
   try {

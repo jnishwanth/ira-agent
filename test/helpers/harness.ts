@@ -10,8 +10,8 @@ import { RunStore, createRun } from '../../src/run.js';
 import { Workspace } from '../../src/workspace.js';
 import { FakeAgent } from './fake-agent.js';
 
-/** `{ pending }`: finish_task sent the result back once (quotes to fix) and the session ended before the second call. */
-export type WorkerOutcome = TaskResult | { pending: TaskResult } | 'server-error' | 'context-overflow' | 'no-result' | undefined;
+/** `{ pending }`: finish_task sent the result back once (quotes to fix) and the session ended before the second call (with `error`: on that error). */
+export type WorkerOutcome = TaskResult | { pending: TaskResult; error?: string } | 'server-error' | 'context-overflow' | 'no-result' | undefined;
 
 export interface PlannerCtx {
   board: Board;
@@ -120,10 +120,13 @@ export async function makeHarness(o: HarnessOptions): Promise<Harness> {
           ag.tool();
           if (out === 'server-error') ag.turn(5, { stopReason: 'error', errorMessage: 'fetch failed' });
           else if (out === 'context-overflow') ag.turn(0, { stopReason: 'error', errorMessage: '400: {"message":"prompt exceeds the context window","type":"invalid_request_error","code":"context_length_exceeded"}' });
-          else {
+          else if (out && typeof out === 'object' && 'pending' in out) {
+            pending = out.pending;
+            if (out.error) ag.turn(5, { stopReason: 'error', errorMessage: out.error });
+            else ag.turn(50);
+          } else {
             ag.turn(50);
-            if (out && typeof out === 'object' && 'pending' in out) pending = out.pending;
-            else if (out && out !== 'no-result') result = out;
+            if (out && out !== 'no-result') result = out;
           }
         } finally {
           live--;

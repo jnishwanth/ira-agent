@@ -489,6 +489,8 @@ test('collectRunStats: quotes on no page the run read (each task as it last sett
     assert.match(out, /^quotes on no page read\s+3\/14 \+1 snippet-only$/m);
     assert.match(out, /^  in the main deliverable\s+1\/7 \+3 snippet-only$/m);
     assert.match(out, /^  finish_task sent back\s+1 \(1 never answered\)$/m);
+    fs.appendFileSync(p.events, ev(7, 'quote_check_final', { path: 'REPORT.md', checked: 0, notFound: 0, snippetOnly: 0 }) + '\n');
+    assert.match(renderStats([collectRunStats(meta.runDir)]), /^  in the main deliverable\s+—$/m, 'a later round whose report has no quotes: not the earlier count');
     fs.writeFileSync(p.events, ev(0, 'daemon_start', { thinking: {} }) + '\n');
     assert.equal(collectRunStats(meta.runDir).quotes, undefined);
     assert.doesNotMatch(renderStats([collectRunStats(meta.runDir)]), /quotes on no page/, 'no row for a run from before the check');

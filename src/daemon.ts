@@ -80,7 +80,7 @@ export async function runDaemon(runDir: string): Promise<number> {
       ws,
       journal,
       cfg,
-      factory: piSessionFactory(env, { board, store, persist, quotes: async (task, cwd) => quotes.checkFiles(cwd, await ws.changedFiles(task.id), taskTexts(task)) }),
+      factory: piSessionFactory(env, { board, store, persist, quotes: async (task, cwd) => quotes.checkFiles(cwd, await ws.touchedFiles(task.id), taskTexts(task)) }),
       quotes,
       promptCtx: () => ({ meta: store.meta, projectInstructions }),
       serverUp: () => isServerUp(env.model.serverUrl),

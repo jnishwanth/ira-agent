@@ -932,8 +932,9 @@ export class Orchestrator {
     // The task's soft stop stays registered through settle: an endgame steer must also reach its verifier, which otherwise
     // ran a full review (up to its 8-min budget) of a non-writer while the writer waited for the slot.
     try {
-      // A worker sent back to fix its quotes that never called finish_task again (out of time, an error) still reported.
-      const pending = handle?.result() ? undefined : handle?.pending?.();
+      // A worker sent back to fix its quotes that never called finish_task again (out of time) still reported. Not after a
+      // session error: that attempt is retried with the error's feedback, as one that never reported (its work is saved).
+      const pending = handle?.result() || run.reason === 'error' ? undefined : handle?.pending?.();
       if (pending) this.event('result_from_pending', { id: task.id, reason: run.reason });
       const result = handle?.result() ?? pending;
       handle?.dispose();
@@ -955,9 +956,9 @@ export class Orchestrator {
     const main = mainDeliverable(store.meta.deliverables);
     try {
       const f = main ? await this.quotes.checkFiles(ws.wsDir, [main], board.all().flatMap(taskTexts)) : undefined;
+      if (main && f) this.event('quote_check_final', { path: main, ...quoteFacts(f) }); // every round: the last one is what `ira stats` shows
       if (main && f?.checked) {
         out.quotes = { path: main, findings: f };
-        this.event('quote_check_final', { path: main, ...quoteFacts(f) });
         const first = (ms: QuoteFindings['notFound']) => ms.slice(0, 10).map((m) => m.quote);
         store.update((m) => void (m.quotes = { path: main, checked: f.checked, notFoundCount: f.notFound.length, notFound: first(f.notFound), snippetCount: f.snippetOnly.length, snippetOnly: first(f.snippetOnly) }));
       }

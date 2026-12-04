@@ -50,7 +50,8 @@ const CUT = /…|\.\.\.|\[[^\]\n]{0,40}\]|\s\/\s/;
 /** The quoted passages of a document (4+ words), each with the pieces (3+ words, normalized) that must be on a page. */
 export function extractQuotes(text: string): Array<{ quote: string; pieces: string[] }> {
   const out: Array<{ quote: string; pieces: string[] }> = [];
-  const prose = text.replace(FENCE, '').replace(/`[^`\n]*`/g, '`');
+  // Front matter (`title: "…"`) is the document's own fields, not a quotation.
+  const prose = text.replace(/^---\n[^]*?\n---(?:\n|$)/, '').replace(FENCE, '').replace(/`[^`\n]*`/g, '`');
   for (const m of prose.matchAll(QUOTE)) {
     const quote = unlink(m[1]).trim();
     if (quote.includes('**') || normalize(quote).split(' ').length < 4) continue;
@@ -61,6 +62,11 @@ export function extractQuotes(text: string): Array<{ quote: string; pieces: stri
 }
 
 const READ_TOOLS = new Set(['web_fetch', 'read_pdf', 'ask_user']);
+// A bash call that downloads (curl or wget, however the URL is given; a python fetch) brings text from outside. A URL alone
+// is not enough: `grep -n https:// REPORT.md` prints the report's own quotes. Nor is bash.ts's fetchedUrls (pages opened,
+// for stats): run 2026-12-03-0247 read its forum threads with `for q in …; do curl "https://techenclave.com/…$q"`, and
+// saved pages with `curl … -o f -w '%{http_code}'; grep … f`.
+const DOWNLOAD = /(^|[;&|(\s`])(curl|wget)\s|urlopen\(|requests\.(get|post)\(|httpx\.(get|post)\(/;
 const SEARCH_TOOLS = new Set(['web_search', 'web_research']);
 // Pages and session logs of a 3 h run come to about 70 MB; past this the check stops adding (and stops flagging: fails open).
 const MAX_CHARS = 150_000_000;
@@ -84,13 +90,17 @@ export class QuoteChecker {
   private sessions = new Map<string, SessionText>();
   private chars = 0;
   private full = false;
+  /** Checks run at once (K workers' finish_task, the loop's settle): their rereads run one after another, or two would read a log from the same offset. */
+  private refreshing: Promise<void> = Promise.resolve();
 
-  constructor(private o: { pagesDir: string; sessionsDir: string; texts: () => string[] }) {}
+  /** `maxChars`: what it keeps at most (tests set a small one). */
+  constructor(private o: { pagesDir: string; sessionsDir: string; texts: () => string[]; maxChars?: number }) {}
 
   /** The quotes of these files (relative to `dir`; documents only) against what the run read. Fails open. */
   async checkFiles(dir: string, files: string[], extra: string[] = []): Promise<QuoteFindings> {
     const docs: Array<{ file: string; text: string }> = [];
-    for (const file of files.filter((f) => DOC_FILE.test(f))) {
+    // A .bib file's quoted values are fields (`title = "…"`) of works, not quotations.
+    for (const file of files.filter((f) => DOC_FILE.test(f) && !/\.bib$/i.test(f))) {
       try {
         const p = path.join(dir, file);
         if ((await fs.promises.stat(p)).size <= 5_000_000) docs.push({ file, text: await fs.promises.readFile(p, 'utf8') });
@@ -106,8 +116,10 @@ export class QuoteChecker {
       const quotes = new Map<string, { quote: string; file: string; pieces: string[] }>();
       for (const d of docs) for (const q of extractQuotes(d.text)) if (!quotes.has(q.pieces.join('|'))) quotes.set(q.pieces.join('|'), { ...q, file: d.file });
       if (quotes.size === 0) return NO_FINDINGS;
-      await this.refresh();
-      if (this.full) return { ...NO_FINDINGS, checked: quotes.size };
+      const done = this.refreshing.then(() => this.refresh());
+      this.refreshing = done.catch(() => {});
+      await done;
+      if (this.full) return NO_FINDINGS; // nothing checked: say nothing either way
       const own = [...this.o.texts(), ...extra].map((t) => pad(normalize(unlink(t))));
       const read = () => this.readPieces(own);
       const search = () => this.searchPieces();
@@ -136,7 +148,7 @@ export class QuoteChecker {
 
   private add(text: string): string {
     this.chars += text.length;
-    if (this.chars > MAX_CHARS) this.full = true;
+    if (this.chars > (this.o.maxChars ?? MAX_CHARS)) this.full = true;
     return text;
   }
 
@@ -150,7 +162,8 @@ export class QuoteChecker {
         if (!st.isFile() || (had && had.size === st.size && had.mtimeMs === st.mtimeMs)) continue;
         const raw = await fs.promises.readFile(file, 'utf8');
         // A page that did not open (blocked, a login wall) is saved too, with its status: its text was not read. A thin one was.
-        const ok = !/^---\n[^]*?^status: (?!(ok|thin)$)/m.test(raw.slice(0, 800));
+        const status = frontField(frontMatter(raw), 'status');
+        const ok = status === '' || status === 'ok' || status === 'thin';
         this.pages.set(file, { size: st.size, mtimeMs: st.mtimeMs, text: ok ? this.add(pad(normalize(unlink(raw)))) : '' });
       } catch {
         // written while we read, or gone: the next check reads it
@@ -194,8 +207,7 @@ export class QuoteChecker {
       return;
     }
     if (m?.role === 'assistant') {
-      // Only a bash call that names a URL brings text from outside (curl, wget, a python fetch); `cat notes.md` does not.
-      for (const c of Array.isArray(m.content) ? m.content : []) if (c?.type === 'toolCall' && c.name === 'bash' && /https?:\/\//.test(String(c.arguments?.command ?? ''))) s.http.add(c.id);
+      for (const c of Array.isArray(m.content) ? m.content : []) if (c?.type === 'toolCall' && c.name === 'bash' && DOWNLOAD.test(String(c.arguments?.command ?? ''))) s.http.add(c.id);
       return;
     }
     if (m?.role !== 'toolResult' || m.isError) return;
@@ -209,6 +221,10 @@ export class QuoteChecker {
     } else if (READ_TOOLS.has(m.toolName) || (m.toolName === 'bash' && s.http.has(m.toolCallId))) s.read.push(this.add(pad(normalize(unlink(text)))));
   }
 }
+
+/** A saved page's front matter (url, title, status, …), or '' for a file without one. */
+const frontMatter = (text: string) => /^---\n([^]*?)\n---/.exec(text)?.[1] ?? '';
+const frontField = (front: string, k: string) => new RegExp(`^${k}: (.*)$`, 'm').exec(front)?.[1]?.trim().replace(/^"(.*)"$/, '$1') ?? '';
 
 function has(pieces: Iterable<string>, needle: string): boolean {
   for (const p of pieces) if (p.includes(needle)) return true;
@@ -269,9 +285,8 @@ export function pagesIndex(pagesDir: string): string {
       const head = Buffer.alloc(1200);
       const n = fs.readSync(fd, head, 0, head.length, 0);
       fs.closeSync(fd);
-      const front = /^---\n([^]*?)\n---/.exec(head.subarray(0, n).toString('utf8'))?.[1] ?? '';
-      const field = (k: string) => new RegExp(`^${k}: (.*)$`, 'm').exec(front)?.[1]?.trim().replace(/^"(.*)"$/, '$1') ?? '';
-      out.push([name, field('status') || '?', field('url') || '?', field('title')].join('\t'));
+      const front = frontMatter(head.subarray(0, n).toString('utf8'));
+      out.push([name, frontField(front, 'status') || '?', frontField(front, 'url') || '?', frontField(front, 'title')].join('\t'));
     } catch {
       // gone: not listed
     }

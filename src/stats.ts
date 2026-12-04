@@ -1023,7 +1023,7 @@ export function renderStats(runs: RunStats[]): string {
     });
   }
   if (runs.some((r) => r.quotes)) {
-    const q = (c?: QuoteCounts) => (c ? `${c.notFound}/${c.checked}${c.snippetOnly ? ` +${c.snippetOnly} snippet-only` : ''}` : '—');
+    const q = (c?: QuoteCounts) => (c?.checked ? `${c.notFound}/${c.checked}${c.snippetOnly ? ` +${c.snippetOnly} snippet-only` : ''}` : '—');
     row('quotes on no page read', (r) => q(r.quotes?.tasks));
     row('  in the main deliverable', (r) => (r.quotes?.final ? q(r.quotes.final) : '—'));
     row('  finish_task sent back', (r) => `${r.roles.worker?.quoteReplies ?? 0}${r.quotes?.unanswered ? ` (${r.quotes.unanswered} never answered)` : ''}`);
