@@ -1,4 +1,5 @@
-import type { Board } from '../board.js';
+import type { Board, Task } from '../board.js';
+import type { QuoteFindings } from '../quotes.js';
 import type { SessionFactory } from '../loop.js';
 import type { RunStore } from '../run.js';
 import type { Role } from '../config.js';
@@ -31,7 +32,8 @@ const GUARDS: Record<Role, Pick<GuardOptions, 'finalizeTools' | 'finalizeHint'>>
 };
 export const roleGuard = (role: Role, root: string, denyBash: string[]) => makeGuard({ root, denyBash, ...GUARDS[role] });
 
-export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunStore; persist: () => void }): SessionFactory {
+/** `quotes`: the quotes in a task's documents against what the run read, for finish_task's one reply (src/quotes.ts). */
+export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunStore; persist: () => void; quotes?: (task: Task, cwd: string) => Promise<QuoteFindings> }): SessionFactory {
   const denyBash = env.cfg.guard.denyBash;
   return {
     async worker({ task, cwd }) {
@@ -42,7 +44,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         cwd,
         systemPrompt: workerSystem(env.cfg.finalVerify.enforceTraces),
         tools: WORKER_TOOLS,
-        customTools: [makeFinishTool(sink), ...pdfTools(cwd)],
+        customTools: [makeFinishTool(sink, run.quotes ? { quotes: () => run.quotes!(task, cwd), guard: guard.state } : undefined), ...pdfTools(cwd)],
         extensions: [guard.extension],
         web: true,
         name: `${task.id}-a${task.attempts}`,
@@ -51,6 +53,7 @@ export function piSessionFactory(env: AgentEnv, run: { board: Board; store: RunS
         agent: session,
         guard: guard.state,
         result: () => sink.result,
+        pending: () => sink.pending,
         sessionFile: () => session.sessionFile,
         dispose: () => session.dispose(),
       };

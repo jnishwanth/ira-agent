@@ -11,6 +11,7 @@ import { sleepManager } from './sleep.js';
 import { Evidence } from './evidence.js';
 import { checkSearch, webExtensionHash } from './websearch.js';
 import { Workspace } from './workspace.js';
+import { QuoteChecker, taskTexts } from './quotes.js';
 import { piSessionFactory } from './agent/factory.js';
 import { loadProjectInstructions } from './agent/prompts.js';
 import { createAgentEnv, webToolsProblem } from './agent/session.js';
@@ -71,13 +72,16 @@ export async function runDaemon(runDir: string): Promise<number> {
     const env = await createAgentEnv(cfg, store.paths);
     const ws = Workspace.open(runDir, store.meta.slug, store.meta.branch, store.meta.repoPath, store.meta.baseSha);
     const projectInstructions = loadProjectInstructions(ws.wsDir);
+    // One reader of what the run read, shared by the workers' finish_task and the loop: it rereads only what grew.
+    const quotes = new QuoteChecker({ pagesDir: store.paths.pages, sessionsDir: store.paths.sessions, texts: () => [store.meta.objective] });
     const orch = new Orchestrator({
       store,
       board,
       ws,
       journal,
       cfg,
-      factory: piSessionFactory(env, { board, store, persist }),
+      factory: piSessionFactory(env, { board, store, persist, quotes: async (task, cwd) => quotes.checkFiles(cwd, await ws.changedFiles(task.id), taskTexts(task)) }),
+      quotes,
       promptCtx: () => ({ meta: store.meta, projectInstructions }),
       serverUp: () => isServerUp(env.model.serverUrl),
       evidence,

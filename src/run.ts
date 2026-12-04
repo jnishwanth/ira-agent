@@ -49,6 +49,11 @@ export interface RunMeta {
   citations?: { cited: number; unopenedCount: number; unopened: string[]; primary?: { path: string; cited: number; unopenedCount: number; unopened: string[] } };
   /** Traces of IRA's process in the main deliverable at final verification (src/traces.ts); lists keep the first 10. */
   traces?: { path: string; processCount: number; process: string[]; files: string[]; noAnswerFirst?: { later?: { heading: string; atPct: number } } };
+  /**
+   * Quotes in the main deliverable that are on nothing the run read, at final verification (src/quotes.ts): on no page,
+   * fetch, PDF or curl result, or only in search snippets. Lists keep the first 10.
+   */
+  quotes?: { path: string; checked: number; notFoundCount: number; notFound: string[]; snippetCount: number; snippetOnly: string[] };
   /** How much the result depends on a choice each worker note made (rank.ts), for ordering the report's notes. */
   noteScores?: Array<{ text: string; score: number }>;
   tokens: { input: number; output: number };
@@ -76,6 +81,8 @@ export interface RunPaths {
   stopFlag: string;
   /** Every web page the run read, whole (the web extension writes them, WEB_PAGES_DIR). */
   pages: string;
+  /** One line per saved page (file, status, url, title), written for the final verifier (quotes.ts pagesIndex). */
+  pagesIndex: string;
 }
 
 export function runPaths(runDir: string): RunPaths {
@@ -99,6 +106,7 @@ export function runPaths(runDir: string): RunPaths {
     report: path.join(runDir, 'RUN_REPORT.md'),
     stopFlag: path.join(state, 'STOP'),
     pages: path.join(state, 'pages'),
+    pagesIndex: path.join(state, 'pages-index.tsv'),
   };
 }
 

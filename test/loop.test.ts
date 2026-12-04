@@ -625,6 +625,59 @@ test('verifier: pass => task accepted; the prompt carries the done-criterion, th
   }
 });
 
+test('settle: quotes on no page the run read go to the verifier as notes and to a quote_check event', async () => {
+  let h: Harness;
+  h = await makeHarness({
+    workers: 1,
+    planner: oneTaskPlanner(),
+    worker: (_t, cwd) => {
+      // What the run read: one saved page, and a search whose snippet held another quote.
+      const p = h.store.paths;
+      fs.mkdirSync(p.pages, { recursive: true });
+      fs.writeFileSync(path.join(p.pages, 'a.md'), '---\nurl: https://a.example\nstatus: ok\n---\n\nThe compressor warranty is ten years in India.\n');
+      fs.mkdirSync(path.join(p.sessions, 'worker-1'), { recursive: true });
+      const res = { type: 'message', message: { role: 'toolResult', toolCallId: '1', toolName: 'web_search', isError: false, content: [{ type: 'text', text: '1. Forum - service has become very slow lately' }] } };
+      fs.writeFileSync(path.join(p.sessions, 'worker-1', 's.jsonl'), JSON.stringify(res) + '\n');
+      write(cwd, 'out.txt', 'ready');
+      write(cwd, 'notes/a.md', 'The page: "compressor warranty is ten years". A forum: "service has become very slow". Memory: "the best brand in all of India".');
+      write(cwd, 'tool.ts', 'const s = "a string literal of five words";');
+      return done('wrote out.txt');
+    },
+    verifier: () => ({ pass: true }),
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const ev = h.events().find((e) => e.type === 'quote_check');
+    assert.deepEqual([ev.id, ev.attempt, ev.checked, ev.notFound, ev.snippetOnly], ['t1', 1, 3, 1, 1]);
+    assert.deepEqual(ev.notFoundQuotes, [{ quote: 'the best brand in all of India', file: 'notes/a.md' }]);
+    const notes = h.verifierPrompts[0].split('# Notes from the automatic checks')[1] ?? '';
+    assert.match(notes, /1 of 3 quotes are on no page[^\n]*"the best brand in all of India" \(notes\/a\.md\)/);
+    assert.match(notes, /1 quotes are only in search snippets[^\n]*"service has become very slow"/);
+    assert.equal(h.board.get('t1')!.result!.status, 'done', 'a note, not a failure');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('a worker sent back for its quotes that never called finish_task again keeps the result it gave', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: oneTaskPlanner(),
+    worker: (_t, cwd) => {
+      write(cwd, 'out.txt', 'ready');
+      return { pending: done('wrote out.txt, quotes unfixed') };
+    },
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    assert.equal(h.board.get('t1')!.result!.summary, 'wrote out.txt, quotes unfixed', 'not "stopped before reporting"');
+    assert.equal(h.board.get('t1')!.result!.status, 'done');
+    assert.equal(h.events().filter((e) => e.type === 'result_from_pending').length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('verifier: rejection on attempt 1 feeds the issues back; attempt 2 passes', async () => {
   let wcalls = 0;
   const h = await makeHarness({

@@ -462,6 +462,41 @@ test('slotIdle: idle worker slot-time in the work phase, how much while planning
   assert.deepEqual(slotIdle([], 2, [[T0, T0 + s(10)]], Infinity), { workMs: s(10), idleMs: s(20), idleWhilePlanningMs: 0 }, 'nothing ran: all idle');
 });
 
+test('collectRunStats: quotes on no page the run read (each task as it last settled, the final check), and finish_task replies', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'o', deadline: new Date(T0 + 3_600_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    const f1 = call('finish_task', { status: 'done', summary: 's' });
+    const f2 = call('finish_task', { status: 'done', summary: 's' });
+    const log = [header(), assistant(0, 1_000, { calls: [f1] }), result(1_100, f1, 'QUOTE CHECK: not recorded yet. …'), assistant(2_000, 3_000, { calls: [f2] }), result(3_100, f2, 'Recorded. Your task is complete.')];
+    assert.equal(readSession(log).quoteReplies, 1);
+    fs.mkdirSync(path.join(p.sessions, 't1-a1'), { recursive: true });
+    fs.writeFileSync(path.join(p.sessions, 't1-a1', 'x.jsonl'), log.join('\n') + '\n');
+    const ev = (ms: number, type: string, data: object) => JSON.stringify({ ts: iso(ms), type, ...data });
+    fs.writeFileSync(p.events, [
+      ev(0, 'daemon_start', { thinking: {} }),
+      ev(1, 'session', { role: 'worker', id: 't1', attempt: 1, file: path.join(p.sessions, 't1-a1', 'x.jsonl') }),
+      ev(2, 'quote_check', { id: 't1', attempt: 1, checked: 10, notFound: 4, snippetOnly: 2 }),
+      ev(3, 'quote_check', { id: 't1', attempt: 2, checked: 9, notFound: 1, snippetOnly: 0 }), // its retry: the last one counts
+      ev(4, 'quote_check', { id: 't2', attempt: 1, checked: 5, notFound: 2, snippetOnly: 1 }),
+      ev(5, 'result_from_pending', { id: 't2', reason: 'budget' }),
+      ev(6, 'quote_check_final', { path: 'REPORT.md', checked: 7, notFound: 1, snippetOnly: 3 }),
+    ].join('\n') + '\n');
+    const s = collectRunStats(meta.runDir);
+    assert.deepEqual(s.quotes, { tasks: { checked: 14, notFound: 3, snippetOnly: 1 }, final: { path: 'REPORT.md', checked: 7, notFound: 1, snippetOnly: 3 }, unanswered: 1 });
+    const out = renderStats([s]);
+    assert.match(out, /^quotes on no page read\s+3\/14 \+1 snippet-only$/m);
+    assert.match(out, /^  in the main deliverable\s+1\/7 \+3 snippet-only$/m);
+    assert.match(out, /^  finish_task sent back\s+1 \(1 never answered\)$/m);
+    fs.writeFileSync(p.events, ev(0, 'daemon_start', { thinking: {} }) + '\n');
+    assert.equal(collectRunStats(meta.runDir).quotes, undefined);
+    assert.doesNotMatch(renderStats([collectRunStats(meta.runDir)]), /quotes on no page/, 'no row for a run from before the check');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('collectRunStats: cited URLs in the deliverables that web_fetch actually opened (normalized: www, slash, punctuation, fragment)', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
   try {

@@ -532,6 +532,49 @@ test('final verification is told which cited URLs no web_fetch in the run opened
   }
 });
 
+test('final verification is told which quotes in the main deliverable no page says, where the pages are saved, and RUN_REPORT.md lists them first', async () => {
+  const h = await makeHarness({
+    workers: 1,
+    planner: (n, { board, store }) => {
+      if (n === 1) {
+        store.update({ dod: dod2(), deliverables: ['REPORT.md — the answer', 'notes/'] });
+        board.add([task('make report', { touches: ['REPORT.md', 'notes/'], instructions: 'Open with the brief: "answer in plain words please".' })]);
+        return;
+      }
+      return { declare: 'REPORT.md written' };
+    },
+    worker: (_t, cwd) => {
+      write(cwd, 'REPORT.md', '# Answer\n\nOwners say "it ran quietly for six summers". Experts say "the warranty covers ten years". Forums: "service was slow but fair". The brief: "answer in plain words please".\n');
+      write(cwd, 'notes/n.md', 'Also "a note quote that is nowhere at all".');
+      fs.mkdirSync(h.store.paths.pages, { recursive: true });
+      fs.writeFileSync(path.join(h.store.paths.pages, 'p1.md'), '---\nurl: https://a.example/review\ntitle: "A review"\nstatus: ok\n---\n\nIt ran quietly for six summers.\n');
+      const dir = path.join(h.store.paths.sessions, 't1-a1');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 's.jsonl'), JSON.stringify({ type: 'message', message: { role: 'toolResult', toolCallId: 'c1', toolName: 'web_search', isError: false, content: [{ type: 'text', text: '1. A forum - service was slow but fair, they said' }] } }) + '\n');
+      return done();
+    },
+    finalVerifier: passAll,
+  });
+  try {
+    assert.equal(await h.orch.run(), 'completed');
+    const p = h.finalPrompts[0];
+    assert.match(p, /# Quotes in REPORT\.md not found word for word \(IRA's check\)\nOf 4 quotes/);
+    assert.match(p, /On nothing the run read \(1\)[^\n]*\n- "the warranty covers ten years"\n/);
+    assert.match(p, /Only in search snippets \(1\)[^\n]*\n- "service was slow but fair"\n/);
+    assert.doesNotMatch(p, /a note quote/, 'the main deliverable only: the notes were checked when their task settled');
+    assert.ok(p.includes(`# Pages this run read\nAll 1 are saved whole in ${h.store.paths.pages}, one file each; ${h.store.paths.pagesIndex} lists`));
+    assert.equal(fs.readFileSync(h.store.paths.pagesIndex, 'utf8'), 'file\tstatus\turl\ttitle\np1.md\tok\thttps://a.example/review\tA review\n');
+    assert.deepEqual(h.store.meta.quotes, { path: 'REPORT.md', checked: 4, notFoundCount: 1, notFound: ['the warranty covers ten years'], snippetCount: 1, snippetOnly: ['service was slow but fair'] });
+    const ev = h.events().find((e) => e.type === 'quote_check_final');
+    assert.deepEqual([ev.path, ev.checked, ev.notFound, ev.snippetOnly], ['REPORT.md', 4, 1, 1], "a quote of the task's own instructions is not flagged");
+    const md = fs.readFileSync(h.store.paths.report, 'utf8');
+    assert.match(md, /\*\*Check first\*\*[^\n]*2 quotes on no page the run read/);
+    assert.match(md, /\*\*Quotes:\*\* 2 of 4 quotes in REPORT\.md are on no page the run read\. Check these first:\nOn nothing the run read \(1\)[^\n]*\n- "the warranty covers ten years"\nOnly in search snippets \(1\)[^\n]*\n- "service was slow but fair"/);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('`ira stop --now` during final verification stops it at once (the work loop is not ticking there)', async () => {
   const h = await makeHarness({
     workers: 1,
