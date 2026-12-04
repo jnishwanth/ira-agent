@@ -26,8 +26,8 @@ export interface FinishSink {
 /** What finish_task checks before it records: the quotes in the task's documents (src/quotes.ts). */
 export interface FinishCheck {
   quotes: () => Promise<QuoteFindings>;
-  /** The session's guard: a worker out of budget (finalizing) or told to stop is never sent back. */
-  guard: { finalizing: boolean; stopping?: boolean };
+  /** The session's guard: a worker out of budget (finalizing) or told to finish now (wrappingUp) is never sent back. */
+  guard: { finalizing: boolean; wrappingUp?: boolean };
 }
 
 /** Models sometimes put a whole JSON array inside one string element; flatten that, trim, drop empties. */
@@ -68,10 +68,12 @@ export function makeFinishTool(sink: FinishSink, check?: FinishCheck): ToolDefin
       sink.calls++;
       if (sink.result) return text('A result was already recorded; ignoring this call.', { terminate: true });
       const result: TaskResult = { status: p.status as TaskResult['status'], summary: p.summary.trim(), assumptions: normalizeList(p.assumptions), followups: normalizeList(p.followups) };
-      // Once per session, and never for a worker out of budget or told to stop: a reply it cannot act on would lose its result.
-      if (check && sink.pending === undefined && !check.guard.finalizing && !check.guard.stopping && result.status !== 'failed') {
+      // Once per session, and never for a worker out of budget or told to finish now: it could not act on the reply. The
+      // near-budget steer still leaves a turn: it had reached 6 of 16 and 9 of 14 workers in the AC baselines, and run
+      // 2026-12-04-1938's t2 finished after it with 5 of 7 quotes on no page, unchecked, while this skipped all steered.
+      if (check && sink.pending === undefined && !check.guard.finalizing && !check.guard.wrappingUp && result.status !== 'failed') {
         const f = await check.quotes().catch(() => undefined);
-        if (f && (f.notFound.length || f.snippetOnly.length) && !check.guard.finalizing && !check.guard.stopping) {
+        if (f && (f.notFound.length || f.snippetOnly.length) && !check.guard.finalizing && !check.guard.wrappingUp) {
           sink.pending = result;
           return text(quoteReply(f));
         }

@@ -9,6 +9,8 @@ export interface GuardState {
   finalizing: boolean;
   /** Set by the watchdog once the session is told to stop (steered, wrap-up, or finalizing). report_dod accepts `unchecked` only then. */
   stopping?: boolean;
+  /** Told to finish now: the run's wrap-up or the endgame's stop for this task, or finalizing. Not the near-budget steer, which leaves budget for a turn. */
+  wrappingUp?: boolean;
   blocked: Array<{ tool: string; detail: string; reason: string }>;
 }
 
