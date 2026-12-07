@@ -25,18 +25,26 @@ function inTemp<T>(fn: (dir: string, ext: (name: string, body: string) => string
 
 test('webToolsProblem: loads the extension as sessions do, and says why they would have no web tools', () =>
   inTemp(async (dir, ext) => {
-    const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ira-web-')).length;
-    assert.equal(await webToolsProblem(ext('good', registers('web_search', 'web_fetch', 'other'))), undefined);
-    // the live case (Dec 1): Node and tsx accept a type declared twice, pi's loader does not
-    const twice = ext('twice', `export type State = 'ok' | 'failed';\ninterface State { x: number }\n${registers('web_search', 'web_fetch')}`);
-    const why = await webToolsProblem(twice);
-    assert.match(why!, /^the web extension does not load \(.*Identifier 'State' has already been declared[^\n]*\)$/);
-    assert.match(searchGate({ state: 'failed', detail: why }, false).message!, /^Web search is down: the web extension does not load/);
-    assert.match((await webToolsProblem(ext('throws', "throw new Error('at load');")))!, /does not load \(.*at load/);
-    assert.match((await webToolsProblem(path.join(dir, 'missing', 'index.ts')))!, /does not load/);
-    assert.equal(await webToolsProblem(ext('one', registers('web_search'))), 'the web extension has no web_fetch');
-    assert.equal(await webToolsProblem(ext('none', registers('other'))), 'the web extension has no web_search and no web_fetch');
-    assert.equal(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ira-web-')).length, before, 'no folders left behind');
+    // A temp folder of its own: counting the shared one also counted other processes' folders (an `ira start`, Dec 7).
+    const own = fs.mkdtempSync(path.join(dir, 'tmp-'));
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = own; // os.tmpdir() reads it on every call
+    try {
+      assert.equal(await webToolsProblem(ext('good', registers('web_search', 'web_fetch', 'other'))), undefined);
+      // the live case (Dec 1): Node and tsx accept a type declared twice, pi's loader does not
+      const twice = ext('twice', `export type State = 'ok' | 'failed';\ninterface State { x: number }\n${registers('web_search', 'web_fetch')}`);
+      const why = await webToolsProblem(twice);
+      assert.match(why!, /^the web extension does not load \(.*Identifier 'State' has already been declared[^\n]*\)$/);
+      assert.match(searchGate({ state: 'failed', detail: why }, false).message!, /^Web search is down: the web extension does not load/);
+      assert.match((await webToolsProblem(ext('throws', "throw new Error('at load');")))!, /does not load \(.*at load/);
+      assert.match((await webToolsProblem(path.join(dir, 'missing', 'index.ts')))!, /does not load/);
+      assert.equal(await webToolsProblem(ext('one', registers('web_search'))), 'the web extension has no web_fetch');
+      assert.equal(await webToolsProblem(ext('none', registers('other'))), 'the web extension has no web_search and no web_fetch');
+      assert.deepEqual(fs.readdirSync(own).filter((f) => f.startsWith('ira-web-')), [], 'no folders left behind (the loader keeps its jiti cache there)');
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+    }
   }));
 
 test('a real session of each role has exactly its tools', () =>
