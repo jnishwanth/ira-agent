@@ -7,7 +7,9 @@
  * In the two AC baselines (Dec 3) 39% and 55% of quotes were only in search snippets: Reddit was walled.
  *
  * Evidence is only what came from outside: saved pages, web_fetch, read_pdf, ask_user and curl results, the objective and
- * the task. Never a file the run wrote or a prompt: a verifier's prompt holds the diff, so a note would find itself.
+ * the task. Never a file the run wrote or a prompt: a verifier's prompt holds the diff, so a note would find itself. Other
+ * bash output counts only where it printed the words before any tool call of the run held them or a search result showed
+ * them (`bashFirst`).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -67,15 +69,30 @@ const READ_TOOLS = new Set(['web_fetch', 'read_pdf', 'ask_user']);
 // for stats): run 2026-12-03-0247 read its forum threads with `for q in …; do curl "https://techenclave.com/…$q"`, and
 // saved pages with `curl … -o f -w '%{http_code}'; grep … f`.
 const DOWNLOAD = /(^|[;&|(\s`])(curl|wget)\s|urlopen\(|requests\.(get|post)\(|httpx\.(get|post)\(/;
+// Other bash output is often outside text too, read with no URL in sight: in the Dec 5 Qwen4 runs 18 of 61 flagged report quotes
+// were word for word in what a /tmp script printed from saved Reddit JSON, pypdf from a downloaded PDF, or jq. It is just as
+// often the run reading itself (`cat notes/x.md`). Time tells them apart: words a command printed before any tool call of the
+// run (a write, an edit, a command, a summary, in any session) held them came from outside. And before any search result
+// showed them: run 2026-12-03-0435 printed its own session log with a search snippet in it, which is still a snippet.
 const SEARCH_TOOLS = new Set(['web_search', 'web_research']);
 // Pages and session logs of a 3 h run come to about 70 MB; past this the check stops adding (and stops flagging: fails open).
 const MAX_CHARS = 150_000_000;
+
+interface Timed {
+  /** Epoch ms of the session line. */
+  t: number;
+  text: string;
+}
 
 interface SessionText {
   offset: number;
   http: Set<string>;
   read: string[];
-  search: string[];
+  search: Timed[];
+  /** Bash output that did not download, with its time. */
+  bash: Timed[];
+  /** Every tool call's arguments (files written, edits, commands, summaries), with their time. */
+  own: Timed[];
 }
 
 const pad = (s: string) => ` ${s} `;
@@ -126,7 +143,7 @@ export class QuoteChecker {
       const notFound: QuoteMiss[] = [];
       const snippetOnly: QuoteMiss[] = [];
       for (const q of quotes.values()) {
-        const missing = q.pieces.filter((p) => !has(read(), pad(p)));
+        const missing = q.pieces.filter((p) => !has(read(), pad(p)) && !this.bashFirst(pad(p)));
         if (missing.length) (missing.every((p) => has(search(), pad(p))) ? snippetOnly : notFound).push({ quote: q.quote, file: q.file });
         await tick(); // a big run's corpus is tens of MB: let the daemon's sessions stream between quotes
       }
@@ -143,7 +160,17 @@ export class QuoteChecker {
   }
 
   private *searchPieces(): Generator<string> {
-    for (const s of this.sessions.values()) yield* s.search;
+    for (const s of this.sessions.values()) for (const o of s.search) yield o.text;
+  }
+
+  /** A command printed these words before any tool call of the run held them or any search result showed them (the same moment counts as before). */
+  private bashFirst(needle: string): boolean {
+    let first = Infinity;
+    for (const s of this.sessions.values()) for (const o of s.bash) if (o.t < first && o.text.includes(needle)) first = o.t;
+    if (first === Infinity) return false;
+    const before = (os: Timed[]) => os.some((o) => o.t <= first && o.text.includes(needle));
+    for (const s of this.sessions.values()) if (before(s.own) || before(s.search)) return false;
+    return true;
   }
 
   private add(text: string): string {
@@ -180,7 +207,7 @@ export class QuoteChecker {
   /** The session log from where the last check stopped, whole lines only. */
   private async readSession(file: string): Promise<void> {
     let s = this.sessions.get(file);
-    if (!s) this.sessions.set(file, (s = { offset: 0, http: new Set(), read: [], search: [] }));
+    if (!s) this.sessions.set(file, (s = { offset: 0, http: new Set(), read: [], search: [], bash: [], own: [] }));
     let fh: fs.promises.FileHandle | undefined;
     try {
       fh = await fs.promises.open(file, 'r');
@@ -200,14 +227,22 @@ export class QuoteChecker {
   }
 
   private readLine(s: SessionText, line: string): void {
-    let m: any;
+    let e: any;
     try {
-      m = JSON.parse(line)?.message;
+      e = JSON.parse(line);
     } catch {
       return;
     }
+    const m = e?.message;
+    const t = Date.parse(e?.timestamp);
     if (m?.role === 'assistant') {
-      for (const c of Array.isArray(m.content) ? m.content : []) if (c?.type === 'toolCall' && c.name === 'bash' && DOWNLOAD.test(String(c.arguments?.command ?? ''))) s.http.add(c.id);
+      for (const c of Array.isArray(m.content) ? m.content : []) {
+        if (c?.type !== 'toolCall') continue;
+        if (c.name === 'bash' && DOWNLOAD.test(String(c.arguments?.command ?? ''))) s.http.add(c.id);
+        const args = strings(c.arguments).join('\n');
+        // A call with no time could be from any moment: it counts as before every output.
+        if (args) s.own.push({ t: Number.isNaN(t) ? -Infinity : t, text: this.add(pad(normalize(unlink(args)))) });
+      }
       return;
     }
     if (m?.role !== 'toolResult' || m.isError) return;
@@ -217,14 +252,24 @@ export class QuoteChecker {
       const lines = text.split('\n');
       const queries = lines.filter((l) => l.startsWith('## ')).join('\n');
       if (queries) s.read.push(this.add(pad(normalize(queries))));
-      s.search.push(this.add(pad(normalize(unlink(lines.filter((l) => !l.startsWith('## ')).join('\n'))))));
+      s.search.push({ t: Number.isNaN(t) ? -Infinity : t, text: this.add(pad(normalize(unlink(lines.filter((l) => !l.startsWith('## ')).join('\n'))))) });
     } else if (READ_TOOLS.has(m.toolName) || (m.toolName === 'bash' && s.http.has(m.toolCallId))) s.read.push(this.add(pad(normalize(unlink(text)))));
+    // Output with no time cannot be shown to come first: not counted.
+    else if (m.toolName === 'bash' && !Number.isNaN(t)) s.bash.push({ t, text: this.add(pad(normalize(unlink(text)))) });
   }
 }
 
 /** A saved page's front matter (url, title, status, …), or '' for a file without one. */
 const frontMatter = (text: string) => /^---\n([^]*?)\n---/.exec(text)?.[1] ?? '';
 const frontField = (front: string, k: string) => new RegExp(`^${k}: (.*)$`, 'm').exec(front)?.[1]?.trim().replace(/^"(.*)"$/, '$1') ?? '';
+
+/** The string values of a tool call's arguments, nested ones too (edit's `edits[].newText`). */
+function strings(v: unknown): string[] {
+  if (typeof v === 'string') return [v];
+  if (Array.isArray(v)) return v.flatMap(strings);
+  if (v && typeof v === 'object') return Object.values(v).flatMap(strings);
+  return [];
+}
 
 function has(pieces: Iterable<string>, needle: string): boolean {
   for (const p of pieces) if (p.includes(needle)) return true;
