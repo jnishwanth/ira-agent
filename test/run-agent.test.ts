@@ -11,7 +11,7 @@ import { describeServer, waitForServer } from '../src/server.js';
 import { FakeAgent, sleep } from './helpers/fake-agent.js';
 
 const budgets = (o: Partial<RunBudgets> = {}): RunBudgets => ({ outputTokens: 250, toolCalls: 100, wallClockMs: 60_000, steerAt: 0.75, finalizeGraceMs: 150, ...o });
-const setup = () => ({ sink: { calls: 0 }, guard: { finalizing: false } as { finalizing: boolean; stopping?: boolean } });
+const setup = () => ({ sink: { calls: 0 }, guard: { finalizing: false } as { finalizing: boolean; stopping?: boolean; wrappingUp?: boolean } });
 
 test('finishes normally: usage counted, no steer, no nudge', async () => {
   const { sink, guard } = setup();
@@ -498,13 +498,15 @@ test('the save hold ends when the save itself ends: a long bash in the same mess
   assert.ok(heldMs >= 0 && heldMs < 1000, `aborted during the bash, not held for it (${heldMs} ms)`);
 });
 
-test('the guard learns when the session is told to stop: a steer, the wrap-up stop, or finalizing', async () => {
+test('the guard learns when the session is told to stop: a steer, the wrap-up stop, or finalizing; only the last two are "finish now"', async () => {
+  // Read inside the fake, asserted outside: an assertion that fails inside the fake ends its turn, not the test.
+  const seen: Record<string, unknown[]> = {};
   const steered = setup();
   const a = new FakeAgent(async (t, ag) => {
     if (t !== 'go') return;
-    assert.equal(steered.guard.stopping, undefined, 'not before');
+    seen.before = [steered.guard.stopping, steered.guard.wrappingUp];
     ag.turn(200); // 80% of 250 tokens: steered
-    assert.equal(steered.guard.stopping, true);
+    seen.steered = [steered.guard.stopping, steered.guard.wrappingUp];
     steered.sink.calls++;
   });
   await runAgent(a, { prompt: 'go', budgets: budgets(), isDone: () => steered.sink.calls > 0, guard: steered.guard, tickMs: 5 });
@@ -515,10 +517,25 @@ test('the guard learns when the session is told to stop: a steer, the wrap-up st
   const b = new FakeAgent(async (t, ag) => {
     if (t !== 'go') return;
     ag.turn(10);
-    assert.equal(soft.guard.stopping, true, 'wrap-up began');
+    seen.soft = [soft.guard.stopping, soft.guard.wrappingUp];
     soft.sink.calls++;
   });
   await runAgent(b, { prompt: 'go', budgets: budgets(), isDone: () => soft.sink.calls > 0, guard: soft.guard, tickMs: 5, softStop: stop.signal, softGraceMs: 1000 });
+
+  const spent = setup();
+  const c = new FakeAgent(async (t, ag) => {
+    if (t === 'go') return void ag.turn(300); // past the 250-token budget: finalizing
+    seen.spent = [spent.guard.finalizing, spent.guard.wrappingUp];
+    spent.sink.calls++;
+  });
+  await runAgent(c, { prompt: 'go', budgets: budgets(), isDone: () => spent.sink.calls > 0, guard: spent.guard, tickMs: 5 });
+
+  assert.deepEqual(seen, {
+    before: [undefined, undefined],
+    steered: [true, undefined], // "close to your budget": told to stop exploring, with a turn left
+    soft: [true, true], // the run's wrap-up
+    spent: [true, true], // the finalize step
+  });
 });
 
 test('planner: a budget abort waits while a board edit is being written, and its wrap-up texts never mention finish_task', async () => {

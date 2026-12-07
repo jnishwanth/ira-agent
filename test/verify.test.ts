@@ -102,7 +102,7 @@ test('finish_task tool: records a normalised result once, terminates, ignores a 
 
 test('finish_task with a quote check: sends the result back once, keeps it pending, records the second call as it is', async () => {
   const found = { checked: 4, notFound: [{ quote: 'words from memory here', file: 'REPORT.md' }], snippetOnly: [] };
-  const mk = (f: any, guard: { finalizing: boolean; stopping?: boolean } = { finalizing: false }) => {
+  const mk = (f: any, guard: { finalizing: boolean; stopping?: boolean; wrappingUp?: boolean } = { finalizing: false }) => {
     const sink: FinishSink = { calls: 0 };
     let checks = 0;
     const tool: any = makeFinishTool(sink, { quotes: async () => (checks++, typeof f === 'function' ? f() : f), guard });
@@ -119,11 +119,13 @@ test('finish_task with a quote check: sends the result back once, keeps it pendi
   assert.equal(a.sink.result!.summary, 'second');
   assert.equal(a.checks(), 1, 'once per session');
 
-  for (const guard of [{ finalizing: true }, { finalizing: false, stopping: true }]) {
+  for (const guard of [{ finalizing: true, stopping: true, wrappingUp: true }, { finalizing: false, stopping: true, wrappingUp: true }]) {
     const b = mk(found, guard);
-    assert.equal((await b.tool.execute('1', { status: 'done', summary: 's' })).terminate, true, 'out of budget or told to stop: recorded');
+    assert.equal((await b.tool.execute('1', { status: 'done', summary: 's' })).terminate, true, 'out of budget or told to finish now: recorded');
     assert.equal(b.checks(), 0);
   }
+  const steered = mk(found, { finalizing: false, stopping: true }); // "close to your budget": a turn is left
+  assert.notEqual((await steered.tool.execute('1', { status: 'done', summary: 's' })).terminate, true, 'the near-budget steer still gets the reply');
   const late = mk(() => {
     late.guard.finalizing = true; // the budget ran out while the check ran
     return found;

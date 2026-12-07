@@ -55,8 +55,11 @@ export interface RunOptions {
   budgets: RunBudgets;
   /** True once finish_task has been recorded. */
   isDone: () => boolean;
-  /** Shared with the guard extension: flipping `finalizing` blocks all but finish_task. `stopping` is set once the agent is told to stop. */
-  guard: { finalizing: boolean; stopping?: boolean };
+  /**
+   * Shared with the guard extension: flipping `finalizing` blocks all but finish_task. `stopping` is set once the agent is
+   * told to stop (the near-budget steer too), `wrappingUp` once it is told to finish now (wrap-up, endgame, finalizing).
+   */
+  guard: { finalizing: boolean; stopping?: boolean; wrappingUp?: boolean };
   signal?: AbortSignal;
   /**
    * Graceful stop (the run is entering wrap-up). When it fires the agent is told to finish now; if it has not
@@ -226,6 +229,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
       if (softAt === undefined) {
         softAt = Date.now();
         o.guard.stopping = true;
+        o.guard.wrappingUp = true;
         void agent.steer(texts.deadline).catch(() => {});
       } else if (Date.now() - softAt >= (o.softGraceMs ?? 0) && !saving()) {
         pending = 'wrapup';
@@ -343,6 +347,7 @@ export async function runAgent(agent: AgentLike, o: RunOptions): Promise<AgentRu
         const reason = pending;
         o.guard.finalizing = true;
         o.guard.stopping = true;
+        o.guard.wrappingUp = true;
         const answer = prompt(texts.finalize);
         let fin = await withTimeout(answer, b.finalizeGraceMs);
         // A save still being written when the grace ends (a file, the result, the planner's tasks: often what the finalize
