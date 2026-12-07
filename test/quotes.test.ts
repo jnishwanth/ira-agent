@@ -179,6 +179,51 @@ test('QuoteChecker: bash that downloads is evidence (a URL in a variable, a save
   }
 });
 
+test('QuoteChecker: other bash output counts where it printed the words before any tool call of the run held them (Dec 5: a /tmp script over saved Reddit JSON)', async () => {
+  const r = tmpRun();
+  try {
+    const at = (sec: number, line: string) => JSON.stringify({ ...JSON.parse(line), timestamp: new Date(Date.UTC(2026, 11, 5, 12, 0, sec)).toISOString() });
+    const other = (name: string, lines: string[]) => {
+      fs.mkdirSync(path.join(r.sessions, name));
+      fs.writeFileSync(path.join(r.sessions, name, 's.jsonl'), lines.join('\n') + '\n');
+    };
+    fs.writeFileSync(path.join(r.pages, 'p.md'), page('ok', 'https://p.example', 'and the page says this part too.'));
+    fs.writeFileSync(
+      r.log,
+      [
+        at(1, call('1', 'bash', { command: 'cd /tmp && ./th.sh t3_abc | head -70' })),
+        at(2, result('1', 'bash', 'u/owner: Cooling has always felt weak, even when new.')),
+        at(3, call('2', 'write', { path: 'notes/r.md', content: 'Owner: "cooling has always felt weak even when new"\nLabel: "a label in my own words here"' })),
+        at(4, result('2', 'write', 'ok')),
+        at(5, call('3', 'bash', { command: 'cat notes/r.md' })),
+        at(6, result('3', 'bash', 'Owner: "cooling has always felt weak even when new"\nLabel: "a label in my own words here"')),
+        at(7, call('4', 'bash', { command: 'echo "an echoed sentence of five words"' })),
+        at(8, result('4', 'bash', 'an echoed sentence of five words')),
+        at(9, call('5', 'bash', { command: 'python3 /tmp/x.py' })),
+        result('5', 'bash', 'a line printed at no known time'),
+        at(10, call('6', 'edit', { path: 'notes/r.md', edits: [{ oldText: 'x', newText: 'text another worker wrote first' }] })),
+        at(20, call('7', 'bash', { command: 'python3 /tmp/y.py' })),
+        at(21, result('7', 'bash', 'printed the same moment another session wrote it')),
+      ].join('\n') + '\n',
+    );
+    other('worker-2', [at(11, call('1', 'bash', { command: 'cat ../worker-1/notes/r.md' })), at(12, result('1', 'bash', 'text another worker wrote first'))]);
+    other('worker-3', [call('1', 'write', { path: 'a.md', content: 'words written at no known time' }), at(30, call('2', 'bash', { command: 'cat a.md' })), at(31, result('2', 'bash', 'words written at no known time'))]);
+    other('worker-4', [at(21, call('1', 'write', { path: 'b.md', content: 'printed the same moment another session wrote it' }))]);
+    const qc = new QuoteChecker({ pagesDir: r.pages, sessionsDir: r.sessions, texts: () => [] });
+    const q = (...qs: string[]) => doc(qs.map((x) => `"${x}"`).join(' and '));
+    const all = ['cooling has always felt weak even when new', 'cooling has always felt weak … the page says this part', 'a label in my own words here', 'an echoed sentence of five words', 'a line printed at no known time', 'text another worker wrote first', 'words written at no known time', 'printed the same moment another session wrote it'];
+    const f = await qc.check(q(...all));
+    assert.equal(f.checked, 8);
+    assert.deepEqual(f.notFound.map((m) => m.quote), all.slice(2), 'printed first: found (whole, or a piece with the other on a page); written first, echoed, untimed or tied: not');
+    fs.appendFileSync(r.log, [at(40, call('8', 'bash', { command: 'jq .body /tmp/pp2.json' })), at(41, result('8', 'bash', 'a later script printed these words')), at(42, call('9', 'write', { path: 'notes/s.md', content: 'a later script printed these words' }))].join('\n') + '\n');
+    assert.deepEqual((await qc.check(q('a later script printed these words'))).notFound, [], 'read on the next check; the write after it does not undo it');
+    fs.appendFileSync(r.log, [at(50, call('10', 'web_search', { query: 'ac forum' })), at(51, result('10', 'web_search', '## ac forum\n1. Forum - a snippet the log printed again')), at(52, call('11', 'bash', { command: 'jq -r .message ../s.jsonl' })), at(53, result('11', 'bash', 'a snippet the log printed again'))].join('\n') + '\n');
+    assert.deepEqual(await qc.check(q('a snippet the log printed again')), { checked: 1, notFound: [], snippetOnly: [{ quote: 'a snippet the log printed again', file: 'notes/a.md' }] }, 'a search result showed it first (run 2026-12-03-0435 printed its own log): still a snippet');
+  } finally {
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 test('QuoteChecker: a page counts by the status in its front matter, not a "status:" line in its text; front matter and .bib fields are not quotes', async () => {
   const r = tmpRun();
   try {
