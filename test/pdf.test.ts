@@ -114,17 +114,28 @@ const size = (png: string) => {
 test('a real PDF, through macOS', { skip: process.platform !== 'darwin' }, async () => {
   const file = path.join(dir, 'real "quoted" $(x).pdf');
   fs.writeFileSync(file, makePdf(['Panel 2,294 W', 'Second page']));
-  const left = () => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('ira-pdf-') && !f.startsWith('ira-pdf-test-')).length;
-  const before = left();
-  const doc = await readPdfPages(file, 1, 9, { images: false });
-  assert.deepEqual(doc, { pages: 2, items: [{ page: 1, text: 'Panel 2,294 W' }, { page: 2, text: 'Second page' }] });
-  const seen = await readPdfPages(file, 2, 2, { images: true });
-  assert.equal(seen.items.length, 1);
-  assert.deepEqual(size(seen.items[0].image!), [1200, 1600]);
-  const part = await readPdfPages(file, 1, 1, { images: true, region: [0, 0, 1, 0.25] });
-  const [w, h] = size(part.items[0].image!);
-  assert.ok(Math.abs(w - 1600) <= 2 && Math.abs(h - 533) <= 2, `a wide strip, enlarged: ${w}x${h}`);
-  assert.equal(left(), before, 'no images left behind');
+  // A temp folder of its own: counting the shared one also counted other processes' folders (two suites at once, Dec 7).
+  const own = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-pdf-test-own-'));
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = own; // os.tmpdir() reads it on every call
+  const left = () => fs.readdirSync(own).length;
+  try {
+    const before = left();
+    const doc = await readPdfPages(file, 1, 9, { images: false });
+    assert.deepEqual(doc, { pages: 2, items: [{ page: 1, text: 'Panel 2,294 W' }, { page: 2, text: 'Second page' }] });
+    const seen = await readPdfPages(file, 2, 2, { images: true });
+    assert.equal(seen.items.length, 1);
+    assert.deepEqual(size(seen.items[0].image!), [1200, 1600]);
+    const part = await readPdfPages(file, 1, 1, { images: true, region: [0, 0, 1, 0.25] });
+    const [w, h] = size(part.items[0].image!);
+    assert.ok(Math.abs(w - 1600) <= 2 && Math.abs(h - 533) <= 2, `a wide strip, enlarged: ${w}x${h}`);
+    assert.equal(left(), before, 'no images left behind');
+    assert.equal(before, 0);
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+    fs.rmSync(own, { recursive: true, force: true });
+  }
   await assert.rejects(readPdfPages('/etc/hosts', 1, 1, { images: false }), /it is not a readable PDF/);
 });
 
