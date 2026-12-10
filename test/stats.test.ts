@@ -275,6 +275,41 @@ test('collectRunStats: roles from events (by folder, so moved runs work), the fo
   }
 });
 
+test('collectRunStats: the effort each thinking level was sent as, from the run’s own models.json; none without the file', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const meta = createRun({ home, objective: 'Efforts', deadline: new Date(T0 + 7_200_000), workers: 1, now: new Date(T0) });
+    const p = runPaths(meta.runDir);
+    for (const [folder, lv] of [['planner-1', 'high'], ['t1-a1', 'low']]) {
+      fs.mkdirSync(path.join(p.sessions, folder), { recursive: true });
+      fs.writeFileSync(path.join(p.sessions, folder, 'x.jsonl'), [header(), level(lv), assistant(0, 1000, { output: 10, reasoning: 5 })].join('\n') + '\n');
+    }
+    const events = [
+      { ts: iso(0), type: 'daemon_start', thinking: { planner: { level: 'high', budget: 8192 } }, model: { provider: 'splash', id: 'm' } },
+      { ts: iso(1), type: 'session', role: 'planner', file: `${p.sessions}/planner-1/x.jsonl` },
+      { ts: iso(2), type: 'session', role: 'worker', file: `${p.sessions}/t1-a1/x.jsonl` },
+      { ts: iso(60_000), type: 'run_end', status: 'completed' },
+    ];
+    fs.writeFileSync(p.events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    assert.equal(collectRunStats(meta.runDir).setup?.effortMap, undefined, 'no models.json: no map');
+    assert.match(renderStats([collectRunStats(meta.runDir)]), /^thinking\s+50% \(high\)$/m);
+
+    fs.mkdirSync(p.agentDir, { recursive: true });
+    const other = { id: 'other', thinkingLevelMap: { high: 'low' } };
+    fs.writeFileSync(path.join(p.agentDir, 'models.json'), JSON.stringify({ providers: { splash: { models: [other, { id: 'm', thinkingLevelMap: { off: 'none', high: 'xhigh' } }] } } }));
+    const s = collectRunStats(meta.runDir);
+    assert.deepEqual(s.setup?.effortMap, { off: 'none', high: 'xhigh' }, 'the run’s model, not another one');
+    const out = renderStats([s]);
+    assert.match(out, /^thinking\s+50% \(high→xhigh\)$/m, 'the planner was sent as xhigh');
+    assert.match(out, /^thinking\s+50% \(low\)$/m, 'a level the map leaves alone is shown as is');
+
+    fs.writeFileSync(path.join(p.agentDir, 'models.json'), '{ not json');
+    assert.equal(collectRunStats(meta.runDir).setup?.effortMap, undefined, 'a bad file fails open');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('collectRunStats: each daemon’s own window (gaps are not wall time); throughput uses tokens from the same window; a setup missing server facts is not a change', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
   try {

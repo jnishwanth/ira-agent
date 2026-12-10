@@ -69,6 +69,21 @@ export interface RunSetup {
   /** Fingerprint of the web extension's code (websearch.webExtensionHash). */
   webExtension?: string;
   server?: { engine?: string; version?: string; contextLength?: number; efforts?: string[]; defaultEffort?: string };
+  /** pi's thinkingLevelMap for the model, from the run's own agent/models.json (rewritten from pi's at each daemon start): the
+   * effort each level was sent as. Absent when the file or the model's entry has none. */
+  effortMap?: Record<string, string>;
+}
+
+/** The run's thinkingLevelMap for `model` (see RunSetup.effortMap). Fails open: stats never stop on a missing or bad file. */
+export function effortMap(agentDir: string, model?: { provider: string; id: string }): Record<string, string> | undefined {
+  if (!model) return undefined;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(agentDir, 'models.json'), 'utf8'));
+    const map = cfg?.providers?.[model.provider]?.models?.find((m: any) => m?.id === model.id)?.thinkingLevelMap;
+    return map && typeof map === 'object' && !Array.isArray(map) ? map : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface SessionStats {
@@ -884,6 +899,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
       ...(typeof e.webExtension === 'string' ? { webExtension: e.webExtension } : {}),
     }));
   const setupChanged = setups.some((x) => !sameSetup(x, setups[0]));
+  const efforts = effortMap(p.agentDir, setups[0]?.model);
   // Does the engine enforce the thinking budget? Splash caps through thinking_token_budget, Kapitsa through
   // thinking_control.hard_cap; a turn far past the budget means this setup's cap did not hold.
   for (const [role, list] of Object.entries(turnThinking) as Array<[StatsRole, number[]]>) {
@@ -905,7 +921,7 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     total,
     roles,
     concurrency: concurrency(inWindow),
-    setup: setups[0],
+    setup: setups[0] && efforts ? { ...setups[0], effortMap: efforts } : setups[0],
     setupChanged,
     pagesRead: opened.size,
     firstTaskMs,
@@ -1075,13 +1091,14 @@ export function renderStats(runs: RunStats[]): string {
     // Per role, because engines differ in what they keep: Splash's persistent cache serves every session's shared prefix,
     // Kapitsa keeps a conversation per slot, and sessions on 2 slots evict each other (a worker's first turn re-prefills).
     row('prompt cache hit', of((s) => (s.cacheRead + s.input > 0 ? pct(s.cacheRead, s.cacheRead + s.input) : 'n/a')));
-    row(
-      'thinking',
-      of(
-        (s) =>
-          `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.join('/')})` : ''}`,
-      ),
-    );
+    // The level as pi names it, and the effort it was sent as when the model's map renames it. Dec 10: Qwen4 planners showed
+    // "(high)" on Dec 5 and Dec 9, but the Dec 9 one was sent as xhigh (map changed Dec 5 19:1x): 3.8x the planner tokens a call.
+    const sent = (r: RunStats, l: string) => (r.setup?.effortMap?.[l] && r.setup.effortMap[l] !== l ? `${l}→${r.setup.effortMap[l]}` : l);
+    row('thinking', (r) => {
+      const s = r.roles[role];
+      if (!s) return '—';
+      return `${pct(s.reasoning, s.output)}${s.thinkingLevels.length ? ` (${s.thinkingLevels.map((l) => sent(r, l)).join('/')})` : ''}`;
+    });
     // '—' like every other row when the run never had this role; 'n/a' when it had the role but no recorded setup.
     if (role !== 'unknown' && runs.some((r) => r.setup?.thinking?.[role]))
       row('thinking budget', (r) => (r.roles[role] ? String(r.setup?.thinking?.[role as Role]?.budget ?? 'n/a') : '—'));
