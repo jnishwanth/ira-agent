@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeGuard } from '../src/agent/guard.js';
 import { RunStore, createRun, runPaths } from '../src/run.js';
-import { busyMs, citationKey, citedUrls, classifyError, healthLines, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
+import { PLAN_REASON_STARTS, busyMs, citationKey, citedUrls, classifyError, healthLines, collectRunStats, collectTaskStats, concurrency, failKind, pageOutcome, planReasonKind, readSession, renderStats, renderTasks, roleFromFolder, slotIdle, type Level, type Span } from '../src/stats.js';
 
 // Fixtures are shaped after a real pi 1.5.2 session (content replaced: real logs hold personal research). The entry
 // timestamp is an ISO string written when the entry is appended; message.timestamp is epoch ms when the message started.
@@ -481,6 +481,87 @@ test('collectRunStats: time to first task, planner time and budget ends, failure
     for (const label of ['first task after', 'planner calls / time', 'failed attempt: no-changes', 'done-criteria pass/fail/?', 'final verify verdicts', 'lost saves (tokens)', 'context overflows'])
       assert.match(out, new RegExp(label.replace(/[?/()]/g, '\\$&')));
     assert.match(out, /planner calls \/ time\s+2 \/ 1m30s \(1 hit budget\)/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('planReasonKind: each planReason sentence by how it starts (a failure streak after its count); anything else is other', () => {
+  const cases: Array<[string, string]> = [
+    ['No plan exists yet. Call set_plan, then add the first tasks.', 'first-plan'],
+    ['The board has no open tasks. If every done-criterion is met, call declare_objective_complete; otherwise add the next tasks.', 'empty-board'],
+    ['12 tasks in a row have failed. Re-plan: change approach, split or cancel tasks.', 'failures'],
+    ['Tasks are blocked by failed dependencies: t2, t3. Cancel or replace them.', 'blocked'],
+    ['A worker slot is idle and little work is queued.', 'idle-slot'],
+    ['No queued task can start yet (waiting on other tasks: t4) and a worker will soon be free. Add only tasks that can start now.', 'plan-ahead'],
+    ['Nothing is queued behind the running tasks: add the next tasks now, so the next free worker has one.', 'plan-ahead'],
+    ['ENDGAME: about 4m45s of work time is left and these deliverables do not exist yet: REPORT.md. Add ONE task now.', 'endgame'],
+    ['A reason the loop gives one day.', 'other'],
+    ['3 workers are idle.', 'other'],
+    ['', 'other'],
+  ];
+  for (const [reason, kind] of cases) assert.equal(planReasonKind(reason), kind, reason);
+  // A reworded sentence would move its calls to `other` without a sound, so each start must still be in the loop's text.
+  const loop = fs.readFileSync(new URL('../src/loop.ts', import.meta.url), 'utf8');
+  for (const [kind, start] of PLAN_REASON_STARTS) assert.ok(loop.includes(start), `${kind}: loop.ts no longer says "${start}"`);
+});
+
+test('collectRunStats: planner calls by reason, how many changed nothing, and when the run first declared; — without events', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
+  try {
+    const mk = (objective: string, events?: object[]) => {
+      const meta = createRun({ home, objective, deadline: new Date(T0 + 7_200_000), workers: 2, now: new Date(T0) });
+      if (events) fs.writeFileSync(runPaths(meta.runDir).events, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+      return collectRunStats(meta.runDir);
+    };
+    const ev = (s: number, type: string, data: object = {}) => ({ ts: iso(s * 1000), type, ...data });
+    const plan = (s: number, reason: string, actions = 1) => [ev(s, 'planner_start', { reason }), ev(s + 10, 'planner_end', { reason: 'finished', actions, open: 1, tokens: 100 })];
+    const first = 'No plan exists yet. Call set_plan, then add the first tasks.';
+    const idle = 'A worker slot is idle and little work is queued.';
+    const declares = mk('Declares', [
+      ev(0, 'daemon_start', { thinking: {} }),
+      ...plan(0, first, 3),
+      ...plan(100, idle),
+      ...plan(200, idle, 0), // Dec 5 run 1530 at 10:39: no new task, so the board drained
+      ...plan(250, 'A reason the loop gives one day.'),
+      ev(300, 'planner_start', { reason: idle }),
+      ev(310, 'planner_error', { error: 'boom' }), // a call, but it did not answer
+      ev(400, 'planner_start', { reason: 'The board has no open tasks. If every done-criterion is met, call declare_objective_complete; otherwise add the next tasks.' }),
+      ev(405, 'objective_declared', { evidence: 'all met' }),
+      ev(405, 'planner_end', { reason: 'finished', actions: 1, open: 0 }),
+      ev(500, 'objective_declared', { evidence: 'again, after the final check reopened the run' }),
+      ev(600, 'run_end', { status: 'completed' }),
+    ]);
+    const used = (s: typeof declares) => Object.fromEntries(Object.entries(s.plannerReasons ?? {}).filter(([, c]) => c.calls).map(([k, c]) => [k, [c.calls, c.changedNothing]]));
+    assert.deepEqual(used(declares), { 'first-plan': [1, 0], 'empty-board': [1, 0], 'idle-slot': [3, 1], other: [1, 0] });
+    assert.equal(Object.values(declares.plannerReasons!).reduce((a, c) => a + c.calls, 0), declares.planner.calls, 'the reasons add up to the calls');
+    assert.equal(declares.declaredMs, 405_000, 'the first declaration');
+    assert.deepEqual(JSON.parse(JSON.stringify(declares)).plannerReasons['idle-slot'], { calls: 3, changedNothing: 1 }, '--json carries them');
+
+    const never = mk('Runs to the deadline', [
+      ev(0, 'daemon_start', { thinking: {} }),
+      ...plan(0, first, 3),
+      ...plan(100, idle),
+      ...plan(200, idle, 2),
+      ev(300, 'planner_start', { reason: idle }),
+      ev(320, 'daemon_start', { thinking: {} }), // the daemon died mid-call: no answer to count
+      ev(900, 'run_end', { status: 'stopped', reason: 'deadline reached' }),
+    ]);
+    assert.deepEqual(used(never), { 'first-plan': [1, 0], 'idle-slot': [2, 0] });
+    assert.equal(never.declaredMs, undefined);
+    const none = mk('No events');
+    assert.deepEqual([none.plannerReasons, none.declaredMs], [undefined, undefined]);
+
+    const out = renderStats([declares, never, none]);
+    assert.match(out, /^  reason: first plan\s+1\s+1\s+—$/m);
+    assert.match(out, /^  reason: empty board\s+1\s+0\s+—$/m, 'always shown: a run declares only from one');
+    assert.match(out, /^  reason: idle slot\s+3 \(1 changed nothing\)\s+2 \(0 changed nothing\)\s+—$/m);
+    assert.match(out, /^  reason: other\s+1\s+0\s+—$/m);
+    assert.doesNotMatch(out, /reason: (failures|blocked|plan ahead|endgame)/, 'no run had one');
+    assert.match(out, /planner calls \/ time.*\n  reason: first plan.*\n  reason: empty board.*\n  reason: idle slot.*\n  reason: other.*\nobjective declared\s+\+6m45s\s+never\s+—\n/);
+    const alone = renderStats([none]);
+    assert.match(alone, /^  reason: idle slot\s+—$/m, 'no events: empty cells, not zeros');
+    assert.match(alone, /^objective declared\s+—$/m);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

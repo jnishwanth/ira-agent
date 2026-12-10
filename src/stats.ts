@@ -33,6 +33,23 @@ export type StatsRole = Role | 'unknown';
 /** Why a task attempt did not succeed (task_end with outcome retry/failed), from IRA's own reason prefixes. */
 export const FAIL_KINDS = ['no-changes', 'check', 'verifier', 'merge-conflict', 'context-overflow', 'agent-error', 'other'] as const;
 export type FailKind = (typeof FAIL_KINDS)[number];
+/** Why the loop called the planner (planner_start's reason), in the order planReason checks them; then the endgame's call for a writer. */
+export const PLAN_REASONS = ['first-plan', 'empty-board', 'failures', 'blocked', 'idle-slot', 'plan-ahead', 'endgame', 'other'] as const;
+export type PlanReason = (typeof PLAN_REASONS)[number];
+/**
+ * How each of loop.ts's reason sentences starts (a failure streak's after its count). Anything else, such as a reason
+ * added later, is `other`, so a new sentence never breaks stats; the tests check these against loop.ts.
+ */
+export const PLAN_REASON_STARTS: ReadonlyArray<readonly [PlanReason, string]> = [
+  ['first-plan', 'No plan exists yet.'],
+  ['empty-board', 'The board has no open tasks.'],
+  ['failures', ' tasks in a row have failed.'],
+  ['blocked', 'Tasks are blocked by failed dependencies:'],
+  ['idle-slot', 'A worker slot is idle and little work is queued.'],
+  ['plan-ahead', 'No queued task can start yet'],
+  ['plan-ahead', 'Nothing is queued behind the running tasks:'],
+  ['endgame', 'ENDGAME:'],
+];
 /** A tool call whose result is the session's work: aborting it loses that work (run-agent's save hold covers these). */
 const SAVE_LIKE = new Set(['write', 'edit', 'finish_task', 'verdict', 'report_dod', 'report_findings', 'add_tasks', 'update_task', 'cancel_task', 'set_plan', 'declare_objective_complete']);
 /** One write/edit call bigger than this outlasts a steer (the worker rule says "under about 10,000 characters"). */
@@ -185,6 +202,15 @@ export interface RunStats {
   firstTaskMs?: number;
   /** Planner calls, their total time, how many ended on a budget instead of finishing, and the tasks it planned. */
   planner: { calls: number; ms: number; budgetEnded: number; tasks: number };
+  /**
+   * The same calls by why the loop made them, and how many of each changed nothing on the board (no set_plan, add,
+   * update, cancel or declare went through). A run declares only from an empty-board call: the Dec 9 coding runs had
+   * 13 and 15 idle-slot calls, 1 and 0 of them changed nothing, so the board never drained and they ran to the deadline.
+   * Undefined when the run has no planner call (or no events).
+   */
+  plannerReasons?: Record<PlanReason, { calls: number; changedNothing: number }>;
+  /** First daemon start → the first objective_declared; undefined if the run never declared. */
+  declaredMs?: number;
   /** Failed task attempts (retry or failed) by reason. */
   failures: Record<FailKind, number>;
   /** Done-criteria as the run ended. */
@@ -278,6 +304,12 @@ export function failKind(reason: string): FailKind {
   if (r.startsWith('merge conflict')) return 'merge-conflict';
   if (r.startsWith('agent error')) return /context window|context_length_exceeded/i.test(r) ? 'context-overflow' : 'agent-error';
   return 'other';
+}
+
+/** Which planReason sentence (loop.ts) a planner_start's reason is. */
+export function planReasonKind(reason: string): PlanReason {
+  const r = reason.trimStart().replace(/^\d+(?= )/, ''); // "3 tasks in a row have failed."
+  return PLAN_REASON_STARTS.find(([, start]) => r.startsWith(start))?.[0] ?? 'other';
 }
 
 const zeros = <K extends string>(keys: readonly K[]) =>
@@ -815,17 +847,30 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
   const firstTask = events.find((e) => e.type === 'task_start');
   const firstTaskMs = firstStart && firstTask && ts(firstTask) >= ts(firstStart) ? ts(firstTask) - ts(firstStart) : undefined;
   const planner = { calls: 0, ms: 0, budgetEnded: 0, tasks: 0 };
+  const reasons = Object.fromEntries(PLAN_REASONS.map((k) => [k, { calls: 0, changedNothing: 0 }])) as Record<PlanReason, { calls: number; changedNothing: number }>;
   let plannerFrom: number | undefined;
+  let plannerWhy: PlanReason | undefined;
   for (const e of events) {
-    if (e.type === 'planner_start') plannerFrom = ts(e);
-    else if (e.type === 'daemon_start') plannerFrom = undefined; // the daemon died mid-call: no end to measure to
-    else if (e.type === 'planner_end' || e.type === 'planner_error') {
+    if (e.type === 'planner_start') {
+      plannerFrom = ts(e);
+      plannerWhy = planReasonKind(String(e.reason ?? ''));
+    } else if (e.type === 'daemon_start') {
+      plannerFrom = undefined; // the daemon died mid-call: no end to measure to
+      plannerWhy = undefined;
+    } else if (e.type === 'planner_end' || e.type === 'planner_error') {
       planner.calls++;
       if (plannerFrom !== undefined && ts(e) >= plannerFrom) planner.ms += ts(e) - plannerFrom;
       if (e.reason === 'budget' || e.reason === 'wallclock') planner.budgetEnded++;
+      // Counted at the end, like planner.calls, so the reasons add up to it.
+      const why = reasons[plannerWhy ?? 'other'];
+      why.calls++;
+      if (e.type === 'planner_end' && e.actions === 0) why.changedNothing++;
       plannerFrom = undefined;
+      plannerWhy = undefined;
     }
   }
+  const declared = events.find((e) => e.type === 'objective_declared');
+  const declaredMs = firstStart && declared && ts(declared) >= ts(firstStart) ? ts(declared) - ts(firstStart) : undefined;
   const finalVerify = { rounds: 0, verdicts: 0, skipped: 0 };
   for (const e of events) {
     if (e.type === 'final_verify') {
@@ -926,6 +971,8 @@ export function collectRunStats(runDir: string, now = Date.now()): RunStats {
     pagesRead: opened.size,
     firstTaskMs,
     planner,
+    plannerReasons: planner.calls ? reasons : undefined,
+    declaredMs,
     failures,
     incidents: incidents(events, ts(events.at(-1) ?? {})),
     dod,
@@ -965,6 +1012,7 @@ const pct = (a: number | undefined, b: number) => (a === undefined || b === 0 ? 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const notOk = (pages: Record<PageOutcome, number>) => PAGE_OUTCOMES.filter((k) => k !== 'ok').reduce((a, k) => a + pages[k], 0);
 
+const PLAN_LABEL: Record<PlanReason, string> = { 'first-plan': 'first plan', 'empty-board': 'empty board', failures: 'failures in a row', blocked: 'blocked tasks', 'idle-slot': 'idle slot', 'plan-ahead': 'plan ahead', endgame: 'endgame', other: 'other' };
 const SEARCH_LABEL = { empty: 'answered, no results', limited: 'not answered: rate-limited', 'not-sent': 'not answered: cooling down', failed: 'not answered: search down' } as const;
 
 type Row = [label: string, ...values: string[]];
@@ -1024,6 +1072,15 @@ export function renderStats(runs: RunStats[]): string {
   if (runs.some((r) => r.roles.planner?.memorySources)) row('planner sources from memory', (r) => String(r.roles.planner?.memorySources ?? 0));
   row('planner output per task', (r) => (r.planner.tasks && r.roles.planner ? `${tok(Math.round(r.roles.planner.output / r.planner.tasks))} (${r.planner.tasks} tasks)` : 'n/a'));
   row('planner calls / time', (r) => `${r.planner.calls} / ${formatDuration(r.planner.ms)}${r.planner.budgetEnded ? ` (${r.planner.budgetEnded} hit budget)` : ''}`);
+  // Empty board and idle slot always: a run declares only from an empty-board call, and one whose idle-slot calls all
+  // add work never gets one (Dec 9's coding runs: 13 and 15 idle-slot calls, no empty-board call, no declaration).
+  for (const k of PLAN_REASONS.filter((k) => k === 'empty-board' || k === 'idle-slot' || runs.some((r) => (r.plannerReasons?.[k].calls ?? 0) > 0)))
+    row(`  reason: ${PLAN_LABEL[k]}`, (r) => {
+      const c = r.plannerReasons?.[k];
+      if (!c) return '—';
+      return `${c.calls}${c.changedNothing || (k === 'idle-slot' && c.calls) ? ` (${c.changedNothing} changed nothing)` : ''}`;
+    });
+  row('objective declared', (r) => (!r.plannerReasons ? '—' : r.declaredMs === undefined ? 'never' : `+${formatDuration(r.declaredMs)}`));
   row('done-criteria pass/fail/?', (r) => `${r.dod.pass}/${r.dod.fail}/${r.dod.unknown}`);
   // When the deliverable got written decides whether there was time to verify and fix it.
   const at = (r: RunStats, ms?: number) => (ms === undefined || !r.primary ? 'never' : `+${formatDuration(ms)} (${pct(ms, r.primary.runMs)})`);
