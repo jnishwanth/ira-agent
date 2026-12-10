@@ -645,6 +645,20 @@ test('collectRunStats: cited URLs in the deliverables that web_fetch actually op
   }
 });
 
+test('citationKey: a Reddit thread matches however it was cited or opened (slug, .json, old., comment link); other URLs keep their path', () => {
+  const thread = citationKey('https://www.reddit.com/r/BuyItForLifeIndia/comments/1sy6am5/');
+  for (const u of [
+    'https://www.reddit.com/r/BuyItForLifeIndia/comments/1sy6am5/i_bought_three_o_general_acs_all_got_breakdown/',
+    'https://www.reddit.com/r/BuyItForLifeIndia/comments/1sy6am5.json',
+    'https://old.reddit.com/r/BuyItForLifeIndia/comments/1sy6am5/i_bought/',
+    'https://reddit.com/r/buyitforlifeindia/comments/1sy6am5/i_bought/abc123/',
+    'https://www.reddit.com/r/BuyItForLifeIndia/comments/1sy6am5/.',
+  ]) assert.equal(citationKey(u), thread, u);
+  assert.notEqual(citationKey('https://www.reddit.com/r/BuyItForLifeIndia/comments/1rkiaru/'), thread, 'another thread');
+  assert.equal(citationKey('https://www.reddit.com/r/BuyItForLifeIndia/'), 'reddit.com/r/buyitforlifeindia', 'not a thread: unchanged');
+  assert.equal(citationKey('https://example.com/a/comments/1sy6am5/slug'), 'example.com/a/comments/1sy6am5/slug', 'only reddit.com');
+});
+
 test('collectTaskStats: one row per attempt with timing, outcome, failure kind, verdict and its session’s numbers', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ira-stats-test-'));
   try {

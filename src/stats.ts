@@ -604,13 +604,17 @@ export function readSession(lines: string[]): SessionStats {
  * Looser than evidence.ts's normUrl on purpose (that one dedupes fetches; this one matches what a report cites).
  */
 export function citationKey(u: string): string {
-  return u
+  const key = u
     .trim()
     .replace(/[.,;:)\]>*_`'"]+$/, '')
     .split('#')[0]
     .replace(/^https?:\/\/(www\.)?/i, '')
     .replace(/\/+$/, '')
     .toLowerCase();
+  // A Reddit thread is its id: runs cite /r/<sub>/comments/<id>/ and open it as /comments/<id>/<slug>/ or <id>.json. Run
+  // 2026-12-09-1133 listed 9 such threads among its 19 "never opened" citations, all opened under their slug.
+  const thread = /^(?:old\.|new\.|np\.)?reddit\.com\/r\/([^/?]+)\/comments\/([a-z0-9]+)/.exec(key);
+  return thread ? `reddit.com/r/${thread[1]}/comments/${thread[2]}` : key;
 }
 
 /**
